@@ -2,13 +2,13 @@ import {
   ArrowLeft,
   ArrowUpDown,
   ChevronRight,
-  Crop,
   FileText,
   Heart,
   Info,
   PanelLeft,
   ScanFace,
   Search,
+  SlidersHorizontal,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Slider } from '@/components/ui/slider'
@@ -116,7 +116,7 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
                 className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                <span>{isCropMode ? '取消裁切' : '返回'}</span>
+                <span>{isCropMode ? '取消編輯' : '返回'}</span>
               </Button>
             </TooltipTrigger>
             <TooltipContent>{isCropMode ? '退出編輯（Esc）' : '返回網格（Esc）'}</TooltipContent>
@@ -129,7 +129,7 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
               <span className="truncate text-[var(--text-primary)]">{lightboxItem.filename}</span>
               {isCropMode && (
                 <span className="shrink-0 rounded-[4px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
-                  裁切編輯
+                  編輯模式
                 </span>
               )}
             </div>
@@ -249,16 +249,16 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
-                    variant="ghost"
+                    variant="default"
                     size="sm"
                     onClick={enterCropMode}
-                    className="gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    className="gap-1.5"
                   >
-                    <Crop className="h-3.5 w-3.5" />
-                    <span>裁切</span>
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>編輯</span>
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>Crop 編輯外掛（C）</TooltipContent>
+                <TooltipContent>編輯照片（C）</TooltipContent>
               </Tooltip>
             )}
 

@@ -1,18 +1,30 @@
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fast_image_resize::images::Image as FirImage;
-use fast_image_resize::{IntoImageView, Resizer};
+use fast_image_resize::{IntoImageView, PixelType, Resizer};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use serde::Serialize;
 use sha1::{Digest, Sha1};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use crate::media::exif::read_exif_orientation;
+use crate::plugins::crop::{self, CropPlugin};
+use crate::plugins::external;
 use crate::state::AppState;
+
+const PRUNE_WRITE_BYTES_THRESHOLD: u64 = 50 * 1024 * 1024;
+const PRUNE_WRITE_FILES_THRESHOLD: u64 = 200;
+const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const PRUNE_MIN_FILE_AGE: Duration = Duration::from_secs(60);
+const PRUNE_TARGET_RATIO: f64 = 0.85;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +37,55 @@ pub struct CacheStats {
     pub limit_gb: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneResult {
+    pub deleted_files: u64,
+    pub freed_bytes: u64,
+    pub remaining_bytes: u64,
+}
+
+pub(crate) fn is_temp_cache_file(path: &Path) -> bool {
+    let ext_is_tmp = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("tmp"))
+        .unwrap_or(false);
+    if ext_is_tmp {
+        return true;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.starts_with(".bicasa_tmp_") || name.ends_with(".bicasa-tmp.mp4")
+}
+
+/// Lightweight Windows-friendly LRU touch: only updates `mtime` if older than 24h
+/// so SSD write amplification stays negligible.
+pub fn touch_cache_file_if_stale(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let Ok(modified) = meta.modified() else {
+        return;
+    };
+    let now = SystemTime::now();
+    let is_stale = now
+        .duration_since(modified)
+        .map(|age| age >= LRU_TOUCH_INTERVAL)
+        .unwrap_or(false);
+    if !is_stale {
+        return;
+    }
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(now);
+    }
+}
+
+fn spawn_touch_if_stale(path: PathBuf) {
+    tokio::task::spawn_blocking(move || {
+        touch_cache_file_if_stale(&path);
+    });
+}
+
 pub fn media_cache_hash(full_path: &str, mtime: i64, size: i64) -> String {
     let mut hasher = Sha1::new();
     let normalized = full_path.replace('/', "\\").to_lowercase();
@@ -32,14 +93,46 @@ pub fn media_cache_hash(full_path: &str, mtime: i64, size: i64) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn thumb_path(cache_dir: &Path, hash: &str, size: u32) -> PathBuf {
-    let prefix = &hash[0..2];
-    cache_dir.join("thumbs").join(prefix).join(format!("{}_{}.webp", hash, size))
+pub fn short_recipe_hash(recipe_json: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(recipe_json.as_bytes());
+    hex::encode(hasher.finalize())[0..8].to_string()
 }
 
-fn preview_path(cache_dir: &Path, hash: &str) -> PathBuf {
+fn thumb_path(cache_dir: &Path, hash: &str, size: u32, recipe_tag: Option<&str>) -> PathBuf {
     let prefix = &hash[0..2];
-    cache_dir.join("previews").join(prefix).join(format!("{}_preview.jpg", hash))
+    match recipe_tag {
+        Some(rt) => cache_dir
+            .join("thumbs")
+            .join(prefix)
+            .join(format!("{}_ed_{}_{}.webp", hash, rt, size)),
+        None => cache_dir
+            .join("thumbs")
+            .join(prefix)
+            .join(format!("{}_{}.webp", hash, size)),
+    }
+}
+
+fn preview_path(cache_dir: &Path, hash: &str, recipe_tag: Option<&str>) -> PathBuf {
+    let prefix = &hash[0..2];
+    match recipe_tag {
+        Some(rt) => cache_dir
+            .join("previews")
+            .join(prefix)
+            .join(format!("{}_ed_{}_preview.jpg", hash, rt)),
+        None => cache_dir
+            .join("previews")
+            .join(prefix)
+            .join(format!("{}_preview.jpg", hash)),
+    }
+}
+
+fn video_cache_path(cache_dir: &Path, hash: &str) -> PathBuf {
+    let prefix = &hash[0..2];
+    cache_dir
+        .join("previews")
+        .join(prefix)
+        .join(format!("{}_stream.mp4", hash))
 }
 
 fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
@@ -55,7 +148,7 @@ fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     }
 }
 
-fn resize_to_max_edge(img: DynamicImage, max_edge: u32) -> DynamicImage {
+pub fn resize_to_max_edge(img: DynamicImage, max_edge: u32) -> DynamicImage {
     let (w, h) = img.dimensions();
     if w <= max_edge && h <= max_edge {
         return img;
@@ -69,24 +162,61 @@ fn resize_to_max_edge(img: DynamicImage, max_edge: u32) -> DynamicImage {
         let mut resizer = Resizer::new();
         if resizer.resize(&img, &mut dst, None).is_ok() {
             let buf = dst.into_vec();
-            if let Some(rgb) = image::RgbImage::from_raw(dst_w, dst_h, buf.clone()) {
-                return DynamicImage::ImageRgb8(rgb);
-            }
-            if let Some(rgba) = image::RgbaImage::from_raw(dst_w, dst_h, buf) {
-                return DynamicImage::ImageRgba8(rgba);
+            let converted = match pixel_type {
+                PixelType::U8x3 => {
+                    image::RgbImage::from_raw(dst_w, dst_h, buf).map(DynamicImage::ImageRgb8)
+                }
+                PixelType::U8x4 => {
+                    image::RgbaImage::from_raw(dst_w, dst_h, buf).map(DynamicImage::ImageRgba8)
+                }
+                PixelType::U8 => {
+                    image::GrayImage::from_raw(dst_w, dst_h, buf).map(DynamicImage::ImageLuma8)
+                }
+                PixelType::U8x2 => {
+                    image::GrayAlphaImage::from_raw(dst_w, dst_h, buf).map(DynamicImage::ImageLumaA8)
+                }
+                _ => None,
+            };
+            if let Some(out) = converted {
+                return out;
             }
         }
     }
     img.thumbnail(max_edge, max_edge)
 }
 
+struct InflightGuard {
+    inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            map.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(|e| format!("建立快取子目錄失敗：{}", e))?;
     }
-    let tmp = target.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    let _ = fs::rename(&tmp, target);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = target.with_file_name(format!(".bicasa_tmp_{}_{}.tmp", std::process::id(), nanos));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("寫入快取暫存檔失敗：{}", e));
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("提交快取檔案失敗：{}", e));
+    }
     Ok(())
 }
 
@@ -118,25 +248,60 @@ fn try_extract_exif_thumb(path: &Path, min_edge: u32) -> Option<DynamicImage> {
     image::load_from_memory_with_format(slice, ImageFormat::Jpeg).ok()
 }
 
+/// Decodes any supported image format (built-in, TIFF, RAW, HEIC) into an EXIF-oriented `DynamicImage`.
+pub fn decode_full_oriented_image(
+    path: &Path,
+    ext_lower: &str,
+    raw_custom_exe: Option<&str>,
+    heic_custom_exe: Option<&str>,
+) -> Result<DynamicImage, String> {
+    let orientation = read_exif_orientation(path);
+    let decoded = if external::is_raw_ext(ext_lower) {
+        let jpeg = external::decode_raw_preview_bytes(path, raw_custom_exe)?;
+        image::load_from_memory(&jpeg)
+            .map_err(|e| format!("無法解析 RAW 預覽圖：{}", e))?
+    } else if external::is_heic_ext(ext_lower) {
+        let jpeg = external::decode_heic_to_jpeg_bytes(path, heic_custom_exe)?;
+        image::load_from_memory(&jpeg)
+            .map_err(|e| format!("無法解析 HEIC 預覽圖：{}", e))?
+    } else {
+        image::open(path).map_err(|e| format!("無法解碼影像 {}：{}", path.display(), e))?
+    };
+    Ok(apply_orientation(decoded, orientation))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn get_or_generate_thumb(
     state: Arc<AppState>,
     full_path: String,
+    ext_lower: String,
+    media_type: String,
     mtime: i64,
     size: i64,
     target_px: u32,
     priority: u32,
+    recipe_json: Option<String>,
+    ffmpeg_exe: Option<PathBuf>,
+    raw_custom_exe: Option<String>,
+    heic_custom_exe: Option<String>,
 ) -> Result<Vec<u8>, String> {
     let clamped = target_px.clamp(128, 1024);
     let cache_dir = state.current_cache_dir();
     let hash = media_cache_hash(&full_path, mtime, size);
-    let out_path = thumb_path(&cache_dir, &hash, clamped);
+    let recipe_tag = recipe_json.as_deref().map(short_recipe_hash);
+    let out_path = thumb_path(&cache_dir, &hash, clamped, recipe_tag.as_deref());
 
     if let Ok(bytes) = tokio::fs::read(&out_path).await {
+        spawn_touch_if_stale(out_path);
         return Ok(bytes);
     }
 
-    // Deduplicate concurrent requests for the same thumbnail
-    let inflight_key = format!("{}_{}", hash, clamped);
+    let inflight_key = format!(
+        "{}_{}_{}",
+        hash,
+        recipe_tag.as_deref().unwrap_or("raw"),
+        clamped
+    );
     let (notify, is_leader) = {
         let mut map = state.thumb_inflight.lock().map_err(|_| "Lock error".to_string())?;
         if let Some(existing) = map.get(&inflight_key) {
@@ -151,117 +316,244 @@ pub async fn get_or_generate_thumb(
     if !is_leader {
         notify.notified().await;
         if let Ok(bytes) = tokio::fs::read(&out_path).await {
+            spawn_touch_if_stale(out_path);
             return Ok(bytes);
         }
     }
 
+    let _inflight_guard = is_leader.then(|| InflightGuard {
+        inflight: state.thumb_inflight.clone(),
+        key: inflight_key.clone(),
+        notify: notify.clone(),
+    });
+
     let _permit = state.thumb_gate.acquire(priority).await;
 
-    // Double-check after acquiring semaphore
     if let Ok(bytes) = tokio::fs::read(&out_path).await {
-        cleanup_inflight(&state, &inflight_key);
-        notify.notify_waiters();
+        spawn_touch_if_stale(out_path);
         return Ok(bytes);
     }
 
     let fp = full_path.clone();
     let op = out_path.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
         let path = Path::new(&fp);
-        let orientation = read_exif_orientation(path);
-        let is_jpeg = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg"))
-            .unwrap_or(false);
 
-        // Fast path: reuse high-enough embedded EXIF JPEG thumbnail when available
-        let decoded = if is_jpeg {
-            match try_extract_exif_thumb(path, clamped.min(300)) {
+        let mut oriented = if media_type == "video" {
+            let Some(ref ff) = ffmpeg_exe else {
+                return Err("FFmpeg 未安裝或未啟用".to_string());
+            };
+            let frame_jpg = external::extract_video_frame_jpeg(ff, path, clamped.max(480))?;
+            image::load_from_memory(&frame_jpg)
+                .map_err(|e| format!("解析影片縮圖失敗：{}", e))?
+        } else if recipe_json.is_none() && matches!(ext_lower.as_str(), ".jpg" | ".jpeg") {
+            let orientation = read_exif_orientation(path);
+            let decoded = match try_extract_exif_thumb(path, clamped.min(300)) {
                 Some(t) => t,
                 None => image::open(path)
                     .map_err(|e| format!("Failed to decode {}: {}", fp, e))?,
-            }
+            };
+            apply_orientation(decoded, orientation)
         } else {
-            image::open(path).map_err(|e| format!("Failed to decode {}: {}", fp, e))?
+            decode_full_oriented_image(
+                path,
+                &ext_lower,
+                raw_custom_exe.as_deref(),
+                heic_custom_exe.as_deref(),
+            )?
         };
-        let oriented = apply_orientation(decoded, orientation);
+
+        if let Some(ref rjson) = recipe_json {
+            if let Ok(params) = crop::parse_crop_params(rjson) {
+                oriented = CropPlugin::apply_typed(oriented, &params);
+            }
+        }
+
         let resized = resize_to_max_edge(oriented, clamped);
-        let rgb = resized.to_rgb8();
-        let (w, h) = rgb.dimensions();
-
-        let encoder = webp::Encoder::from_rgb(&rgb, w, h);
-        let bytes = if let Ok(mut cfg) = webp::WebPConfig::new() {
-            cfg.quality = 80.0;
-            cfg.method = 1; // Much faster encoding for thumbnail caches
-            match encoder.encode_advanced(&cfg) {
-                Ok(mem) => mem.to_vec(),
-                Err(_) => encoder.encode(80.0).to_vec(),
+        let encode_webp = |encoder: webp::Encoder<'_>| -> Vec<u8> {
+            if let Ok(mut cfg) = webp::WebPConfig::new() {
+                cfg.quality = 80.0;
+                cfg.method = 1;
+                match encoder.encode_advanced(&cfg) {
+                    Ok(mem) => mem.to_vec(),
+                    Err(_) => encoder.encode(80.0).to_vec(),
+                }
+            } else {
+                encoder.encode(80.0).to_vec()
             }
+        };
+        let bytes = if resized.color().has_alpha() {
+            let rgba = resized.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            encode_webp(webp::Encoder::from_rgba(&rgba, w, h))
         } else {
-            encoder.encode(80.0).to_vec()
+            let rgb = resized.to_rgb8();
+            let (w, h) = rgb.dimensions();
+            encode_webp(webp::Encoder::from_rgb(&rgb, w, h))
         };
 
-        let _ = write_atomic(&op, &bytes);
-        Ok(bytes)
+        let cached = write_atomic(&op, &bytes).is_ok();
+        Ok((bytes, cached))
     })
     .await
     .map_err(|e| e.to_string())?;
 
-    cleanup_inflight(&state, &inflight_key);
-    notify.notify_waiters();
-    result
+    match result {
+        Ok((bytes, cached)) => {
+            if cached {
+                record_cache_write(&state, bytes.len() as u64);
+            }
+            Ok(bytes)
+        }
+        Err(e) => Err(e),
+    }
 }
 
-pub async fn get_or_generate_tiff_preview(
+/// Renders & caches high-res JPEG preview for TIFF, RAW, HEIC, or images with an active CropRecipe.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_or_generate_image_preview(
     state: Arc<AppState>,
     full_path: String,
+    ext_lower: String,
     mtime: i64,
     size: i64,
+    recipe_json: Option<String>,
+    raw_custom_exe: Option<String>,
+    heic_custom_exe: Option<String>,
 ) -> Result<Vec<u8>, String> {
     let cache_dir = state.current_cache_dir();
     let hash = media_cache_hash(&full_path, mtime, size);
-    let out_path = preview_path(&cache_dir, &hash);
+    let recipe_tag = recipe_json.as_deref().map(short_recipe_hash);
+    let out_path = preview_path(&cache_dir, &hash, recipe_tag.as_deref());
 
     if let Ok(bytes) = tokio::fs::read(&out_path).await {
+        spawn_touch_if_stale(out_path);
         return Ok(bytes);
     }
 
-    // Lightbox previews always jump to front of queue (priority 0)
+    // Lightbox previews always jump to the front of the queue (priority 0)
     let _permit = state.thumb_gate.acquire(0).await;
 
     let fp = full_path.clone();
     let op = out_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
         let path = Path::new(&fp);
-        let orientation = read_exif_orientation(path);
-        let decoded = image::open(path)
-            .map_err(|e| format!("Failed to decode TIFF {}: {}", fp, e))?;
-        let oriented = apply_orientation(decoded, orientation);
+        let mut oriented = decode_full_oriented_image(
+            path,
+            &ext_lower,
+            raw_custom_exe.as_deref(),
+            heic_custom_exe.as_deref(),
+        )?;
+
+        if let Some(ref rjson) = recipe_json {
+            if let Ok(params) = crop::parse_crop_params(rjson) {
+                oriented = CropPlugin::apply_typed(oriented, &params);
+            }
+        }
+
         let resized = resize_to_max_edge(oriented, 2560);
         let rgb = resized.to_rgb8();
 
         let mut cursor = Cursor::new(Vec::new());
         let encoder = JpegEncoder::new_with_quality(&mut cursor, 90);
         rgb.write_with_encoder(encoder)
-            .map_err(|e| format!("Failed to encode TIFF preview: {}", e))?;
+            .map_err(|e| format!("Failed to encode preview: {}", e))?;
         let bytes = cursor.into_inner();
-        let _ = write_atomic(&op, &bytes);
-        Ok(bytes)
+        let cached = write_atomic(&op, &bytes).is_ok();
+        Ok((bytes, cached))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    match res {
+        Ok((bytes, cached)) => {
+            if cached {
+                record_cache_write(&state, bytes.len() as u64);
+            }
+            Ok(bytes)
+        }
+        Err(e) => Err(e),
+    }
 }
 
-fn cleanup_inflight(state: &AppState, key: &str) {
-    if let Ok(mut map) = state.thumb_inflight.lock() {
-        map.remove(key);
+/// Ensures a browser-playable MP4 stream exists in cache for legacy video formats (.avi/.wmv/.mkv/.mts/.mov)
+/// or codecs incompatible with WebView2 (e.g. HEVC 10-bit). Deduplicates concurrent Range requests.
+pub async fn get_or_transcode_video_stream(
+    state: Arc<AppState>,
+    full_path: String,
+    mtime: i64,
+    size: i64,
+    ffmpeg_exe: PathBuf,
+) -> Result<PathBuf, String> {
+    let cache_dir = state.current_cache_dir();
+    let hash = media_cache_hash(&full_path, mtime, size);
+    let out_mp4 = video_cache_path(&cache_dir, &hash);
+
+    if out_mp4.is_file() {
+        spawn_touch_if_stale(out_mp4.clone());
+        return Ok(out_mp4);
     }
+
+    let inflight_key = format!("video_{}", hash);
+    let (notify, is_leader) = {
+        let mut map = state.thumb_inflight.lock().map_err(|_| "Lock error".to_string())?;
+        if let Some(existing) = map.get(&inflight_key) {
+            (existing.clone(), false)
+        } else {
+            let n = Arc::new(Notify::new());
+            map.insert(inflight_key.clone(), n.clone());
+            (n, true)
+        }
+    };
+
+    if !is_leader {
+        notify.notified().await;
+        if out_mp4.is_file() {
+            spawn_touch_if_stale(out_mp4.clone());
+            return Ok(out_mp4);
+        }
+    }
+
+    let _inflight_guard = is_leader.then(|| InflightGuard {
+        inflight: state.thumb_inflight.clone(),
+        key: inflight_key.clone(),
+        notify: notify.clone(),
+    });
+
+    let _permit = state.thumb_gate.acquire(0).await;
+    if out_mp4.is_file() {
+        spawn_touch_if_stale(out_mp4.clone());
+        return Ok(out_mp4);
+    }
+
+    let cancel_flag = state.register_transcode_cancel();
+    let cancel_clone = cancel_flag.clone();
+    // Acquire active-transcode guard BEFORE spawning so window close cannot observe count == 0 in the dispatch gap
+    let active_guard = state.enter_active_transcode();
+    let op = out_mp4.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _active_guard = active_guard;
+        external::transcode_video_to_mp4(
+            &ffmpeg_exe,
+            Path::new(&full_path),
+            &op,
+            Some(&cancel_clone),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|inner| inner);
+
+    state.unregister_transcode_cancel(&cancel_flag);
+    res?;
+    if let Ok(meta) = out_mp4.metadata() {
+        record_cache_write(&state, meta.len());
+    }
+    Ok(out_mp4)
 }
 
 pub fn build_drag_preview_png(cache_dir: &Path, full_path: &str, mtime: i64, size: i64) -> Vec<u8> {
     let hash = media_cache_hash(full_path, mtime, size);
-    let cached_thumb = thumb_path(cache_dir, &hash, 384);
+    let cached_thumb = thumb_path(cache_dir, &hash, 384, None);
     if let Ok(bytes) = fs::read(&cached_thumb) {
         if let Ok(img) = image::load_from_memory(&bytes) {
             let resized = resize_to_max_edge(img, 112);
@@ -271,7 +563,6 @@ pub fn build_drag_preview_png(cache_dir: &Path, full_path: &str, mtime: i64, siz
             }
         }
     }
-    // Instant fallback icon when thumbnail isn't cached yet
     include_bytes!("../../icons/128x128.png").to_vec()
 }
 
@@ -326,14 +617,525 @@ pub fn clear_cache_dir(cache_dir: &Path) -> u64 {
     before_bytes
 }
 
-#[allow(dead_code)]
-pub fn guess_image_format(ext_lower: &str) -> ImageFormat {
-    match ext_lower {
-        ".png" => ImageFormat::Png,
-        ".webp" => ImageFormat::WebP,
-        ".gif" => ImageFormat::Gif,
-        ".bmp" => ImageFormat::Bmp,
-        ".tif" | ".tiff" => ImageFormat::Tiff,
-        _ => ImageFormat::Jpeg,
+struct PruneFlagGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for PruneFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn collect_prune_candidates(
+    dir: &Path,
+    now: SystemTime,
+    total_bytes: &mut u64,
+    candidates: &mut Vec<(SystemTime, u64, PathBuf)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_prune_candidates(&path, now, total_bytes, candidates);
+        } else if ft.is_file() {
+            if is_temp_cache_file(&path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            *total_bytes = total_bytes.saturating_add(len);
+
+            let modified = meta.modified().unwrap_or(now);
+            let is_too_recent = now
+                .duration_since(modified)
+                .map(|age| age < PRUNE_MIN_FILE_AGE)
+                .unwrap_or(true);
+            if !is_too_recent {
+                candidates.push((modified, len, path));
+            }
+        }
+    }
+}
+
+/// Evicts least-recently-used cache files (by `mtime`, skipping temps & files modified < 60s ago)
+/// down to 85% of `limit_bytes` whenever total cache size exceeds `limit_bytes`.
+pub fn prune_cache_dir(cache_dir: &Path, limit_bytes: u64) -> PruneResult {
+    let now = SystemTime::now();
+    let mut total_bytes = 0u64;
+    let mut candidates = Vec::new();
+    for sub in ["thumbs", "previews"] {
+        collect_prune_candidates(&cache_dir.join(sub), now, &mut total_bytes, &mut candidates);
+    }
+
+    if total_bytes <= limit_bytes {
+        return PruneResult {
+            deleted_files: 0,
+            freed_bytes: 0,
+            remaining_bytes: total_bytes,
+        };
+    }
+
+    let target_bytes = ((limit_bytes as f64) * PRUNE_TARGET_RATIO).floor() as u64;
+    candidates.sort_by_key(|(mtime, _, _)| *mtime);
+
+    let mut remaining = total_bytes;
+    let mut deleted_files = 0u64;
+    let mut freed_bytes = 0u64;
+
+    for (_, len, path) in candidates {
+        if remaining <= target_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            remaining = remaining.saturating_sub(len);
+            freed_bytes = freed_bytes.saturating_add(len);
+            deleted_files += 1;
+        }
+    }
+
+    PruneResult {
+        deleted_files,
+        freed_bytes,
+        remaining_bytes: remaining,
+    }
+}
+
+/// Non-blocking, reentrancy-guarded LRU prune runner.
+pub fn spawn_cache_prune(state: Arc<AppState>, app: Option<AppHandle>) {
+    if state
+        .cache_prune_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let guard_flag = state.cache_prune_running.clone();
+    std::thread::spawn(move || {
+        let _guard = PruneFlagGuard(guard_flag);
+        let limit_gb = state.cache_limit_gb.load(Ordering::SeqCst).clamp(1, 256);
+        let limit_bytes = limit_gb.saturating_mul(1024 * 1024 * 1024);
+        let cache_dir = state.current_cache_dir();
+        let res = prune_cache_dir(&cache_dir, limit_bytes);
+        if res.deleted_files > 0 {
+            if let Some(app_handle) = app {
+                let _ = app_handle.emit("cache-pruned", res);
+            }
+        }
+    });
+}
+
+/// Records newly written cache bytes and schedules a background prune every 50 MB or 200 files.
+pub fn record_cache_write(state: &Arc<AppState>, bytes_written: u64) {
+    let new_bytes = state
+        .cache_bytes_written_since_prune
+        .fetch_add(bytes_written, Ordering::Relaxed)
+        .saturating_add(bytes_written);
+    let new_files = state
+        .cache_files_written_since_prune
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+
+    if new_bytes >= PRUNE_WRITE_BYTES_THRESHOLD || new_files >= PRUNE_WRITE_FILES_THRESHOLD {
+        state
+            .cache_bytes_written_since_prune
+            .store(0, Ordering::Relaxed);
+        state
+            .cache_files_written_since_prune
+            .store(0, Ordering::Relaxed);
+        spawn_cache_prune(state.clone(), None);
+    }
+}
+
+fn migrate_subdir_recursive(
+    src_root: &Path,
+    src_dir: &Path,
+    dst_root: &Path,
+    moved_files: &mut u64,
+    moved_bytes: &mut u64,
+) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let src_path = entry.path();
+        if ft.is_dir() {
+            migrate_subdir_recursive(src_root, &src_path, dst_root, moved_files, moved_bytes)?;
+            let _ = fs::remove_dir(&src_path);
+        } else if ft.is_file() {
+            if is_temp_cache_file(&src_path) {
+                continue;
+            }
+            let rel = src_path
+                .strip_prefix(src_root)
+                .map_err(|e| format!("無法計算快取相對路徑：{}", e))?;
+            let dst_path = dst_root.join(rel);
+            if dst_path.exists() {
+                continue;
+            }
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("無法建立目標快取子目錄：{}", e))?;
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+
+            if fs::rename(&src_path, &dst_path).is_err() {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_dst = dst_path.with_file_name(format!(
+                    ".bicasa_tmp_{}_{}.mig",
+                    std::process::id(),
+                    nanos
+                ));
+                if let Err(e) = fs::copy(&src_path, &tmp_dst) {
+                    let _ = fs::remove_file(&tmp_dst);
+                    return Err(format!("跨磁碟複製快取失敗（來源已保留）：{}", e));
+                }
+                if let Err(e) = fs::rename(&tmp_dst, &dst_path) {
+                    let _ = fs::remove_file(&tmp_dst);
+                    return Err(format!("完成跨磁碟搬移失敗（來源已保留）：{}", e));
+                }
+                let _ = fs::remove_file(&src_path);
+            }
+
+            *moved_files += 1;
+            *moved_bytes = moved_bytes.saturating_add(len);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_path_for_prefix_check(p: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+
+    let mut joined = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        joined.push(seg);
+    }
+
+    let mut cleaned = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+
+    let mut s = cleaned.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        s = s.to_lowercase();
+    }
+    PathBuf::from(s)
+}
+
+/// Validates that `from` and `to` do not nest or overlap — even before `to` exists on disk.
+pub fn validate_cache_dir_transition(from: &Path, to: &Path) -> Result<(), String> {
+    let from_norm = normalize_path_for_prefix_check(from);
+    let to_norm = normalize_path_for_prefix_check(to);
+    if from_norm == to_norm {
+        return Ok(());
+    }
+    if to_norm.starts_with(&from_norm) || from_norm.starts_with(&to_norm) {
+        return Err("目標快取目錄不能位於原快取目錄內（或與其巢狀重疊）".to_string());
+    }
+    Ok(())
+}
+
+/// Safely migrates existing cache files from `from` to `to` (same-volume rename or cross-volume copy+delete).
+/// Rejects identical or nested paths and never deletes a source file on error.
+pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<(u64, u64), String> {
+    validate_cache_dir_transition(from, to)?;
+    if normalize_path_for_prefix_check(from) == normalize_path_for_prefix_check(to) {
+        return Ok((0, 0));
+    }
+
+    let mut moved_files = 0u64;
+    let mut moved_bytes = 0u64;
+    for sub in ["thumbs", "previews"] {
+        let src_sub = from.join(sub);
+        let dst_sub = to.join(sub);
+        fs::create_dir_all(&dst_sub)
+            .map_err(|e| format!("無法建立目標快取目錄 {}：{}", dst_sub.display(), e))?;
+        if src_sub.is_dir() {
+            migrate_subdir_recursive(
+                &src_sub,
+                &src_sub,
+                &dst_sub,
+                &mut moved_files,
+                &mut moved_bytes,
+            )?;
+        }
+    }
+    Ok((moved_files, moved_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "bicasa_cache_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(root.join("thumbs").join("aa")).unwrap();
+        fs::create_dir_all(root.join("previews").join("bb")).unwrap();
+        root
+    }
+
+    fn write_sized_file(path: &Path, size: usize, age_secs: u64) {
+        let data = vec![0x42u8; size];
+        fs::write(path, data).unwrap();
+        let target_time = SystemTime::now() - Duration::from_secs(age_secs);
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(target_time).unwrap();
+    }
+
+    #[test]
+    fn prune_evicts_over_limit_down_to_85_percent_watermark() {
+        let root = make_temp_root("watermark");
+        for i in 0..10u64 {
+            let p = root.join("thumbs").join("aa").join(format!("f{}.webp", i));
+            write_sized_file(&p, 100, 10_000 - i * 100);
+        }
+
+        let res = prune_cache_dir(&root, 800);
+        assert_eq!(res.deleted_files, 4);
+        assert_eq!(res.freed_bytes, 400);
+        assert!(res.remaining_bytes <= (800.0 * PRUNE_TARGET_RATIO) as u64);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_keeps_recently_touched_and_evicts_oldest_first() {
+        let root = make_temp_root("lru_order");
+        let oldest = root.join("thumbs").join("aa").join("oldest.webp");
+        let touched = root.join("thumbs").join("aa").join("touched.webp");
+        let newer = root.join("previews").join("bb").join("newer.jpg");
+
+        write_sized_file(&oldest, 100, 40 * 3600);
+        write_sized_file(&touched, 100, 48 * 3600);
+        write_sized_file(&newer, 100, 2 * 3600);
+
+        touch_cache_file_if_stale(&touched);
+
+        let res = prune_cache_dir(&root, 250);
+        assert_eq!(res.deleted_files, 1);
+        assert!(!oldest.exists(), "oldest file should have been evicted");
+        assert!(touched.exists(), "recently touched file must be preserved");
+        assert!(newer.exists(), "newer file must be preserved");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_skips_temp_files_and_recent_60s_files() {
+        let root = make_temp_root("skip_safety");
+        let tmp_ext = root.join("thumbs").join("aa").join("writing.tmp");
+        let tmp_prefix = root.join("previews").join("bb").join(".bicasa_tmp_123_456.mp4");
+        let recent = root.join("thumbs").join("aa").join("fresh.webp");
+        let old = root.join("thumbs").join("aa").join("old.webp");
+
+        write_sized_file(&tmp_ext, 500, 5_000);
+        write_sized_file(&tmp_prefix, 500, 5_000);
+        write_sized_file(&recent, 200, 5);
+        write_sized_file(&old, 200, 5_000);
+
+        let res = prune_cache_dir(&root, 300);
+        assert_eq!(res.deleted_files, 1);
+        assert!(!old.exists());
+        assert!(tmp_ext.exists(), ".tmp file must be skipped");
+        assert!(tmp_prefix.exists(), ".bicasa_tmp_* file must be skipped");
+        assert!(recent.exists(), "file modified < 60s ago must be skipped");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_lowering_limit_evicts_excess_immediately() {
+        let root = make_temp_root("lower_limit");
+        for i in 0..5u64 {
+            let p = root.join("thumbs").join("aa").join(format!("item{}.webp", i));
+            write_sized_file(&p, 200, 1_000 + i * 100);
+        }
+        let res_high = prune_cache_dir(&root, 2000);
+        assert_eq!(res_high.deleted_files, 0);
+        assert_eq!(res_high.remaining_bytes, 1000);
+
+        let res_low = prune_cache_dir(&root, 500);
+        assert_eq!(res_low.deleted_files, 3);
+        assert_eq!(res_low.remaining_bytes, 400);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_cache_dir_moves_files_and_skips_temp() {
+        let src = make_temp_root("mig_src");
+        let dst = make_temp_root("mig_dst");
+        let thumb = src.join("thumbs").join("aa").join("pic.webp");
+        let tmp = src.join("thumbs").join("aa").join("temp.tmp");
+        write_sized_file(&thumb, 128, 300);
+        write_sized_file(&tmp, 64, 300);
+
+        let (moved_files, moved_bytes) = migrate_cache_dir(&src, &dst).unwrap();
+        assert_eq!(moved_files, 1);
+        assert_eq!(moved_bytes, 128);
+        assert!(!thumb.exists());
+        assert!(dst.join("thumbs").join("aa").join("pic.webp").exists());
+        assert!(tmp.exists(), "temp file must not be migrated");
+        assert!(!dst.join("thumbs").join("aa").join("temp.tmp").exists());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn inflight_guard_cleans_up_on_early_return_and_panic() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let map: Arc<Mutex<HashMap<String, Arc<Notify>>>> = Arc::new(Mutex::new(HashMap::new()));
+            let key = "thumb_key_panic".to_string();
+            let notify = Arc::new(Notify::new());
+            map.lock().unwrap().insert(key.clone(), notify.clone());
+
+            let waiter_notify = notify.clone();
+            let waiter = tokio::spawn(async move {
+                waiter_notify.notified().await;
+            });
+            tokio::task::yield_now().await;
+
+            // Simulate leader panic while holding InflightGuard
+            let map_clone = map.clone();
+            let key_clone = key.clone();
+            let notify_clone = notify.clone();
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = InflightGuard {
+                    inflight: map_clone,
+                    key: key_clone,
+                    notify: notify_clone,
+                };
+                panic!("simulated worker panic");
+            }));
+            assert!(panic_res.is_err());
+
+            assert!(
+                !map.lock().unwrap().contains_key(&key),
+                "InflightGuard must remove key on panic/unwind"
+            );
+            let woke = tokio::time::timeout(Duration::from_millis(300), waiter).await;
+            assert!(woke.is_ok(), "waiter must be notified when InflightGuard drops");
+        });
+    }
+
+    #[test]
+    fn write_atomic_writes_file_without_leaving_temp() {
+        let root = make_temp_root("write_atomic");
+        let target = root.join("thumbs").join("aa").join("ok.webp");
+        write_atomic(&target, b"hello-bicasa-cache").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"hello-bicasa-cache");
+
+        let leftover_temps: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| is_temp_cache_file(&e.path()))
+            .collect();
+        assert!(leftover_temps.is_empty(), "write_atomic must leave no temp files");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_cache_dir_transition_rejects_nested_nonexistent_target_without_creating_dirs() {
+        let root = make_temp_root("validate_nested");
+        let nested_new = root.join("thumbs").join("new_sub_cache");
+        assert!(!nested_new.exists());
+
+        let err = validate_cache_dir_transition(&root, &nested_new);
+        assert!(err.is_err(), "nested target inside source cache must be rejected");
+        assert!(!nested_new.exists(), "rejected target must not be created");
+        assert!(!nested_new.join("thumbs").exists());
+        assert!(!nested_new.join("previews").exists());
+
+        let parent = root.parent().unwrap();
+        assert!(
+            validate_cache_dir_transition(&root, parent).is_err(),
+            "parent containing source cache must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resize_to_max_edge_preserves_rgba_channels_without_corruption() {
+        let mut rgba = image::RgbaImage::new(600, 400);
+        for y in 0..400 {
+            for x in 0..600 {
+                if x < 100 || x >= 500 || y < 80 || y >= 320 {
+                    rgba.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                } else {
+                    rgba.put_pixel(x, y, image::Rgba([20, 140, 240, 255]));
+                }
+            }
+        }
+        let out = resize_to_max_edge(DynamicImage::ImageRgba8(rgba), 300);
+        assert_eq!(out.dimensions(), (300, 200));
+        assert!(out.color().has_alpha(), "RGBA alpha channel must be preserved");
+        let out_rgba = out.to_rgba8();
+        let corner = out_rgba.get_pixel(5, 5).0;
+        let center = out_rgba.get_pixel(150, 100).0;
+        assert_eq!(corner[3], 0, "transparent border must stay transparent, got {:?}", corner);
+        assert_eq!(center[3], 255, "opaque center must stay opaque, got {:?}", center);
+        assert!(
+            center[0] < 40 && center[1] > 120 && center[2] > 220,
+            "RGB channels must not shift/corrupt, got {:?}",
+            center
+        );
     }
 }

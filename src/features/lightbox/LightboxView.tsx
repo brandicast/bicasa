@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AlertCircle,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  Loader2,
   Pause,
   Play,
   Puzzle,
@@ -12,8 +14,8 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
-import { backend } from '@/lib/backend'
-import { cn, formatDuration, getExtensionLabel, hasCropChanges } from '@/lib/utils'
+import { backend, withUrlParam } from '@/lib/backend'
+import { cn, formatDuration, formatFileSize, getExtensionLabel, hasCropChanges, isLegacyVideoExt } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { MediaItem } from '@/types/bicasa'
 
@@ -25,28 +27,50 @@ interface LightboxViewProps {
   setPan: (p: { x: number; y: number }) => void
 }
 
+const LARGE_TRANSCODE_BYTES = 400 * 1024 * 1024
+
 function RealVideoPlayer({ item }: { item: MediaItem }) {
   const videoRef = useRef<HTMLVideoElement>(null)
+  const plugins = useBicasaStore((s) => s.plugins)
+  const openWithExternalApp = useBicasaStore((s) => s.openWithExternalApp)
+  const ffmpegEnabled = Boolean(plugins.find((p) => p.id === 'decoder-ffmpeg')?.enabled)
+  const isLegacyExt = isLegacyVideoExt(item.ext)
+
   const [playing, setPlaying] = useState(true)
   const [muted, setMuted] = useState(false)
   const [elapsedSec, setElapsedSec] = useState(0)
   const [durationSec, setDurationSec] = useState(Math.max(1, Math.floor((item.durationMs ?? 1000) / 1000)))
+  const [useTranscode, setUseTranscode] = useState(false)
+  const [allowLargeTranscode, setAllowLargeTranscode] = useState(false)
+  const [isLoading, setIsLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const needsLargeConfirm =
+    isLegacyExt && item.sizeBytes > LARGE_TRANSCODE_BYTES && !allowLargeTranscode
+  const activeSrc = useTranscode ? withUrlParam(item.fullUrl, 'transcode', '1') : item.fullUrl
 
   useEffect(() => {
+    if (needsLargeConfirm) return
     const el = videoRef.current
     if (!el) return
-    el.play().catch(() => setPlaying(false))
+    setIsLoading(true)
+    setLoadError(null)
+    el.src = activeSrc
+    el.load()
+    el.play()
+      .then(() => setPlaying(true))
+      .catch(() => setPlaying(false))
     return () => {
       // Guarantee immediate audio stop and stream release when switching/closing Lightbox
       el.pause()
       el.removeAttribute('src')
       el.load()
     }
-  }, [item.id, item.fullUrl])
+  }, [activeSrc, needsLargeConfirm])
 
   const togglePlay = () => {
     const el = videoRef.current
-    if (!el) return
+    if (!el || loadError) return
     if (el.paused) {
       el.play().then(() => setPlaying(true)).catch(() => {})
     } else {
@@ -55,69 +79,204 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
     }
   }
 
+  const triggerTranscodeFallback = () => {
+    if (!useTranscode && !isLegacyExt && ffmpegEnabled) {
+      setUseTranscode(true)
+      setIsLoading(true)
+      setLoadError(null)
+      return true
+    }
+    return false
+  }
+
+  if (needsLargeConfirm) {
+    return (
+      <div className="relative flex h-full w-full min-w-0 max-h-full max-w-full flex-col items-center justify-center px-6 py-4 overflow-hidden">
+        <div className="relative flex min-h-[280px] min-w-[400px] max-h-[calc(100vh-200px)] max-w-full items-center justify-center overflow-hidden rounded-[8px] bg-black shadow-[0_20px_60px_rgba(0,0,0,0.65)] ring-1 ring-white/10">
+          <img
+            src={item.thumbUrl}
+            alt={item.filename}
+            draggable={false}
+            className="block max-h-[calc(100vh-200px)] max-w-full w-auto h-auto object-contain opacity-45 blur-[1px]"
+          />
+          <div className="absolute inset-0 flex items-center justify-center p-6">
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-[10px] border border-white/15 bg-[#141418]/90 px-6 py-5 text-center shadow-2xl backdrop-blur-md">
+              <span className="rounded-[4px] bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-amber-300 ring-1 ring-amber-500/30">
+                {getExtensionLabel(item.ext)} · {formatFileSize(item.sizeBytes)}
+              </span>
+              <p className="text-[12px] leading-relaxed text-white/85">
+                此舊格式影片檔案較大（如 MiniDV 影帶），內建轉碼需要較長時間並占用快取磁碟空間。建議直接使用外部播放器秒開。
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => openWithExternalApp(item.fullPath)}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  外部播放器秒開（推薦）
+                </Button>
+                <Button
+                  variant="default"
+                  size="sm"
+                  onClick={() => setAllowLargeTranscode(true)}
+                >
+                  仍要內建轉碼播放
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="relative flex h-full w-full min-w-0 max-h-full max-w-full flex-col items-center justify-center px-6 py-4 overflow-hidden">
-      <div className="relative flex max-h-[calc(100vh-200px)] max-w-full items-center justify-center overflow-hidden rounded-[8px] bg-black shadow-[0_20px_60px_rgba(0,0,0,0.65)] ring-1 ring-white/10">
+      <div
+        className={cn(
+          'relative flex max-h-[calc(100vh-200px)] max-w-full items-center justify-center overflow-hidden rounded-[8px] bg-black shadow-[0_20px_60px_rgba(0,0,0,0.65)] ring-1 ring-white/10',
+          (isLoading || loadError) && 'min-h-[240px] min-w-[360px]',
+        )}
+      >
         <video
           ref={videoRef}
-          src={item.fullUrl}
           muted={muted}
           playsInline
+          preload="auto"
           onClick={togglePlay}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
+          onCanPlay={() => {
+            setIsLoading(false)
+            setLoadError(null)
+          }}
           onLoadedMetadata={(e) => {
             const d = e.currentTarget.duration
             if (Number.isFinite(d) && d > 0) setDurationSec(d)
+            if (e.currentTarget.videoWidth === 0) {
+              triggerTranscodeFallback()
+            }
+          }}
+          onLoadedData={(e) => {
+            if (e.currentTarget.videoWidth === 0) {
+              triggerTranscodeFallback()
+            } else {
+              setIsLoading(false)
+            }
+          }}
+          onError={() => {
+            if (triggerTranscodeFallback()) return
+            setIsLoading(false)
+            setPlaying(false)
+            setLoadError(
+              isLegacyExt && !ffmpegEnabled
+                ? '此舊式影片格式需要啟用「FFmpeg 影音轉碼外掛」才能內建播放。'
+                : '內建播放器無法解碼此影片格式或轉碼失敗。',
+            )
           }}
           onTimeUpdate={(e) => setElapsedSec(e.currentTarget.currentTime)}
-          className="block max-h-[calc(100vh-200px)] max-w-full w-auto h-auto object-contain cursor-pointer"
+          className={cn(
+            'block max-h-[calc(100vh-200px)] max-w-full w-auto h-auto object-contain cursor-pointer',
+            loadError && 'hidden',
+          )}
         />
 
-        <div className="absolute bottom-3 left-3 right-3 flex items-center gap-3 rounded-[8px] border border-white/10 bg-[#141418]/85 px-3 py-2 backdrop-blur-md">
-          <button
-            type="button"
-            onClick={togglePlay}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-white hover:bg-white/10 cursor-pointer"
-            aria-label={playing ? '暫停' : '播放'}
-          >
-            {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
-          </button>
+        {isLoading && !loadError && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/55 text-white/85 backdrop-blur-[2px]">
+            <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
+            <span className="text-[12px] font-medium">
+              {isLegacyExt || useTranscode ? '正在轉碼預覽影片…' : '載入影片中…'}
+            </span>
+            {(isLegacyExt || useTranscode) && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void backend.cancelVideoTranscodes().catch(() => {})
+                  const el = videoRef.current
+                  if (el) {
+                    el.pause()
+                    el.removeAttribute('src')
+                    el.load()
+                  }
+                  if (isLegacyExt && item.sizeBytes > LARGE_TRANSCODE_BYTES) {
+                    setAllowLargeTranscode(false)
+                  } else {
+                    setIsLoading(false)
+                    setLoadError('已取消內建轉碼，你可以改用外部播放器開啟。')
+                  }
+                }}
+                className="border-white/25 bg-black/50 text-white hover:bg-black/75"
+              >
+                取消轉碼
+              </Button>
+            )}
+          </div>
+        )}
 
-          <span className="tabular-nums text-[11px] text-white/80">
-            {formatDuration(elapsedSec * 1000)}
-          </span>
+        {loadError && (
+          <div className="flex max-w-sm flex-col items-center gap-3 px-6 py-8 text-center">
+            <AlertCircle className="h-7 w-7 text-amber-400" />
+            <p className="text-[12px] leading-relaxed text-white/85">{loadError}</p>
+            <Button
+              variant="default"
+              size="sm"
+              onClick={() => openWithExternalApp(item.fullPath)}
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              外部程式開啟
+            </Button>
+          </div>
+        )}
 
-          <input
-            id="real-video-seek"
-            name="videoSeek"
-            type="range"
-            min={0}
-            max={durationSec}
-            step={0.1}
-            value={elapsedSec}
-            onChange={(e) => {
-              const t = Number(e.target.value)
-              if (videoRef.current) videoRef.current.currentTime = t
-              setElapsedSec(t)
-            }}
-            className="h-1 flex-1 cursor-pointer appearance-none rounded-full bg-white/20 accent-[var(--accent)]"
-            aria-label="影片播放進度"
-          />
+        {!loadError && (
+          <div className="absolute bottom-3 left-3 right-3 flex items-center gap-3 rounded-[8px] border border-white/10 bg-[#141418]/85 px-3 py-2 backdrop-blur-md">
+            <button
+              type="button"
+              onClick={togglePlay}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-white hover:bg-white/10 cursor-pointer"
+              aria-label={playing ? '暫停' : '播放'}
+            >
+              {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
+            </button>
 
-          <span className="tabular-nums text-[11px] text-white/55">
-            {formatDuration(durationSec * 1000)}
-          </span>
+            <span className="tabular-nums text-[11px] text-white/80">
+              {formatDuration(elapsedSec * 1000)}
+            </span>
 
-          <button
-            type="button"
-            onClick={() => setMuted((m) => !m)}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-white/80 hover:bg-white/10 hover:text-white cursor-pointer"
-            aria-label={muted ? '取消靜音' : '靜音'}
-          >
-            {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-          </button>
-        </div>
+            <input
+              id="real-video-seek"
+              name="videoSeek"
+              type="range"
+              min={0}
+              max={durationSec}
+              step={0.1}
+              value={elapsedSec}
+              onChange={(e) => {
+                const t = Number(e.target.value)
+                if (videoRef.current) videoRef.current.currentTime = t
+                setElapsedSec(t)
+              }}
+              className="h-1 flex-1 cursor-pointer appearance-none rounded-full bg-white/20 accent-[var(--accent)]"
+              aria-label="影片播放進度"
+            />
+
+            <span className="tabular-nums text-[11px] text-white/55">
+              {formatDuration(durationSec * 1000)}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setMuted((m) => !m)}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-white/80 hover:bg-white/10 hover:text-white cursor-pointer"
+              aria-label={muted ? '取消靜音' : '靜音'}
+            >
+              {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -250,7 +409,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const openLightbox = useBicasaStore((s) => s.openLightbox)
   const stepLightbox = useBicasaStore((s) => s.stepLightbox)
   const openSettings = useBicasaStore((s) => s.openSettings)
-  const pushToast = useBicasaStore((s) => s.pushToast)
+  const openWithExternalApp = useBicasaStore((s) => s.openWithExternalApp)
   const navigateToPersonDetail = useBicasaStore((s) => s.navigateToPersonDetail)
   const renamePerson = useBicasaStore((s) => s.renamePerson)
 
@@ -450,7 +609,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
               </Button>
               <Button
                 variant="default"
-                onClick={() => pushToast(`模擬：以外部系統播放器開啟 ${item.filename}`, 'info')}
+                onClick={() => openWithExternalApp(item.fullPath)}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 外部程式開啟
@@ -458,7 +617,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
             </div>
           </div>
         ) : item.mediaType === 'video' ? (
-          backendMode === 'tauri' ? <RealVideoPlayer item={item} /> : <MockVideoPlayer item={item} />
+          backendMode === 'tauri' ? <RealVideoPlayer key={item.id} item={item} /> : <MockVideoPlayer item={item} />
         ) : (
           <div
             className="relative flex h-full w-full min-w-0 items-center justify-center px-10 py-4"
@@ -474,7 +633,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                 draggable={false}
                 className="block max-h-[calc(100vh-156px)] max-w-full w-auto h-auto rounded-[2px] object-contain shadow-[0_24px_80px_rgba(0,0,0,0.65)]"
                 style={
-                  isEdited && recipe
+                  backendMode === 'mock' && isEdited && recipe
                     ? {
                         transform: `rotate(${recipe.rotate90 + recipe.straightenDeg}deg)`,
                       }

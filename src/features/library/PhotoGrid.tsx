@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Crop, Folder, Heart, Loader2, Play, RefreshCw, RotateCcw } from 'lucide-react'
+import { ChevronDown, ChevronUp, Crop, Folder, Heart, Loader2, Play, RefreshCw, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
 import { backend } from '@/lib/backend'
-import { cn, formatDuration, getExtensionLabel, hasCropChanges } from '@/lib/utils'
-import { useBicasaStore } from '@/stores/useBicasaStore'
+import { cn, formatDuration, getExtensionLabel, hasCropChanges, isSpecialMediaExt } from '@/lib/utils'
+import { MAX_MEDIA_LOAD_LIMIT, useBicasaStore } from '@/stores/useBicasaStore'
 import type { MediaItem } from '@/types/bicasa'
+
+const SUBFOLDER_COLLAPSE_THRESHOLD = 16
 
 interface PhotoGridProps {
   items: MediaItem[]
@@ -73,8 +75,11 @@ function ThumbnailImage({
 
 export function PhotoGrid({ items }: PhotoGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const headerContainerRef = useRef<HTMLDivElement>(null)
   const dragPendingRef = useRef<{ id: string; startX: number; startY: number } | null>(null)
   const [containerWidth, setContainerWidth] = useState(960)
+  const [headerOffset, setHeaderOffset] = useState(0)
+  const [subfoldersExpanded, setSubfoldersExpanded] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ item: MediaItem; x: number; y: number } | null>(null)
 
   const gridColumns = useBicasaStore((s) => s.gridColumns)
@@ -91,7 +96,11 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const backendMode = useBicasaStore((s) => s.backendMode)
   const autoScanningFolderId = useBicasaStore((s) => s.autoScanningFolderId)
   const unscannedFolderCount = useBicasaStore((s) => s.unscannedFolderCount)
+  const globalTotalMedia = useBicasaStore((s) => s.globalTotalMedia)
+  const globalFavoriteCount = useBicasaStore((s) => s.globalFavoriteCount)
+  const gentleBgIndex = useBicasaStore((s) => s.gentleBgIndex)
   const scanProgress = useBicasaStore((s) => s.scanProgress)
+  const mediaLoadLimit = useBicasaStore((s) => s.mediaLoadLimit)
 
   const setSelectedMediaId = useBicasaStore((s) => s.setSelectedMediaId)
   const setGridColumns = useBicasaStore((s) => s.setGridColumns)
@@ -101,6 +110,8 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const navigateToPeople = useBicasaStore((s) => s.navigateToPeople)
   const navigateToFolder = useBicasaStore((s) => s.navigateToFolder)
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
+  const scanFolderSubtreeNow = useBicasaStore((s) => s.scanFolderSubtreeNow)
+  const loadAllMediaInView = useBicasaStore((s) => s.loadAllMediaInView)
 
   // Track container width smoothly with ResizeObserver
   useEffect(() => {
@@ -118,8 +129,12 @@ export function PhotoGrid({ items }: PhotoGridProps) {
     return () => observer.disconnect()
   }, [])
 
-  // Reset scroll to top whenever switching folders or library views
+  // Reset subfolder expansion & scroll to top whenever switching folders or library views
   // (Returning from Lightbox never unmounts PhotoGrid, so scrollTop stays exact to the pixel!)
+  useEffect(() => {
+    setSubfoldersExpanded(false)
+  }, [activeFolderId])
+
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
@@ -172,12 +187,13 @@ export function PhotoGrid({ items }: PhotoGridProps) {
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowHeight,
-    overscan: 1,
+    overscan: 2,
+    scrollMargin: headerOffset,
   })
 
   useEffect(() => {
     virtualizer.measure()
-  }, [rowHeight, cols, virtualizer])
+  }, [rowHeight, cols, headerOffset, virtualizer])
 
   // If user stepped to a different photo inside Lightbox and returned, gently bring it into view
   // only if it's outside the current viewport (if already visible, scrollTop doesn't move a pixel!)
@@ -206,15 +222,53 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       .map((id) => folders[id])
       .filter((f): f is NonNullable<typeof f> => Boolean(f))
   }, [activeFolder, folders])
+  const visibleChildFolders = useMemo(() => {
+    if (subfoldersExpanded || childFolders.length <= SUBFOLDER_COLLAPSE_THRESHOLD) {
+      return childFolders
+    }
+    return childFolders.slice(0, SUBFOLDER_COLLAPSE_THRESHOLD)
+  }, [childFolders, subfoldersExpanded])
   const isAutoScanningHere = Boolean(
     activeFolder && autoScanningFolderId === activeFolder.id,
   )
+
+  // Measure header area (partial-index banners + subfolder strip) so virtualizer scrollMargin stays exact
+  useLayoutEffect(() => {
+    const el = headerContainerRef.current
+    if (!el) {
+      setHeaderOffset(0)
+      return
+    }
+    const sync = () => {
+      const next = Math.round(el.offsetHeight)
+      setHeaderOffset((prev) => (prev === next ? prev : next))
+    }
+    sync()
+    const observer = new ResizeObserver(sync)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [activeView, activeFolderId, visibleChildFolders.length, isAutoScanningHere, scanProgress])
 
   const videoCount = useMemo(
     () => items.filter((m) => m.mediaType === 'video').length,
     [items],
   )
   const favCount = useMemo(() => items.filter((m) => m.isFavorite).length, [items])
+  const folderUnscannedCount = activeFolder?.unscannedSubtreeCount ?? 0
+  const hasUnscannedInView =
+    backendMode === 'tauri' &&
+    ((activeView === 'folder' && folderUnscannedCount > 0) ||
+      (activeView === 'all' && unscannedFolderCount > 0))
+  const knownIndexedTotal =
+    backendMode === 'tauri'
+      ? activeView === 'folder' && activeFolder
+        ? (activeFolder.subtreeMediaCount ?? items.length)
+        : activeView === 'all'
+          ? globalTotalMedia
+          : activeView === 'favorites'
+            ? globalFavoriteCount
+            : items.length
+      : items.length
 
   const handleOpen = (id: string) => {
     if (scrollRef.current) {
@@ -255,67 +309,125 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       )}
 
       {/* Virtualized Grid Viewport */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto overflow-x-hidden">
-        {/* All-Media Partial Index Hint (explains why only scanned folders appear until indexed) */}
-        {activeView === 'all' &&
-          backendMode === 'tauri' &&
-          unscannedFolderCount > 0 && (
-            <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2 text-[12px]">
-              <span className="text-[var(--text-secondary)]">
-                {scanProgress
-                  ? `背景建立索引中：已掃描 ${scanProgress.scannedFolders} / ${scanProgress.totalKnownFolders} 個資料夾（已索引 ${scanProgress.indexedMedia} 筆）…`
-                  : `目前顯示已索引的 ${items.length} 個項目（尚有 ${unscannedFolderCount} 個資料夾未掃描）`}
-              </span>
-              {!scanProgress && libraryRoots.length > 0 && (
+      <div ref={scrollRef} className="relative flex-1 overflow-y-auto overflow-x-hidden">
+        {/* Opaque, layer-isolated header block measured into virtualizer scrollMargin (prevents WebView2 black gaps) */}
+        <div
+          ref={headerContainerRef}
+          className="relative z-[1] flow-root bg-[var(--bg-canvas)]"
+        >
+          {/* All-Media Partial Index Hint (explains why only scanned folders appear until indexed) */}
+          {activeView === 'all' &&
+            backendMode === 'tauri' &&
+            unscannedFolderCount > 0 && (
+              <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2 text-[12px]">
+                <span className="text-[var(--text-secondary)]">
+                  {scanProgress
+                    ? `背景建立索引中：已掃描 ${scanProgress.scannedFolders} / ${scanProgress.totalKnownFolders} 個資料夾（已索引 ${scanProgress.indexedMedia} 筆）…`
+                    : `目前顯示已索引的 ${items.length} 個項目（尚有 ${unscannedFolderCount} 個資料夾未掃描）`}
+                </span>
+                {!scanProgress && libraryRoots.length > 0 && (
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => startIndexRoot(libraryRoots[0].id)}
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    背景建立完整索引
+                  </Button>
+                )}
+              </div>
+            )}
+
+          {/* Honest Partial-Index Hint for Folder View */}
+          {activeView === 'folder' &&
+            backendMode === 'tauri' &&
+            activeFolder &&
+            folderUnscannedCount > 0 &&
+            !isAutoScanningHere &&
+            !scanProgress && (
+              <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2 text-[12px]">
+                <span className="text-[var(--text-secondary)]">
+                  {`目前僅顯示已掃描的部分項目（尚有 ${folderUnscannedCount} 個子資料夾未掃描${gentleBgIndex ? ' · 背景索引中' : ''}）`}
+                </span>
                 <Button
                   variant="default"
                   size="sm"
-                  onClick={() => startIndexRoot(libraryRoots[0].id)}
+                  onClick={() =>
+                    activeFolder.parentId === null
+                      ? startIndexRoot(activeFolder.rootId)
+                      : scanFolderSubtreeNow(activeFolder.id)
+                  }
                 >
                   <RefreshCw className="h-3 w-3" />
-                  背景建立完整索引
+                  立即完整掃描
                 </Button>
-              )}
-            </div>
-          )}
+              </div>
+            )}
 
-        {/* Subfolder Navigation Cards Strip (always visible when current folder has subfolders) */}
-        {childFolders.length > 0 && (
-          <div className="px-4 pt-4 pb-2 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                子資料夾 ({childFolders.length})
-              </span>
-              {isAutoScanningHere && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  正在自動載入子資料夾照片…
+          {/* Subfolder Navigation Cards Strip (always visible when current folder has subfolders) */}
+          {childFolders.length > 0 && (
+            <div className="px-4 pt-4 pb-2 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                  子資料夾 ({childFolders.length})
                 </span>
-              )}
-            </div>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8">
-              {childFolders.map((child) => (
-                <button
-                  key={child.id}
-                  type="button"
-                  onClick={() => navigateToFolder(child.id)}
-                  className="group flex items-center gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 py-2 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-                  title={child.fullPath}
-                >
-                  <Folder className="h-4 w-4 shrink-0 text-[var(--accent-text)] opacity-85 group-hover:opacity-100" />
-                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--text-primary)]">
-                    {child.name}
-                  </span>
-                  {(child.subtreeMediaCount ?? child.directMediaCount ?? 0) > 0 && (
-                    <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
-                      {child.subtreeMediaCount ?? child.directMediaCount}
+                <div className="flex items-center gap-2">
+                  {isAutoScanningHere && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      正在自動載入子資料夾照片…
                     </span>
                   )}
-                </button>
-              ))}
+                  {childFolders.length > SUBFOLDER_COLLAPSE_THRESHOLD && (
+                    <button
+                      type="button"
+                      onClick={() => setSubfoldersExpanded((v) => !v)}
+                      className="inline-flex h-6 items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                    >
+                      {subfoldersExpanded ? (
+                        <>
+                          <ChevronUp className="h-3 w-3" />
+                          收合子資料夾
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="h-3 w-3" />
+                          展開全部 ({childFolders.length})
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8">
+                {visibleChildFolders.map((child) => (
+                  <button
+                    key={child.id}
+                    type="button"
+                    onClick={() => navigateToFolder(child.id)}
+                    className="group flex items-center gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 py-2 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                    title={child.fullPath}
+                  >
+                    <Folder className="h-4 w-4 shrink-0 text-[var(--accent-text)] opacity-85 group-hover:opacity-100" />
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--text-primary)]">
+                      {child.name}
+                    </span>
+                    {backendMode === 'tauri' && !child.lastScannedAt ? (
+                      <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                        未掃描
+                      </span>
+                    ) : (child.subtreeMediaCount ?? child.directMediaCount ?? 0) > 0 ? (
+                      <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
+                        {child.subtreeMediaCount ?? child.directMediaCount}
+                        {backendMode === 'tauri' && (child.unscannedSubtreeCount ?? 0) > 0 ? '+' : ''}
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
         {items.length === 0 ? (
           isAutoScanningHere ? (
@@ -330,15 +442,26 @@ export function PhotoGrid({ items }: PhotoGridProps) {
               <p className="text-[13px] text-[var(--text-secondary)]">
                 此目錄本身沒有直接存放照片。請點選上方子資料夾瀏覽，或一次建立全部索引。
               </p>
-              {backendMode === 'tauri' && activeFolder && activeFolder.parentId === null && (
-                <Button
-                  variant="default"
-                  size="sm"
-                  onClick={() => startIndexRoot(activeFolder.rootId)}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  背景掃描全部子目錄
-                </Button>
+              {backendMode === 'tauri' && activeFolder && (
+                activeFolder.parentId === null ? (
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => startIndexRoot(activeFolder.rootId)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    掃描「{activeFolder.name}」全部子目錄
+                  </Button>
+                ) : (
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => scanFolderSubtreeNow(activeFolder.id)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    掃描「{activeFolder.name}」所有子資料夾
+                  </Button>
+                )
               )}
             </div>
           ) : (
@@ -363,7 +486,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                   key={vRow.key}
                   className="absolute left-0 right-0 flex"
                   style={{
-                    top: `${paddingX + vRow.start}px`,
+                    top: `${paddingX + vRow.start - virtualizer.options.scrollMargin}px`,
                     paddingLeft: `${paddingX}px`,
                     paddingRight: `${paddingX}px`,
                     gap: `${gap}px`,
@@ -374,11 +497,11 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                     const isSelected = selectedMediaId === item.id
                     const recipe = editRecipes[item.id]
                     const isEdited = hasCropChanges(recipe)
-                    const isSpecialFormat = ['.avi', '.heic', '.cr3', '.cr2', '.arw', '.nef', '.dng', '.mkv', '.wmv', '.tif', '.tiff'].includes(item.ext.toLowerCase())
+                    const isSpecialFormat = isSpecialMediaExt(item.ext)
                     const flatIndex = vRow.index * cols + colIdx
                     const prioritizedThumbUrl = appendPriority(item.thumbUrl, flatIndex)
                     const editedStyle =
-                      isEdited && recipe
+                      backendMode === 'mock' && isEdited && recipe
                         ? {
                             transform: `rotate(${recipe.rotate90 + recipe.straightenDeg}deg) scale(${Math.max(1.04, 1 / Math.max(recipe.w, recipe.h))})`,
                           }
@@ -467,18 +590,22 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                             <Heart className={cn('h-3 w-3', item.isFavorite && 'fill-current')} />
                           </button>
 
-                          {/* Bottom-right video duration pill / format badge */}
+                          {/* Bottom-right video play pill (no video extension badge) / static special image format badge */}
                           {(item.mediaType === 'video' || isSpecialFormat) && (
                             <div className="pointer-events-none absolute bottom-1.5 right-1.5 flex items-center gap-1">
-                              {isSpecialFormat && (
+                              {item.mediaType === 'video' ? (
+                                <span
+                                  className={cn(
+                                    'tabular-nums inline-flex items-center justify-center rounded-[4px] bg-black/70 text-white backdrop-blur-sm',
+                                    item.durationMs ? 'gap-1 px-1.5 py-0.5 text-[11px] font-semibold' : 'h-5 w-5',
+                                  )}
+                                >
+                                  <Play className="h-2.5 w-2.5 fill-current" />
+                                  {item.durationMs ? formatDuration(item.durationMs) : null}
+                                </span>
+                              ) : (
                                 <span className="rounded-[4px] bg-black/68 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-white/90 backdrop-blur-sm">
                                   {getExtensionLabel(item.ext)}
-                                </span>
-                              )}
-                              {item.mediaType === 'video' && item.durationMs && (
-                                <span className="tabular-nums inline-flex items-center gap-1 rounded-[4px] bg-black/70 px-1.5 py-0.5 text-[11px] font-semibold text-white backdrop-blur-sm">
-                                  <Play className="h-2.5 w-2.5 fill-current" />
-                                  {formatDuration(item.durationMs)}
                                 </span>
                               )}
                             </div>
@@ -504,12 +631,35 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       {/* Minimal Bottom Status Bar */}
       <footer className="chrome-select-none flex h-7 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 px-3.5 text-[11px] text-[var(--text-muted)]">
         <div className="flex items-center gap-3 tabular-nums">
-          <span>{items.length} 個項目</span>
+          <span>
+            {items.length}
+            {hasUnscannedInView ? '+' : ''} 個項目
+          </span>
+          {knownIndexedTotal > items.length && (
+            <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+              {items.length >= MAX_MEDIA_LOAD_LIMIT || mediaLoadLimit >= MAX_MEDIA_LOAD_LIMIT ? (
+                <span>
+                  （共 {knownIndexedTotal} 個已索引 · 已達單次顯示上限 {MAX_MEDIA_LOAD_LIMIT.toLocaleString()}）
+                </span>
+              ) : (
+                <>
+                  （共 {knownIndexedTotal} 個已索引）
+                  <button
+                    type="button"
+                    onClick={() => void loadAllMediaInView(knownIndexedTotal)}
+                    className="inline-flex h-5 items-center rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+                  >
+                    載入全部
+                  </button>
+                </>
+              )}
+            </span>
+          )}
           {videoCount > 0 && <span>{videoCount} 部影片</span>}
           {favCount > 0 && <span>{favCount} 個收藏</span>}
         </div>
         <div className="hidden items-center gap-3 sm:flex">
-          <span>雙擊或按 Enter 進入暗房檢視</span>
+          <span>雙擊或按 Enter 開啟檢視</span>
           <span>按 <kbd className="rounded bg-[var(--bg-chip)] px-1 py-0.5 font-sans text-[10px]">i</kbd> 開啟資訊面板</span>
         </div>
       </footer>

@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Download,
   RotateCcw,
   RotateCw,
   ArrowLeftRight,
+  AlertTriangle,
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -16,7 +17,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { cn } from '@/lib/utils'
+import { backend, bicasaRawMediaUrl, saveFileDialog } from '@/lib/backend'
+import { cn, formatFileSize } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { AspectPreset, CropRecipe } from '@/types/bicasa'
 
@@ -36,6 +38,7 @@ function clamp(val: number, min: number, max: number) {
 }
 
 export function CropEditor() {
+  const backendMode = useBicasaStore((s) => s.backendMode)
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
   const editRecipes = useBicasaStore((s) => s.editRecipes)
@@ -43,6 +46,7 @@ export function CropEditor() {
   const saveCropRecipe = useBicasaStore((s) => s.saveCropRecipe)
   const resetCropRecipe = useBicasaStore((s) => s.resetCropRecipe)
   const exitCropMode = useBicasaStore((s) => s.exitCropMode)
+  const reloadMediaForCurrentView = useBicasaStore((s) => s.reloadMediaForCurrentView)
   const pushToast = useBicasaStore((s) => s.pushToast)
 
   const item = lightboxMediaId ? mediaItems.find((m) => m.id === lightboxMediaId) ?? null : null
@@ -59,7 +63,15 @@ export function CropEditor() {
   const [straightenDeg, setStraightenDeg] = useState(existing?.straightenDeg ?? 0)
   const [rotate90, setRotate90] = useState<0 | 90 | 180 | 270>(existing?.rotate90 ?? 0)
   const [exportOpen, setExportOpen] = useState(false)
+  const [exportFormat, setExportFormat] = useState<'jpg' | 'png' | 'webp'>('jpg')
+  const [exportQuality, setExportQuality] = useState(92)
+  const [isExporting, setIsExporting] = useState(false)
+  const [isSaving, setIsSaving] = useState(false)
+  const [overwriteConfirm, setOverwriteConfirm] = useState(false)
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null)
+  const [stageSize, setStageSize] = useState({ w: 640, h: 480 })
 
+  const stageRef = useRef<HTMLDivElement>(null)
   const frameRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<{
     handle: DragHandle
@@ -68,17 +80,127 @@ export function CropEditor() {
     initial: { x: number; y: number; w: number; h: number }
   } | null>(null)
 
+  const itemId = item?.id ?? null
+
+  useEffect(() => {
+    setNaturalSize(null)
+  }, [itemId])
+
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const update = (w: number, h: number) => {
+      setStageSize({
+        w: Math.max(120, w - 48),
+        h: Math.max(120, h - 48),
+      })
+    }
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        update(entry.contentRect.width, entry.contentRect.height)
+      }
+    })
+    observer.observe(el)
+    update(el.clientWidth, el.clientHeight)
+    return () => observer.disconnect()
+  }, [itemId])
+
+  const natW = naturalSize?.w || item?.width || 1
+  const natH = naturalSize?.h || item?.height || 1
+  const rotated = rotate90 % 180 !== 0
+  const effW = rotated ? natH : natW
+  const effH = rotated ? natW : natH
+  const fitScale = Math.min(stageSize.w / effW, stageSize.h / effH)
+  const frameW = Math.max(1, Math.floor(effW * fitScale))
+  const frameH = Math.max(1, Math.floor(effH * fitScale))
+
   const imageAspect = useMemo(() => {
     if (!item) return 4 / 3
-    const rotated = rotate90 % 180 !== 0
-    return rotated ? item.height / item.width : item.width / item.height
-  }, [item, rotate90])
+    return effW / effH
+  }, [item, effW, effH])
 
   if (!item) return null
 
-  const outputWidth = Math.max(1, Math.round(item.width * crop.w))
-  const outputHeight = Math.max(1, Math.round(item.height * crop.h))
-  const exportFilename = item.filename.replace(/(\.[^.]+)$/, '_cropped.jpg')
+  const outputWidth = Math.max(1, Math.round(effW * crop.w))
+  const outputHeight = Math.max(1, Math.round(effH * crop.h))
+  const exportFilename = item.filename.replace(/(\.[^.]+)$/, `_cropped.${exportFormat}`)
+  const canOverwriteOriginal = ['.jpg', '.jpeg', '.png', '.webp'].includes(item.ext.toLowerCase())
+  const absStraighten = Math.abs(straightenDeg)
+  const straightenZoom =
+    absStraighten <= 0.05
+      ? 1
+      : (Math.cos((absStraighten * Math.PI) / 180) +
+          Math.max(effW / effH, effH / effW) * Math.sin((absStraighten * Math.PI) / 180)) *
+        1.002
+  const rawImageUrl =
+    backendMode === 'tauri' ? bicasaRawMediaUrl(item.id) : item.fullUrl
+
+  const buildCurrentRecipe = (): CropRecipe => ({
+    x: Number(crop.x.toFixed(4)),
+    y: Number(crop.y.toFixed(4)),
+    w: Number(crop.w.toFixed(4)),
+    h: Number(crop.h.toFixed(4)),
+    aspectPreset,
+    straightenDeg: Number(straightenDeg.toFixed(1)),
+    rotate90,
+    updatedAt: new Date().toISOString(),
+  })
+
+  const handleExportCopy = async () => {
+    const recipe = buildCurrentRecipe()
+    if (backendMode !== 'tauri') {
+      setExportOpen(false)
+      pushToast(`已模擬匯出副本「${exportFilename}」（原圖保留完整）`, 'success')
+      return
+    }
+    const dest = await saveFileDialog(exportFilename, '匯出裁切副本')
+    if (!dest) return
+    setIsExporting(true)
+    try {
+      const res = await backend.exportEditedMedia({
+        mediaId: Number(item.id),
+        recipeJson: JSON.stringify(recipe),
+        destPath: dest,
+        format: exportFormat,
+        quality: exportQuality,
+        overwriteOriginal: false,
+      })
+      setExportOpen(false)
+      pushToast(
+        `已匯出 ${res.width}×${res.height}（${formatFileSize(res.sizeBytes)}）· 原圖未變更`,
+        'success',
+      )
+    } catch (err) {
+      pushToast(`匯出失敗：${String(err)}`, 'error')
+    } finally {
+      setIsExporting(false)
+    }
+  }
+
+  const handleOverwriteOriginal = async () => {
+    if (!overwriteConfirm) return
+    const recipe = buildCurrentRecipe()
+    setIsExporting(true)
+    try {
+      const res = await backend.exportEditedMedia({
+        mediaId: Number(item.id),
+        recipeJson: JSON.stringify(recipe),
+        destPath: item.fullPath,
+        format: exportFormat,
+        quality: exportQuality,
+        overwriteOriginal: true,
+      })
+      setExportOpen(false)
+      setOverwriteConfirm(false)
+      await reloadMediaForCurrentView()
+      exitCropMode()
+      pushToast(`已覆寫原檔（${res.width}×${res.height}）`, 'success')
+    } catch (err) {
+      pushToast(`覆寫失敗：${String(err)}`, 'error')
+    } finally {
+      setIsExporting(false)
+    }
+  }
 
   const applyAspectPreset = (preset: AspectPreset, swapped = portraitSwap) => {
     setAspectPreset(preset)
@@ -165,7 +287,8 @@ export function CropEditor() {
     dragRef.current = null
   }
 
-  const handleApply = () => {
+  const handleApply = async () => {
+    if (isSaving) return
     const recipe: CropRecipe = {
       x: Number(crop.x.toFixed(4)),
       y: Number(crop.y.toFixed(4)),
@@ -176,35 +299,60 @@ export function CropEditor() {
       rotate90,
       updatedAt: new Date().toISOString(),
     }
-    saveCropRecipe(item.id, recipe)
-    exitCropMode()
+    setIsSaving(true)
+    try {
+      await saveCropRecipe(item.id, recipe)
+      exitCropMode()
+    } finally {
+      setIsSaving(false)
+    }
   }
 
-  const handleReset = () => {
-    setCrop({ x: 0, y: 0, w: 1, h: 1 })
-    setAspectPreset('free')
-    setStraightenDeg(0)
-    setRotate90(0)
-    resetCropRecipe(item.id)
+  const handleReset = async () => {
+    if (isSaving) return
+    setIsSaving(true)
+    try {
+      setCrop({ x: 0, y: 0, w: 1, h: 1 })
+      setAspectPreset('free')
+      setStraightenDeg(0)
+      setRotate90(0)
+      await resetCropRecipe(item.id)
+    } finally {
+      setIsSaving(false)
+    }
   }
 
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden bg-[var(--bg-canvas)]">
       {/* Interactive Crop Canvas */}
       <div
-        className="relative flex flex-1 min-w-0 items-center justify-center p-10 select-none overflow-hidden"
+        ref={stageRef}
+        className="relative flex flex-1 min-w-0 min-h-0 items-center justify-center p-6 select-none overflow-hidden"
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
       >
-        <div ref={frameRef} className="relative inline-block overflow-hidden rounded-[2px] shadow-2xl">
+        <div
+          ref={frameRef}
+          className="relative shrink-0 overflow-hidden rounded-[2px] bg-black/20 shadow-2xl"
+          style={{ width: frameW, height: frameH }}
+        >
           <img
-            src={item.fullUrl}
+            src={rawImageUrl}
             alt={item.filename}
             draggable={false}
-            className="block max-h-[calc(100vh-128px)] max-w-[calc(100vw-420px)] object-contain transition-transform duration-150"
+            onLoad={(e) => {
+              const nw = e.currentTarget.naturalWidth
+              const nh = e.currentTarget.naturalHeight
+              if (nw > 0 && nh > 0) {
+                setNaturalSize({ w: nw, h: nh })
+              }
+            }}
+            className="pointer-events-none absolute left-1/2 top-1/2 max-w-none max-h-none select-none"
             style={{
-              transform: `rotate(${rotate90 + straightenDeg}deg) scale(${1 + Math.abs(straightenDeg) * 0.012})`,
+              width: rotated ? frameH : frameW,
+              height: rotated ? frameW : frameH,
+              transform: `translate(-50%, -50%) scale(${straightenZoom}) rotate(${rotate90 + straightenDeg}deg)`,
             }}
           />
 
@@ -280,10 +428,11 @@ export function CropEditor() {
         style={{ width: rightInspectorWidth }}
       >
         <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5">
-          <div>
-            <div className="text-[13px] font-medium text-[var(--text-primary)]">Crop 裁切外掛</div>
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-[var(--text-primary)] leading-tight">相片編輯</div>
+            <div className="text-[10px] text-[var(--text-muted)]">裁切 · 拉直 · 旋轉</div>
           </div>
-          <Button variant="ghost" size="icon-sm" onClick={exitCropMode} aria-label="關閉裁切模式">
+          <Button variant="ghost" size="icon-sm" onClick={exitCropMode} aria-label="關閉編輯模式">
             <X className="h-3.5 w-3.5" />
           </Button>
         </div>
@@ -409,9 +558,9 @@ export function CropEditor() {
               </span>
             </div>
             <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-              <span>原圖尺寸</span>
+              <span>{rotated ? '旋轉後原圖尺寸' : '原圖尺寸'}</span>
               <span className="tabular-nums">
-                {item.width} × {item.height}
+                {effW} × {effH}
               </span>
             </div>
           </div>
@@ -419,12 +568,12 @@ export function CropEditor() {
 
         {/* Sticky Actions */}
         <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3.5">
-          <Button variant="primary" className="w-full" onClick={handleApply}>
+          <Button variant="primary" className="w-full" onClick={() => void handleApply()} disabled={isSaving}>
             <Check className="h-4 w-4" />
-            套用（非破壞性儲存）
+            {isSaving ? '儲存中…' : '套用（非破壞性儲存）'}
           </Button>
           <div className="flex gap-2">
-            <Button variant="default" size="sm" className="flex-1" onClick={handleReset}>
+            <Button variant="default" size="sm" className="flex-1" onClick={() => void handleReset()} disabled={isSaving}>
               <RotateCcw className="h-3 w-3" />
               重置回原圖
             </Button>
@@ -437,18 +586,65 @@ export function CropEditor() {
       </aside>
 
       {/* Non-destructive Export Confirmation Modal */}
-      <Dialog open={exportOpen} onOpenChange={setExportOpen}>
+      <Dialog
+        open={exportOpen}
+        onOpenChange={(o) => {
+          setExportOpen(o)
+          if (!o) setOverwriteConfirm(false)
+        }}
+      >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>另存裁切副本</DialogTitle>
+            <DialogTitle>匯出編輯圖片</DialogTitle>
             <DialogDescription>
-              為保護 NAS 原始檔案，預設一律另存為新檔，絕不靜默覆寫原圖。
+              為保護原始檔案，預設一律另存新檔副本；僅在下方明確勾選確認時才會覆寫原檔。
             </DialogDescription>
           </DialogHeader>
-          <div className="px-5 pb-5 space-y-3">
+          <div className="px-5 pb-5 space-y-4">
+            {/* Format selector */}
+            <div className="space-y-1.5">
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">輸出格式</span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(['jpg', 'png', 'webp'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setExportFormat(fmt)}
+                    className={cn(
+                      'h-8 rounded-[6px] border text-[12px] font-medium uppercase transition-colors cursor-pointer',
+                      exportFormat === fmt
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Quality slider for lossy formats */}
+            {exportFormat !== 'png' && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="text-[var(--text-secondary)]">壓縮品質</span>
+                  <span className="tabular-nums font-medium text-[var(--text-primary)]">
+                    {exportQuality}%
+                  </span>
+                </div>
+                <Slider
+                  min={60}
+                  max={100}
+                  step={1}
+                  value={[exportQuality]}
+                  onValueChange={([v]) => setExportQuality(v)}
+                />
+              </div>
+            )}
+
             <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-1.5 text-[12px]">
               <div className="flex justify-between gap-2">
-                <span className="text-[var(--text-secondary)]">新檔名</span>
+                <span className="text-[var(--text-secondary)]">建議新檔名</span>
                 <span className="truncate font-medium text-[var(--text-primary)]">{exportFilename}</span>
               </div>
               <div className="flex justify-between">
@@ -457,26 +653,52 @@ export function CropEditor() {
                   {outputWidth} × {outputHeight} px
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-[var(--text-secondary)]">JPEG 品質</span>
-                <span className="tabular-nums text-[var(--text-primary)]">92%</span>
-              </div>
             </div>
+
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setExportOpen(false)}>
+              <Button variant="ghost" onClick={() => setExportOpen(false)} disabled={isExporting}>
                 取消
               </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setExportOpen(false)
-                  pushToast(`已模擬匯出副本「${exportFilename}」（原圖保留完整）`, 'success')
-                }}
-              >
+              <Button variant="primary" onClick={() => void handleExportCopy()} disabled={isExporting}>
                 <Download className="h-3.5 w-3.5" />
-                匯出副本
+                {isExporting ? '匯出中…' : '選擇位置並匯出副本'}
               </Button>
             </div>
+
+            {/* Optional explicitly-confirmed overwrite original section */}
+            {backendMode === 'tauri' &&
+              (canOverwriteOriginal ? (
+                <div className="rounded-[8px] border border-[rgba(239,68,68,0.28)] bg-[var(--danger-soft)] p-3 space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--danger-text)]">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    覆寫原檔（進階・不可復原）
+                  </div>
+                  <label className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                    <input
+                      id="confirm-overwrite-original"
+                      name="confirmOverwrite"
+                      type="checkbox"
+                      checked={overwriteConfirm}
+                      onChange={(e) => setOverwriteConfirm(e.target.checked)}
+                      className="mt-0.5 accent-[#ef4444]"
+                    />
+                    <span>我了解此操作將永久覆寫「{item.filename}」原始檔案且無法復原</span>
+                  </label>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={!overwriteConfirm || isExporting}
+                    onClick={() => void handleOverwriteOriginal()}
+                    className="w-full"
+                  >
+                    確認永久覆寫原檔
+                  </Button>
+                </div>
+              ) : (
+                <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  此格式（{item.ext.toUpperCase()}）不支援直接覆寫原檔，僅支援 JPG / PNG / WebP 格式；請使用上方「選擇位置並匯出副本」另存新檔。
+                </div>
+              ))}
           </div>
         </DialogContent>
       </Dialog>

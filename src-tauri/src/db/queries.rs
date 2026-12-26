@@ -29,6 +29,7 @@ pub struct FolderDto {
     pub last_scanned_at: Option<String>,
     pub direct_media_count: i64,
     pub subtree_media_count: i64,
+    pub unscanned_subtree_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +38,16 @@ pub struct FolderCountDto {
     pub folder_id: i64,
     pub direct_media_count: i64,
     pub subtree_media_count: i64,
+    pub unscanned_subtree_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderAncestorDto {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub full_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,9 +131,10 @@ pub fn seed_default_root_if_empty(conn: &Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    let preferred = r"D:\photo\掃描檔";
-    if Path::new(preferred).is_dir() {
-        let _ = insert_library_root(conn, preferred);
+    if let Some(pic_dir) = dirs::picture_dir() {
+        if pic_dir.is_dir() {
+            let _ = insert_library_root(conn, &pic_dir.to_string_lossy());
+        }
     }
     Ok(())
 }
@@ -232,10 +244,10 @@ pub fn remove_library_root(conn: &Connection, root_id: i64) -> Result<(), String
 
 pub fn get_all_folder_counts(conn: &Connection) -> Result<Vec<FolderCountDto>, String> {
     let mut folder_stmt = conn
-        .prepare("SELECT id, parent_id FROM folders")
+        .prepare("SELECT id, parent_id, last_scanned_at FROM folders")
         .map_err(|e| format!("Failed to prepare folder list for counts: {}", e))?;
-    let all_folders: Vec<(i64, Option<i64>)> = folder_stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    let all_folders: Vec<(i64, Option<i64>, Option<String>)> = folder_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
@@ -252,9 +264,11 @@ pub fn get_all_folder_counts(conn: &Connection) -> Result<Vec<FolderCountDto>, S
     }
 
     let mut children_map: HashMap<i64, Vec<i64>> = HashMap::new();
-    for &(id, parent_id) in &all_folders {
+    let mut unscanned_self: HashMap<i64, i64> = HashMap::with_capacity(all_folders.len());
+    for (id, parent_id, last_scanned_at) in &all_folders {
+        unscanned_self.insert(*id, if last_scanned_at.is_none() { 1 } else { 0 });
         if let Some(pid) = parent_id {
-            children_map.entry(pid).or_default().push(id);
+            children_map.entry(*pid).or_default().push(*id);
         }
     }
 
@@ -278,14 +292,37 @@ pub fn get_all_folder_counts(conn: &Connection) -> Result<Vec<FolderCountDto>, S
         total
     }
 
+    let mut memo_unscanned: HashMap<i64, i64> = HashMap::with_capacity(all_folders.len());
+    fn calc_unscanned_subtree(
+        id: i64,
+        unscanned: &HashMap<i64, i64>,
+        children: &HashMap<i64, Vec<i64>>,
+        memo: &mut HashMap<i64, i64>,
+    ) -> i64 {
+        if let Some(&cached) = memo.get(&id) {
+            return cached;
+        }
+        let mut total = *unscanned.get(&id).unwrap_or(&0);
+        if let Some(kids) = children.get(&id) {
+            for &kid in kids {
+                total += calc_unscanned_subtree(kid, unscanned, children, memo);
+            }
+        }
+        memo.insert(id, total);
+        total
+    }
+
     let mut out = Vec::with_capacity(all_folders.len());
-    for &(id, _) in &all_folders {
-        let direct_media_count = *direct_map.get(&id).unwrap_or(&0);
-        let subtree_media_count = calc_subtree(id, &direct_map, &children_map, &mut memo);
+    for (id, _, _) in &all_folders {
+        let direct_media_count = *direct_map.get(id).unwrap_or(&0);
+        let subtree_media_count = calc_subtree(*id, &direct_map, &children_map, &mut memo);
+        let unscanned_subtree_count =
+            calc_unscanned_subtree(*id, &unscanned_self, &children_map, &mut memo_unscanned);
         out.push(FolderCountDto {
-            folder_id: id,
+            folder_id: *id,
             direct_media_count,
             subtree_media_count,
+            unscanned_subtree_count,
         });
     }
     Ok(out)
@@ -296,17 +333,46 @@ fn attach_subtree_counts(conn: &Connection, mut folders: Vec<FolderDto>) -> Resu
         return Ok(folders);
     }
     let counts = get_all_folder_counts(conn)?;
-    let map: HashMap<i64, (i64, i64)> = counts
+    let map: HashMap<i64, (i64, i64, i64)> = counts
         .into_iter()
-        .map(|c| (c.folder_id, (c.direct_media_count, c.subtree_media_count)))
+        .map(|c| {
+            (
+                c.folder_id,
+                (
+                    c.direct_media_count,
+                    c.subtree_media_count,
+                    c.unscanned_subtree_count,
+                ),
+            )
+        })
         .collect();
     for f in &mut folders {
-        if let Some(&(d, s)) = map.get(&f.id) {
+        if let Some(&(d, s, u)) = map.get(&f.id) {
             f.direct_media_count = d;
             f.subtree_media_count = s;
+            f.unscanned_subtree_count = u;
         }
     }
     Ok(folders)
+}
+
+pub fn next_unscanned_folder(conn: &Connection) -> Result<Option<(i64, String)>, String> {
+    conn.query_row(
+        "SELECT id, full_path FROM folders WHERE last_scanned_at IS NULL ORDER BY id ASC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(|e| format!("Failed to find next unscanned folder: {}", e))
+}
+
+pub fn count_unscanned_folders(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM folders WHERE last_scanned_at IS NULL",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("Failed to count unscanned folders: {}", e))
 }
 
 pub fn list_root_folders(conn: &Connection) -> Result<Vec<FolderDto>, String> {
@@ -352,6 +418,7 @@ fn map_folder_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FolderDto> {
         last_scanned_at: row.get(6)?,
         direct_media_count: direct,
         subtree_media_count: direct,
+        unscanned_subtree_count: 0,
     })
 }
 
@@ -538,6 +605,16 @@ pub fn toggle_favorite(conn: &Connection, media_id: i64) -> Result<bool, String>
     .map_err(|e| format!("Failed to read favorite state: {}", e))
 }
 
+pub fn get_edit_recipe_json(conn: &Connection, media_id: i64) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT steps_json FROM edit_recipes WHERE media_id = ?1",
+        params![media_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("Failed to read edit recipe for {}: {}", media_id, e))
+}
+
 pub fn save_edit_recipe(conn: &Connection, media_id: i64, steps_json: &str) -> Result<(), String> {
     conn.execute(
         "INSERT INTO edit_recipes (media_id, steps_json, updated_at)
@@ -600,7 +677,7 @@ pub fn search_media_fts(
         }
     }
 
-    // Fallback substring LIKE (especially helpful for CJK multi-character paths like 掃描檔 or 1963)
+    // Fallback substring LIKE (especially helpful for CJK multi-character paths like 旅遊照片 or 1963)
     let mut stmt = conn
         .prepare(
             "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
@@ -621,5 +698,148 @@ pub fn search_media_fts(
     let iter = stmt
         .query_map(params![like_pattern, limit], map_media_row)
         .map_err(|e| e.to_string())?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::schema;
+
+    fn setup_mem_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        schema::run_migrations(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let conn = setup_mem_db();
+        schema::run_migrations(&conn).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+    }
+
+    #[test]
+    fn remove_library_root_cascades_folders_media_fts_and_recipes() {
+        let conn = setup_mem_db();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bicasa_db_cascade_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root = insert_library_root(&conn, &dir.to_string_lossy()).unwrap();
+        let rfid = root.root_folder_id.unwrap();
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+             VALUES (?1, ?2, 'sunset.jpg', '.jpg', 'image', 1000, 100, '2026-01-01T00:00:00', '2026-01-01T00:00:00')",
+            params![rfid, dir.join("sunset.jpg").to_string_lossy().to_string()],
+        )
+        .unwrap();
+        let mid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'sunset.jpg', ?2, '', '', '')",
+            params![mid.to_string(), dir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        save_edit_recipe(&conn, mid, r#"{"x":0.1,"y":0.1,"w":0.8,"h":0.8,"rotate90":0}"#).unwrap();
+
+        remove_library_root(&conn, root.id).unwrap();
+
+        let folders_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0)).unwrap();
+        let media_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_items", [], |r| r.get(0)).unwrap();
+        let fts_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_fts", [], |r| r.get(0)).unwrap();
+        let recipe_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM edit_recipes", [], |r| r.get(0)).unwrap();
+        assert_eq!((folders_cnt, media_cnt, fts_cnt, recipe_cnt), (0, 0, 0, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_media_fts_matches_english_and_traditional_chinese() {
+        let conn = setup_mem_db();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir()
+            .join(format!("bicasa_fts_{}_{}", std::process::id(), nanos))
+            .join("大屯山賞花");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root = insert_library_root(&conn, &dir.to_string_lossy()).unwrap();
+        let rfid = root.root_folder_id.unwrap();
+        let fp = dir.join("sunrise_view.jpg").to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+             VALUES (?1, ?2, 'sunrise_view.jpg', '.jpg', 'image', 2048, 200, '2026-05-01T06:00:00', '2026-05-01T06:00:00')",
+            params![rfid, fp],
+        )
+        .unwrap();
+        let mid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'sunrise_view.jpg', ?2, 'Canon EOS R6', '', '')",
+            params![mid.to_string(), dir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+        let en_hits = search_media_fts(&conn, "sunrise", 20).unwrap();
+        assert_eq!(en_hits.len(), 1);
+        assert_eq!(en_hits[0].filename, "sunrise_view.jpg");
+
+        let zh_hits = search_media_fts(&conn, "大屯山", 20).unwrap();
+        assert_eq!(zh_hits.len(), 1);
+        assert_eq!(zh_hits[0].id, mid);
+
+        if let Some(parent) = dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
+pub fn get_folder_ancestors(
+    conn: &Connection,
+    folder_id: i64,
+) -> Result<Vec<FolderAncestorDto>, String> {
+    let mut stmt = conn
+        .prepare(
+            "WITH RECURSIVE anc(id, parent_id, name, full_path, depth) AS (
+                 SELECT id, parent_id, name, full_path, 0
+                 FROM folders
+                 WHERE id = ?1
+                 UNION ALL
+                 SELECT f.id, f.parent_id, f.name, f.full_path, a.depth + 1
+                 FROM folders f
+                 JOIN anc a ON f.id = a.parent_id
+                 WHERE a.depth < 64
+             )
+             SELECT id, parent_id, name, full_path
+             FROM anc
+             ORDER BY depth DESC",
+        )
+        .map_err(|e| format!("Failed to prepare get_folder_ancestors: {}", e))?;
+
+    let iter = stmt
+        .query_map(params![folder_id], |row| {
+            Ok(FolderAncestorDto {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                name: row.get(2)?,
+                full_path: row.get(3)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query get_folder_ancestors: {}", e))?;
+
     iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }

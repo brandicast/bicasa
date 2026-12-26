@@ -1,13 +1,44 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use tokio::sync::{oneshot, Notify};
 
 use crate::db;
+
+const READ_POOL_MAX: usize = 8;
+
+/// RAII wrapper around a pooled read-only SQLite connection.
+/// Automatically returns the connection to `pool` on drop.
+pub struct PooledReadConn {
+    conn: Option<Connection>,
+    pool: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Deref for PooledReadConn {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("PooledReadConn already returned")
+    }
+}
+
+impl Drop for PooledReadConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut pool) = self.pool.lock() {
+                if pool.len() < READ_POOL_MAX {
+                    pool.push(conn);
+                }
+            }
+        }
+    }
+}
 
 struct PriorityWaiter {
     priority: u32,
@@ -103,6 +134,22 @@ impl Drop for ThumbPermit<'_> {
     }
 }
 
+pub struct ActiveTranscodeGuard {
+    count: Arc<Mutex<usize>>,
+    cv: Arc<Condvar>,
+}
+
+impl Drop for ActiveTranscodeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.count.lock() {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.cv.notify_all();
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub db_path: PathBuf,
     pub default_cache_dir: PathBuf,
@@ -113,6 +160,17 @@ pub struct AppState {
     pub index_cancel: Arc<AtomicBool>,
     pub index_running: Arc<AtomicBool>,
     pub subtree_gen: Arc<AtomicU64>,
+    pub active_transcodes: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+    pub active_transcode_count: Arc<Mutex<usize>>,
+    pub transcode_done_cv: Arc<Condvar>,
+    pub gentle_index_enabled: Arc<AtomicBool>,
+    pub gentle_index_running: Arc<AtomicBool>,
+    pub cache_limit_gb: Arc<AtomicU64>,
+    pub cache_bytes_written_since_prune: Arc<AtomicU64>,
+    pub cache_files_written_since_prune: Arc<AtomicU64>,
+    pub cache_prune_running: Arc<AtomicBool>,
+    pub shutdown_requested: Arc<AtomicBool>,
+    pub read_pool: Arc<Mutex<Vec<Connection>>>,
 }
 
 impl AppState {
@@ -148,6 +206,18 @@ impl AppState {
             default_cache_dir.clone()
         };
 
+        let gentle_enabled = db::queries::get_setting(&conn, "gentle_bg_index")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let cache_limit_gb = db::queries::get_setting(&conn, "cache_limit_gb")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(8)
+            .clamp(1, 256);
+
         Ok(Self {
             db_path,
             default_cache_dir,
@@ -158,7 +228,109 @@ impl AppState {
             index_cancel: Arc::new(AtomicBool::new(false)),
             index_running: Arc::new(AtomicBool::new(false)),
             subtree_gen: Arc::new(AtomicU64::new(0)),
+            active_transcodes: Arc::new(Mutex::new(Vec::new())),
+            active_transcode_count: Arc::new(Mutex::new(0)),
+            transcode_done_cv: Arc::new(Condvar::new()),
+            gentle_index_enabled: Arc::new(AtomicBool::new(gentle_enabled)),
+            gentle_index_running: Arc::new(AtomicBool::new(false)),
+            cache_limit_gb: Arc::new(AtomicU64::new(cache_limit_gb)),
+            cache_bytes_written_since_prune: Arc::new(AtomicU64::new(0)),
+            cache_files_written_since_prune: Arc::new(AtomicU64::new(0)),
+            cache_prune_running: Arc::new(AtomicBool::new(false)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            read_pool: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    #[cfg(test)]
+    pub fn for_test(base_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(base_dir)
+            .map_err(|e| format!("Failed to create test dir {}: {}", base_dir.display(), e))?;
+        let db_path = base_dir.join("test.db");
+        let default_cache_dir = base_dir.join("cache");
+        ensure_cache_subdirs(&default_cache_dir)?;
+        let conn = db::open_connection(&db_path)?;
+        db::schema::run_migrations(&conn)?;
+        Ok(Self {
+            db_path,
+            default_cache_dir: default_cache_dir.clone(),
+            cache_dir: RwLock::new(default_cache_dir),
+            db: Mutex::new(conn),
+            thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
+            thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
+            index_cancel: Arc::new(AtomicBool::new(false)),
+            index_running: Arc::new(AtomicBool::new(false)),
+            subtree_gen: Arc::new(AtomicU64::new(0)),
+            active_transcodes: Arc::new(Mutex::new(Vec::new())),
+            active_transcode_count: Arc::new(Mutex::new(0)),
+            transcode_done_cv: Arc::new(Condvar::new()),
+            gentle_index_enabled: Arc::new(AtomicBool::new(false)),
+            gentle_index_running: Arc::new(AtomicBool::new(false)),
+            cache_limit_gb: Arc::new(AtomicU64::new(8)),
+            cache_bytes_written_since_prune: Arc::new(AtomicU64::new(0)),
+            cache_files_written_since_prune: Arc::new(AtomicU64::new(0)),
+            cache_prune_running: Arc::new(AtomicBool::new(false)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            read_pool: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    pub fn register_transcode_cancel(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut list) = self.active_transcodes.lock() {
+            list.push(flag.clone());
+        }
+        flag
+    }
+
+    pub fn unregister_transcode_cancel(&self, flag: &Arc<AtomicBool>) {
+        if let Ok(mut list) = self.active_transcodes.lock() {
+            list.retain(|item| !Arc::ptr_eq(item, flag));
+        }
+    }
+
+    pub fn cancel_all_video_transcodes(&self) {
+        if let Ok(list) = self.active_transcodes.lock() {
+            for flag in list.iter() {
+                flag.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+    }
+
+    pub fn enter_active_transcode(&self) -> ActiveTranscodeGuard {
+        if let Ok(mut c) = self.active_transcode_count.lock() {
+            *c += 1;
+        }
+        ActiveTranscodeGuard {
+            count: self.active_transcode_count.clone(),
+            cv: self.transcode_done_cv.clone(),
+        }
+    }
+
+    pub fn wait_for_transcodes_to_finish(&self, timeout: Duration) {
+        if let Ok(guard) = self.active_transcode_count.lock() {
+            let _ = self
+                .transcode_done_cv
+                .wait_timeout_while(guard, timeout, |c| *c > 0);
+        }
+    }
+
+    pub fn checkpoint_wal_passive(&self) {
+        if let Ok(conn) = self.db.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
+    pub fn checkpoint_wal_truncate(&self) {
+        if let Ok(conn) = self.db.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
+    pub fn drain_read_pool(&self) {
+        if let Ok(mut pool) = self.read_pool.lock() {
+            pool.clear();
+        }
     }
 
     pub fn current_cache_dir(&self) -> PathBuf {
@@ -168,8 +340,16 @@ impl AppState {
             .unwrap_or_else(|_| self.default_cache_dir.clone())
     }
 
-    pub fn open_read_conn(&self) -> Result<Connection, String> {
-        db::open_connection(&self.db_path)
+    pub fn open_read_conn(&self) -> Result<PooledReadConn, String> {
+        let reused = self.read_pool.lock().ok().and_then(|mut pool| pool.pop());
+        let conn = match reused {
+            Some(c) => c,
+            None => db::open_read_connection(&self.db_path)?,
+        };
+        Ok(PooledReadConn {
+            conn: Some(conn),
+            pool: self.read_pool.clone(),
+        })
     }
 }
 
@@ -179,4 +359,103 @@ pub fn ensure_cache_subdirs(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir.join("previews"))
         .map_err(|e| format!("無法建立預覽快取目錄 {}: {}", dir.join("previews").display(), e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn thumb_priority_gate_orders_by_priority_fifo_and_handles_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let gate = Arc::new(ThumbPriorityGate::new(1));
+            let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+            // Hold the single slot while we enqueue waiters
+            let holder = gate.acquire(100).await;
+
+            let mut tasks = Vec::new();
+            for (label, prio) in [("low", 50u32), ("high-1", 1), ("high-2", 1), ("mid", 10)] {
+                let g = gate.clone();
+                let o = order.clone();
+                tasks.push(tokio::spawn(async move {
+                    let _p = g.acquire(prio).await;
+                    o.lock().unwrap().push(label);
+                }));
+                tokio::task::yield_now().await;
+            }
+
+            // Spawn a waiter and cancel/drop it before releasing holder (must NOT leak active slot)
+            let g_cancel = gate.clone();
+            let cancel_handle = tokio::spawn(async move {
+                let _p = g_cancel.acquire(0).await;
+            });
+            tokio::task::yield_now().await;
+            cancel_handle.abort();
+            let _ = cancel_handle.await;
+
+            drop(holder);
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            assert_eq!(
+                *order.lock().unwrap(),
+                vec!["high-1", "high-2", "mid", "low"]
+            );
+
+            // Confirm active count returned to 0 (no slot leak from aborted waiter)
+            let final_permit =
+                tokio::time::timeout(Duration::from_millis(200), gate.acquire(0)).await;
+            assert!(final_permit.is_ok(), "active slot must not leak on waiter drop");
+        });
+    }
+
+    #[test]
+    fn active_transcode_guard_wait_and_timeout() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bicasa_transcode_guard_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let state = AppState::for_test(&dir).unwrap();
+
+        // 1. Wait blocks until background thread drops ActiveTranscodeGuard
+        let guard = state.enter_active_transcode();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(guard);
+        });
+        let t0 = std::time::Instant::now();
+        state.wait_for_transcodes_to_finish(Duration::from_millis(1000));
+        let elapsed = t0.elapsed();
+        assert!(elapsed >= Duration::from_millis(60), "expected wait until guard dropped, got {:?}", elapsed);
+        assert!(elapsed < Duration::from_millis(900), "expected prompt wake after drop, got {:?}", elapsed);
+        assert_eq!(*state.active_transcode_count.lock().unwrap(), 0);
+        handle.join().unwrap();
+
+        // 2. When guard remains held, wait returns after timeout without deadlocking
+        let held = state.enter_active_transcode();
+        let t1 = std::time::Instant::now();
+        state.wait_for_transcodes_to_finish(Duration::from_millis(80));
+        let timeout_elapsed = t1.elapsed();
+        assert!(timeout_elapsed >= Duration::from_millis(60));
+        assert!(timeout_elapsed < Duration::from_millis(500));
+        assert_eq!(*state.active_transcode_count.lock().unwrap(), 1);
+        drop(held);
+        assert_eq!(*state.active_transcode_count.lock().unwrap(), 0);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

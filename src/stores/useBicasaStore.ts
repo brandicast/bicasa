@@ -4,6 +4,7 @@ import type {
   ActiveView,
   CropRecipe,
   FolderNode,
+  FolderTrailStep,
   HardwareMode,
   LibraryRoot,
   MediaItem,
@@ -21,7 +22,9 @@ import {
   mapMediaToUi,
   mapRootToUi,
   saveFileDialog,
+  withUrlParam,
   type BackendFolder,
+  type GentleIndexStatusPayload,
   type ScanProgressPayload,
 } from '@/lib/backend'
 import {
@@ -33,8 +36,15 @@ import {
   INITIAL_PLUGINS,
 } from '@/mocks/mockData'
 
+export const MAX_MEDIA_LOAD_LIMIT = 20000
+
 let unlistenScanProgress: (() => void) | null = null
 let unlistenSubtreeUpdated: (() => void) | null = null
+let unlistenGentleIndex: (() => void) | null = null
+let unlistenCachePruned: (() => void) | null = null
+let lastGentleRefreshAt = 0
+let trailRequestSeq = 0
+let mediaLoadSeq = 0
 
 interface BicasaState {
   // Runtime mode
@@ -46,6 +56,9 @@ interface BicasaState {
   globalTotalMedia: number
   globalFavoriteCount: number
   unscannedFolderCount: number
+  gentleBgIndex: boolean
+  gentleIndexStatus: GentleIndexStatusPayload | null
+  mediaLoadLimit: number
 
   // Persisted UI layout preferences
   leftSidebarOpen: boolean
@@ -76,6 +89,8 @@ interface BicasaState {
   lazyLoadedFolders: string[]
   refreshingFolderId: string | null
   selectedMediaId: string | null
+  selectedPhotoFolderTrail: FolderTrailStep[]
+  treeRevealNonce: number
   userSelectedInView: boolean
   lightboxMediaId: string | null
   isCropMode: boolean
@@ -128,9 +143,14 @@ interface BicasaState {
   refreshFolder: (folderId: string) => void
   startIndexRoot: (rootId: string) => void
   cancelIndexRoot: () => void
+  scanFolderSubtreeNow: (folderId: string) => void
+  setGentleBgIndex: (enabled: boolean) => Promise<void>
+  loadAllMediaInView: (knownTotal?: number) => Promise<void>
 
   // Viewer & Editor actions
   setSelectedMediaId: (id: string | null) => void
+  syncSelectedPhotoFolderTrail: (mediaId: string | null) => void
+  revealMediaFolderInTree: (mediaId: string) => Promise<void>
   openLightbox: (mediaId: string) => void
   closeLightbox: () => void
   stepLightbox: (delta: number, visibleIds: string[]) => void
@@ -141,8 +161,8 @@ interface BicasaState {
 
   // Media mutations
   toggleFavorite: (mediaId: string) => void
-  saveCropRecipe: (mediaId: string, recipe: CropRecipe) => void
-  resetCropRecipe: (mediaId: string) => void
+  saveCropRecipe: (mediaId: string, recipe: CropRecipe) => Promise<void>
+  resetCropRecipe: (mediaId: string) => Promise<void>
 
   // People mutations
   renamePerson: (personId: string, newName: string) => void
@@ -157,18 +177,22 @@ interface BicasaState {
 
   // Plugins & settings
   togglePlugin: (pluginId: string) => void
+  recheckPlugins: () => Promise<void>
+  setPluginExecutable: (pluginId: string, executablePath: string | null) => Promise<void>
   installPluginMock: (pluginId: string) => void
   setHardwareMode: (mode: HardwareMode) => void
   setCpuThreadLimit: (limit: number) => void
   setPauseAiOnBrowse: (enabled: boolean) => void
   toggleAiScanPaused: () => void
   setCacheLimitGb: (gb: number) => void
-  setCacheDirPath: (path: string | null) => Promise<boolean>
+  commitCacheLimitGb: (gb: number) => Promise<void>
+  setCacheDirPath: (path: string | null, migrateExisting?: boolean) => Promise<boolean>
   clearCacheNow: () => Promise<void>
   addLibraryRoot: (path: string) => Promise<void>
   removeLibraryRoot: (rootId: string) => Promise<void>
   saveOriginalCopy: (mediaId: string) => Promise<void>
   copyImageToClipboard: (mediaId: string) => Promise<void>
+  openWithExternalApp: (path: string) => void
   revealInExplorer: (path: string) => void
 
   // Modals & Toasts
@@ -274,17 +298,22 @@ export function getVisibleMediaItems(state: {
   return sortMediaItems(list, state.sortBy)
 }
 
+const START_IN_TAURI = isTauriRuntime()
+
 export const useBicasaStore = create<BicasaState>()(
   persist(
     (set, get) => ({
-      backendMode: 'mock',
-      isInitializing: false,
+      backendMode: START_IN_TAURI ? 'tauri' : 'mock',
+      isInitializing: START_IN_TAURI,
       isLoadingMedia: false,
       scanProgress: null,
       autoScanningFolderId: null,
       globalTotalMedia: 0,
       globalFavoriteCount: 0,
       unscannedFolderCount: 0,
+      gentleBgIndex: true,
+      gentleIndexStatus: null,
+      mediaLoadLimit: 5000,
 
       leftSidebarOpen: true,
       leftSidebarWidth: 240,
@@ -306,13 +335,16 @@ export const useBicasaStore = create<BicasaState>()(
       cacheTotalBytes: 0,
 
       activeView: 'all',
-      activeFolderId: 'folder-root',
+      activeFolderId: START_IN_TAURI ? '' : 'folder-root',
       activePersonId: null,
-      expandedFolders: ['folder-root', 'folder-2026'],
-      lazyLoadedFolders: ['folder-root', 'folder-2026'],
+      expandedFolders: START_IN_TAURI ? [] : ['folder-root', 'folder-2026'],
+      lazyLoadedFolders: START_IN_TAURI ? [] : ['folder-root', 'folder-2026'],
       refreshingFolderId: null,
-      selectedMediaId:
-        [...INITIAL_MEDIA_ITEMS].sort((a, b) => b.takenAt.localeCompare(a.takenAt))[0]?.id ?? null,
+      selectedMediaId: START_IN_TAURI
+        ? null
+        : ([...INITIAL_MEDIA_ITEMS].sort((a, b) => b.takenAt.localeCompare(a.takenAt))[0]?.id ?? null),
+      selectedPhotoFolderTrail: [],
+      treeRevealNonce: 0,
       userSelectedInView: false,
       lightboxMediaId: null,
       isCropMode: false,
@@ -327,12 +359,12 @@ export const useBicasaStore = create<BicasaState>()(
       settingsOpen: false,
       settingsTab: 'general',
 
-      libraryRoots: INITIAL_LIBRARY_ROOTS,
-      folders: INITIAL_FOLDERS,
-      mediaItems: INITIAL_MEDIA_ITEMS,
-      persons: INITIAL_PERSONS,
-      editRecipes: INITIAL_EDIT_RECIPES,
-      plugins: INITIAL_PLUGINS,
+      libraryRoots: START_IN_TAURI ? [] : INITIAL_LIBRARY_ROOTS,
+      folders: START_IN_TAURI ? {} : INITIAL_FOLDERS,
+      mediaItems: START_IN_TAURI ? [] : INITIAL_MEDIA_ITEMS,
+      persons: START_IN_TAURI ? [] : INITIAL_PERSONS,
+      editRecipes: START_IN_TAURI ? {} : INITIAL_EDIT_RECIPES,
+      plugins: START_IN_TAURI ? [] : INITIAL_PLUGINS,
       toasts: [],
 
       initApp: async () => {
@@ -348,6 +380,36 @@ export const useBicasaStore = create<BicasaState>()(
             unlistenSubtreeUpdated()
             unlistenSubtreeUpdated = null
           }
+          if (unlistenGentleIndex) {
+            unlistenGentleIndex()
+            unlistenGentleIndex = null
+          }
+          if (unlistenCachePruned) {
+            unlistenCachePruned()
+            unlistenCachePruned = null
+          }
+          unlistenCachePruned = await backend.onCachePruned(() => {
+            void get().refreshCacheStats()
+          })
+          unlistenGentleIndex = await backend.onGentleIndexStatus(async (payload) => {
+            set({ gentleIndexStatus: payload })
+            const now = Date.now()
+            const shouldRefresh =
+              payload.remainingUnscanned === 0 ||
+              payload.mediaAdded > 0 ||
+              now - lastGentleRefreshAt > 1200
+            if (shouldRefresh) {
+              lastGentleRefreshAt = now
+              void get().refreshFolderCounts()
+              void get().refreshLibraryStats()
+              if (payload.mediaAdded > 0) {
+                const cur = get()
+                if (cur.activeView === 'all' || cur.activeView === 'folder') {
+                  await get().reloadMediaForCurrentView()
+                }
+              }
+            }
+          })
           unlistenSubtreeUpdated = await backend.onSubtreeUpdated(async (payload) => {
             const fidStr = String(payload.folderId)
             const cur = get()
@@ -395,10 +457,12 @@ export const useBicasaStore = create<BicasaState>()(
             }
           })
 
-          const [rootsRaw, rootFoldersRaw, cache] = await Promise.all([
+          const [rootsRaw, rootFoldersRaw, cache, realPlugins, gentleEnabled] = await Promise.all([
             backend.getLibraryRoots(),
             backend.getFolderChildren(null, false),
             backend.getCacheSettings(),
+            backend.getPlugins(),
+            backend.getGentleBgIndex(),
           ])
 
           let folderMap: Record<string, FolderNode> = {}
@@ -430,9 +494,12 @@ export const useBicasaStore = create<BicasaState>()(
             cacheFileCount: cache.fileCount,
             cacheTotalBytes: cache.totalBytes,
             cacheLimitGb: cache.limitGb,
+            plugins: realPlugins,
+            gentleBgIndex: gentleEnabled,
             mediaItems: [],
             editRecipes: {},
             selectedMediaId: null,
+            selectedPhotoFolderTrail: [],
             userSelectedInView: false,
           })
 
@@ -453,6 +520,7 @@ export const useBicasaStore = create<BicasaState>()(
         if (state.backendMode !== 'tauri') return
         if (state.activeView === 'people' || state.activeView === 'person-detail') return
 
+        const seq = ++mediaLoadSeq
         set({ isLoadingMedia: true })
         try {
           const scope =
@@ -468,11 +536,15 @@ export const useBicasaStore = create<BicasaState>()(
             folderId: folderIdNum ?? null,
             includeSubfolders: scope === 'folder',
             sortBy: state.sortBy,
-            limit: 5000,
+            limit: state.mediaLoadLimit,
           })
 
+          // Discard stale responses when user switched folders/views before this call settled
+          if (seq !== mediaLoadSeq) return
+
+          const latest = get()
           const nextItems: MediaItem[] = []
-          const nextRecipes: Record<string, CropRecipe> = { ...state.editRecipes }
+          const nextRecipes: Record<string, CropRecipe> = { ...latest.editRecipes }
           for (const raw of rawList) {
             const { item, recipe } = mapMediaToUi(raw)
             nextItems.push(item)
@@ -481,8 +553,7 @@ export const useBicasaStore = create<BicasaState>()(
             }
           }
 
-          const sortedItems = sortMediaItems(nextItems, state.sortBy)
-          const latest = get()
+          const sortedItems = sortMediaItems(nextItems, latest.sortBy)
           const keepSelection =
             latest.userSelectedInView &&
             latest.selectedMediaId &&
@@ -496,9 +567,13 @@ export const useBicasaStore = create<BicasaState>()(
               : sortedItems[0]?.id ?? null,
           })
         } catch (err) {
-          get().pushToast(`讀取媒體清單失敗：${String(err)}`, 'error')
+          if (seq === mediaLoadSeq) {
+            get().pushToast(`讀取媒體清單失敗：${String(err)}`, 'error')
+          }
         } finally {
-          set({ isLoadingMedia: false })
+          if (seq === mediaLoadSeq) {
+            set({ isLoadingMedia: false })
+          }
         }
       },
 
@@ -530,6 +605,7 @@ export const useBicasaStore = create<BicasaState>()(
                   ...node,
                   directMediaCount: hit.directMediaCount,
                   subtreeMediaCount: hit.subtreeMediaCount,
+                  unscannedSubtreeCount: hit.unscannedSubtreeCount,
                 }
               }
             }
@@ -580,6 +656,8 @@ export const useBicasaStore = create<BicasaState>()(
       },
 
       navigateToAll: () => {
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
         set({
           activeView: 'all',
           lightboxMediaId: null,
@@ -587,12 +665,16 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedPhotoFolderTrail: [],
+          mediaLoadLimit: 5000,
         })
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
         }
       },
       navigateToFavorites: () => {
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
         set({
           activeView: 'favorites',
           lightboxMediaId: null,
@@ -600,14 +682,27 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedPhotoFolderTrail: [],
+          mediaLoadLimit: 5000,
         })
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
         }
       },
-      navigateToPeople: () =>
-        set({ activeView: 'people', lightboxMediaId: null, isCropMode: false }),
+      navigateToPeople: () => {
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        mediaLoadSeq += 1
+        set({
+          activeView: 'people',
+          lightboxMediaId: null,
+          isCropMode: false,
+          selectedPhotoFolderTrail: [],
+        })
+      },
       navigateToFolder: (folderId) => {
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
         set((s) => ({
           activeView: 'folder',
           activeFolderId: folderId,
@@ -616,6 +711,8 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedPhotoFolderTrail: [],
+          mediaLoadLimit: 5000,
           expandedFolders: s.expandedFolders.includes(folderId)
             ? s.expandedFolders
             : [...s.expandedFolders, folderId],
@@ -638,24 +735,26 @@ export const useBicasaStore = create<BicasaState>()(
                 }))
                 await get().reloadMediaForCurrentView()
 
-                // Option A (refined): Any non-root folder with <= 40 subfolders that still has
-                // unscanned children automatically scans them in the background — even if the folder
-                // itself contains loose photos (e.g. `1996\PIC00498.jpg` alongside 15 subfolders).
+                // Auto-scan subfolders for any folder (including roots like `2026` or `2010`)
+                // with <= 40 immediate subfolders so empty parent directories immediately reveal media.
                 const cur = get()
-                const node = cur.folders[folderId]
                 const hasUnscannedChild = children.some((c) => !c.lastScannedAt)
+                const shouldAutoScan =
+                  hasUnscannedChild ||
+                  (cur.mediaItems.length === 0 && children.some((c) => c.hasSubfolders))
                 if (
-                  node &&
-                  node.parentId !== null &&
                   cur.activeView === 'folder' &&
                   cur.activeFolderId === folderId &&
                   children.length > 0 &&
                   children.length <= 40 &&
-                  hasUnscannedChild
+                  shouldAutoScan
                 ) {
                   set({ autoScanningFolderId: folderId })
                   void backend.scanFolderSubtree(fidNum, 40).catch(() => {
-                    set({ autoScanningFolderId: null })
+                    set((s) => ({
+                      autoScanningFolderId:
+                        s.autoScanningFolderId === folderId ? null : s.autoScanningFolderId,
+                    }))
                   })
                 }
               })
@@ -670,7 +769,10 @@ export const useBicasaStore = create<BicasaState>()(
           }
         }
       },
-      navigateToPersonDetail: (personId) =>
+      navigateToPersonDetail: (personId) => {
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        mediaLoadSeq += 1
         set({
           activeView: 'person-detail',
           activePersonId: personId,
@@ -679,7 +781,9 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
-        }),
+          selectedPhotoFolderTrail: [],
+        })
+      },
       toggleFolderExpanded: (folderId) => {
         const { expandedFolders, lazyLoadedFolders, backendMode } = get()
         const isOpen = expandedFolders.includes(folderId)
@@ -728,10 +832,22 @@ export const useBicasaStore = create<BicasaState>()(
         }
       },
       refreshFolder: (folderId) => {
-        const folderName = get().folders[folderId]?.name ?? folderId
+        const node = get().folders[folderId]
+        const folderName = node?.name ?? folderId
         set({ refreshingFolderId: folderId })
 
         if (get().backendMode === 'tauri') {
+          // Option 1: Refreshing a root folder runs recursive background sync (skipping unchanged files);
+          // refreshing a subfolder refreshes it immediately AND syncs up to 40 nested subfolders.
+          if (node && node.parentId === null) {
+            set({ refreshingFolderId: null })
+            get().startIndexRoot(node.rootId)
+            get().pushToast(
+              `已開始背景遞迴重新整理「${folderName}」（未異動檔案會自動跳過）`,
+              'info',
+            )
+            return
+          }
           const fidNum = Number(folderId)
           void backend
             .refreshFolder(fidNum)
@@ -742,10 +858,21 @@ export const useBicasaStore = create<BicasaState>()(
               if (get().activeView === 'folder' && get().activeFolderId === folderId) {
                 await get().reloadMediaForCurrentView()
               }
+              if (res.children.length > 0) {
+                set({ autoScanningFolderId: folderId })
+                void backend.scanFolderSubtree(fidNum, 40, true).catch(() => {
+                  set((s) => ({
+                    autoScanningFolderId:
+                      s.autoScanningFolderId === folderId ? null : s.autoScanningFolderId,
+                  }))
+                })
+              }
               void get().refreshFolderCounts()
               void get().refreshLibraryStats()
               get().pushToast(
-                `已重新整理「${folderName}」（更新 ${res.updatedCount} 筆檔案）`,
+                res.children.length > 0
+                  ? `已重新整理「${folderName}」（並背景同步子資料夾）`
+                  : `已重新整理「${folderName}」（更新 ${res.updatedCount} 筆檔案）`,
                 'success',
               )
             })
@@ -786,22 +913,199 @@ export const useBicasaStore = create<BicasaState>()(
         if (get().backendMode !== 'tauri') return
         void backend.cancelIndexRoot()
       },
+      scanFolderSubtreeNow: (folderId) => {
+        if (get().backendMode !== 'tauri') return
+        const fidNum = Number(folderId)
+        if (Number.isNaN(fidNum)) return
+        set({ autoScanningFolderId: folderId })
+        void backend.scanFolderSubtree(fidNum, 5000, false).catch((err) => {
+          set((s) => ({
+            autoScanningFolderId:
+              s.autoScanningFolderId === folderId ? null : s.autoScanningFolderId,
+          }))
+          get().pushToast(`無法啟動子資料夾掃描：${String(err)}`, 'error')
+        })
+      },
+      setGentleBgIndex: async (enabled) => {
+        set({ gentleBgIndex: enabled })
+        if (get().backendMode !== 'tauri') return
+        try {
+          await backend.setGentleBgIndex(enabled)
+          get().pushToast(
+            enabled ? '已開啟背景索引' : '已暫停背景索引',
+            'info',
+          )
+        } catch (err) {
+          get().pushToast(`更新背景索引設定失敗：${String(err)}`, 'error')
+        }
+      },
+      loadAllMediaInView: async (knownTotal?: number) => {
+        const targetLimit = Math.min(
+          MAX_MEDIA_LOAD_LIMIT,
+          Math.max(get().mediaLoadLimit, knownTotal ?? MAX_MEDIA_LOAD_LIMIT),
+        )
+        set({ mediaLoadLimit: targetLimit })
+        await get().reloadMediaForCurrentView()
+      },
 
-      setSelectedMediaId: (id) =>
-        set({ selectedMediaId: id, userSelectedInView: id !== null }),
-      openLightbox: (mediaId) =>
+      setSelectedMediaId: (id) => {
+        set({ selectedMediaId: id, userSelectedInView: id !== null })
+        get().syncSelectedPhotoFolderTrail(id)
+      },
+      syncSelectedPhotoFolderTrail: (mediaId) => {
+        const seq = ++trailRequestSeq
+        if (!mediaId) {
+          set({ selectedPhotoFolderTrail: [] })
+          return
+        }
+        const state = get()
+        const item = state.mediaItems.find((m) => m.id === mediaId)
+        if (!item) {
+          set({ selectedPhotoFolderTrail: [] })
+          return
+        }
+        const folderId = item.folderId
+        if (state.backendMode === 'tauri') {
+          const fidNum = Number(folderId)
+          if (Number.isNaN(fidNum)) {
+            set({ selectedPhotoFolderTrail: [] })
+            return
+          }
+          void backend
+            .getFolderAncestors(fidNum)
+            .then((ancestors) => {
+              if (seq !== trailRequestSeq) return
+              set({
+                selectedPhotoFolderTrail: ancestors.map((a) => ({
+                  id: String(a.id),
+                  name: a.name,
+                  fullPath: a.fullPath,
+                })),
+              })
+            })
+            .catch(() => {
+              if (seq === trailRequestSeq) {
+                set({ selectedPhotoFolderTrail: [] })
+              }
+            })
+          return
+        }
+        const trail: FolderTrailStep[] = []
+        const seen = new Set<string>()
+        let cursor: string | null = folderId
+        while (cursor && state.folders[cursor] && !seen.has(cursor)) {
+          seen.add(cursor)
+          const node: FolderNode = state.folders[cursor]
+          trail.unshift({ id: node.id, name: node.name, fullPath: node.fullPath })
+          cursor = node.parentId
+        }
+        set({ selectedPhotoFolderTrail: trail })
+      },
+      revealMediaFolderInTree: async (mediaId) => {
+        const state = get()
+        const item = state.mediaItems.find((m) => m.id === mediaId)
+        if (!item) return
+
+        const seq = ++trailRequestSeq
+        set({
+          leftSidebarOpen: true,
+          selectedMediaId: mediaId,
+          userSelectedInView: true,
+        })
+
+        let trail: FolderTrailStep[] = []
+        if (state.backendMode === 'tauri') {
+          const fidNum = Number(item.folderId)
+          if (Number.isNaN(fidNum)) return
+          try {
+            const ancestors = await backend.getFolderAncestors(fidNum)
+            trail = ancestors.map((a) => ({
+              id: String(a.id),
+              name: a.name,
+              fullPath: a.fullPath,
+            }))
+          } catch (err) {
+            get().pushToast(`無法定位目錄：${String(err)}`, 'error')
+            return
+          }
+        } else {
+          const seen = new Set<string>()
+          let cursor: string | null = item.folderId
+          while (cursor && state.folders[cursor] && !seen.has(cursor)) {
+            seen.add(cursor)
+            const node: FolderNode = state.folders[cursor]
+            trail.unshift({ id: node.id, name: node.name, fullPath: node.fullPath })
+            cursor = node.parentId
+          }
+        }
+
+        if (trail.length === 0 || seq !== trailRequestSeq) return
+
+        set({ selectedPhotoFolderTrail: trail })
+
+        // Expand every ancestor down to the parent of targetFolder, lazily loading children if needed
+        const ancestorsToExpand = trail.slice(0, -1)
+        for (const anc of ancestorsToExpand) {
+          if (seq !== trailRequestSeq) return
+          if (get().backendMode === 'tauri') {
+            const curNode = get().folders[anc.id]
+            const needsLoad =
+              !curNode ||
+              !get().lazyLoadedFolders.includes(anc.id) ||
+              curNode.childrenIds.length === 0
+            if (needsLoad) {
+              const ancIdNum = Number(anc.id)
+              if (!Number.isNaN(ancIdNum)) {
+                try {
+                  const children = await backend.getFolderChildren(ancIdNum, false)
+                  if (seq !== trailRequestSeq) return
+                  set((s) => ({
+                    folders: mergeBackendFolders(s.folders, anc.id, children),
+                    lazyLoadedFolders: s.lazyLoadedFolders.includes(anc.id)
+                      ? s.lazyLoadedFolders
+                      : [...s.lazyLoadedFolders, anc.id],
+                  }))
+                } catch {
+                  // Continue expanding what we have so user still sees deepest reachable level
+                }
+              }
+            }
+          }
+          set((s) => ({
+            expandedFolders: s.expandedFolders.includes(anc.id)
+              ? s.expandedFolders
+              : [...s.expandedFolders, anc.id],
+          }))
+        }
+
+        if (seq !== trailRequestSeq) return
+
+        const target = trail[trail.length - 1]
+        set((s) => ({ treeRevealNonce: s.treeRevealNonce + 1 }))
+        get().pushToast(`已在目錄樹定位：「${target.name}」`, 'info')
+      },
+      openLightbox: (mediaId) => {
+        if (get().backendMode === 'tauri' && get().lightboxMediaId !== mediaId) {
+          void backend.cancelVideoTranscodes().catch(() => {})
+        }
         set({
           selectedMediaId: mediaId,
           userSelectedInView: true,
           lightboxMediaId: mediaId,
           isCropMode: false,
-        }),
-      closeLightbox: () =>
+        })
+        get().syncSelectedPhotoFolderTrail(mediaId)
+      },
+      closeLightbox: () => {
+        if (get().backendMode === 'tauri') {
+          void backend.cancelVideoTranscodes().catch(() => {})
+        }
         set((s) => ({
           lightboxMediaId: null,
           isCropMode: false,
           rightInspectorOpen: s.isCropMode ? s.inspectorWasOpenBeforeCrop : s.rightInspectorOpen,
-        })),
+        }))
+      },
       stepLightbox: (delta, visibleIds) => {
         const current = get().lightboxMediaId
         if (!current || visibleIds.length === 0) return
@@ -809,7 +1113,11 @@ export const useBicasaStore = create<BicasaState>()(
         if (idx === -1) return
         const nextIdx = (idx + delta + visibleIds.length) % visibleIds.length
         const nextId = visibleIds[nextIdx]
+        if (get().backendMode === 'tauri' && nextId !== current) {
+          void backend.cancelVideoTranscodes().catch(() => {})
+        }
         set({ lightboxMediaId: nextId, selectedMediaId: nextId })
+        get().syncSelectedPhotoFolderTrail(nextId)
       },
       enterCropMode: () => {
         const cropEnabled = get().plugins.find((p) => p.id === 'editor-crop')?.enabled
@@ -866,6 +1174,12 @@ export const useBicasaStore = create<BicasaState>()(
             selectedMediaId: nextSelectedId,
             globalFavoriteCount: Math.max(0, s.globalFavoriteCount - 1),
           }))
+          if (state.userSelectedInView || nextLightboxId !== null) {
+            get().syncSelectedPhotoFolderTrail(nextSelectedId)
+          } else {
+            trailRequestSeq += 1
+            set({ selectedPhotoFolderTrail: [] })
+          }
         } else {
           set((s) => ({
             mediaItems: s.mediaItems.map((m) =>
@@ -889,32 +1203,61 @@ export const useBicasaStore = create<BicasaState>()(
         }
         get().pushToast(nextFav ? '已加入收藏' : '已取消收藏', 'info')
       },
-      saveCropRecipe: (mediaId, recipe) => {
+      saveCropRecipe: async (mediaId, recipe) => {
+        if (get().backendMode === 'tauri') {
+          try {
+            await backend.saveEditRecipe(Number(mediaId), JSON.stringify(recipe))
+          } catch (err) {
+            get().pushToast(`儲存編輯設定失敗：${String(err)}`, 'error')
+            return
+          }
+        }
+        const rev = Date.now()
         set((s) => ({
           editRecipes: { ...s.editRecipes, [mediaId]: recipe },
+          mediaItems:
+            s.backendMode === 'tauri'
+              ? s.mediaItems.map((m) =>
+                  m.id === mediaId
+                    ? {
+                        ...m,
+                        thumbUrl: withUrlParam(m.thumbUrl, 'rev', rev),
+                        fullUrl: withUrlParam(m.fullUrl, 'rev', rev),
+                      }
+                    : m,
+                )
+              : s.mediaItems,
         }))
-        if (get().backendMode === 'tauri') {
-          void backend
-            .saveEditRecipe(Number(mediaId), JSON.stringify(recipe))
-            .then(() => {
-              get().pushToast('已非破壞性儲存裁切設定（原檔未變更）', 'success')
-            })
-            .catch((err) => {
-              get().pushToast(`儲存編輯設定失敗：${String(err)}`, 'error')
-            })
-          return
-        }
         get().pushToast('已非破壞性儲存裁切設定（原檔未變更）', 'success')
       },
-      resetCropRecipe: (mediaId) => {
+      resetCropRecipe: async (mediaId) => {
+        if (get().backendMode === 'tauri') {
+          try {
+            await backend.resetEditRecipe(Number(mediaId))
+          } catch {
+            // keep going so UI stays consistent
+          }
+        }
+        const rev = Date.now()
         set((s) => {
           const next = { ...s.editRecipes }
           delete next[mediaId]
-          return { editRecipes: next }
+          return {
+            editRecipes: next,
+            mediaItems:
+              s.backendMode === 'tauri'
+                ? s.mediaItems.map((m) =>
+                    m.id === mediaId
+                      ? {
+                          ...m,
+                          thumbUrl: withUrlParam(m.thumbUrl, 'rev', rev),
+                          fullUrl: withUrlParam(m.fullUrl, 'rev', rev),
+                        }
+                      : m,
+                  )
+                : s.mediaItems,
+          }
         })
-        if (get().backendMode === 'tauri') {
-          void backend.resetEditRecipe(Number(mediaId)).catch(() => {})
-        }
         get().pushToast('已還原為原始照片比例', 'info')
       },
 
@@ -1005,6 +1348,36 @@ export const useBicasaStore = create<BicasaState>()(
       togglePlugin: (pluginId) => {
         const plugin = get().plugins.find((p) => p.id === pluginId)
         if (!plugin || !plugin.installed) return
+
+        if (get().backendMode === 'tauri') {
+          void backend
+            .togglePlugin(pluginId)
+            .then((updated) => {
+              const rev = Date.now()
+              const refreshed = updated.find((p) => p.id === pluginId)
+              set((s) => ({
+                plugins: updated,
+                mediaItems: s.mediaItems.map((m) =>
+                  m.decoderPluginId === pluginId || m.mediaType === 'video'
+                    ? {
+                        ...m,
+                        thumbUrl: withUrlParam(m.thumbUrl, 'rev', rev),
+                        fullUrl: withUrlParam(m.fullUrl, 'rev', rev),
+                      }
+                    : m,
+                ),
+              }))
+              get().pushToast(
+                `${refreshed?.enabled ? '已啟用' : '已停用'}外掛「${plugin.name}」`,
+                'success',
+              )
+            })
+            .catch((err) => {
+              get().pushToast(`切換外掛失敗：${String(err)}`, 'error')
+            })
+          return
+        }
+
         const nextEnabled = !plugin.enabled
         set((s) => ({
           plugins: s.plugins.map((p) =>
@@ -1018,6 +1391,40 @@ export const useBicasaStore = create<BicasaState>()(
           ),
         }))
         get().pushToast(`${nextEnabled ? '已啟用' : '已停用'}外掛「${plugin.name}」`, 'success')
+      },
+      recheckPlugins: async () => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast('已重新檢查模擬外掛狀態', 'info')
+          return
+        }
+        try {
+          const updated = await backend.getPlugins()
+          set({ plugins: updated })
+          get().pushToast('已完成外掛狀態與健康檢查', 'success')
+        } catch (err) {
+          get().pushToast(`檢查外掛失敗：${String(err)}`, 'error')
+        }
+      },
+      setPluginExecutable: async (pluginId, executablePath) => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const updated = await backend.setPluginExecutable(pluginId, executablePath)
+          const rev = Date.now()
+          set((s) => ({
+            plugins: updated,
+            mediaItems: s.mediaItems.map((m) => ({
+              ...m,
+              thumbUrl: withUrlParam(m.thumbUrl, 'rev', rev),
+              fullUrl: withUrlParam(m.fullUrl, 'rev', rev),
+            })),
+          }))
+          get().pushToast(
+            executablePath ? '已更新外掛執行檔路徑並完成偵測' : '已重設為自動偵測 PATH',
+            'success',
+          )
+        } catch (err) {
+          get().pushToast(`設定執行檔失敗：${String(err)}`, 'error')
+        }
       },
       installPluginMock: (pluginId) => {
         const plugin = get().plugins.find((p) => p.id === pluginId)
@@ -1038,11 +1445,22 @@ export const useBicasaStore = create<BicasaState>()(
       toggleAiScanPaused: () => set((s) => ({ aiScanPaused: !s.aiScanPaused })),
       setCacheLimitGb: (cacheLimitGb) => {
         set({ cacheLimitGb })
-        if (get().backendMode === 'tauri') {
-          void backend.setCacheLimitGb(cacheLimitGb).catch(() => {})
+      },
+      commitCacheLimitGb: async (cacheLimitGb) => {
+        set({ cacheLimitGb })
+        if (get().backendMode !== 'tauri') return
+        try {
+          const stats = await backend.setCacheLimitGb(cacheLimitGb)
+          set({
+            cacheFileCount: stats.fileCount,
+            cacheTotalBytes: stats.totalBytes,
+            cacheLimitGb: stats.limitGb,
+          })
+        } catch {
+          // ignore transient error
         }
       },
-      setCacheDirPath: async (path) => {
+      setCacheDirPath: async (path, migrateExisting = false) => {
         if (get().backendMode !== 'tauri') {
           const nextDir = path?.trim() || get().defaultCacheDir
           set({ cacheDir: nextDir, isCustomCacheDir: Boolean(path?.trim()) })
@@ -1050,7 +1468,7 @@ export const useBicasaStore = create<BicasaState>()(
           return true
         }
         try {
-          const stats = await backend.setCacheDir(path)
+          const stats = await backend.setCacheDir(path, migrateExisting)
           set({
             cacheDir: stats.cacheDir,
             defaultCacheDir: stats.defaultCacheDir,
@@ -1060,7 +1478,11 @@ export const useBicasaStore = create<BicasaState>()(
             cacheLimitGb: stats.limitGb,
           })
           get().pushToast(
-            path ? `快取路徑已更新為「${stats.cacheDir}」` : '快取路徑已重設為預設目錄',
+            migrateExisting
+              ? `已搬移快取並更新路徑為「${stats.cacheDir}」`
+              : path
+                ? `已切換快取路徑為「${stats.cacheDir}」（原快取保留未刪）`
+                : '已重設為預設快取目錄',
             'success',
           )
           return true
@@ -1179,6 +1601,15 @@ export const useBicasaStore = create<BicasaState>()(
           get().pushToast(`複製影像失敗：${String(err)}`, 'error')
         }
       },
+      openWithExternalApp: (path) => {
+        if (get().backendMode === 'tauri') {
+          void backend.openWithExternalApp(path).catch((err) => {
+            get().pushToast(`無法以外部程式開啟：${String(err)}`, 'error')
+          })
+        } else {
+          get().pushToast(`模擬：以外部系統程式開啟 ${path}`, 'info')
+        }
+      },
       revealInExplorer: (path) => {
         if (get().backendMode === 'tauri') {
           void backend.revealInExplorer(path).catch((err) => {
@@ -1201,6 +1632,8 @@ export const useBicasaStore = create<BicasaState>()(
         set({ settingsTab })
         if (settingsTab === 'general' && get().backendMode === 'tauri') {
           void get().refreshCacheStats()
+        } else if (settingsTab === 'plugins' && get().backendMode === 'tauri') {
+          void backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {})
         }
       },
       pushToast: (message, tone = 'info') => {

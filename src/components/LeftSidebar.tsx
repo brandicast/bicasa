@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import {
   ChevronDown,
   ChevronRight,
@@ -11,6 +11,7 @@ import {
   Play,
   RefreshCw,
   Settings,
+  Square,
   Users,
   HardDrive,
 } from 'lucide-react'
@@ -39,13 +40,21 @@ function countItemsInSubtree(
   return total
 }
 
+interface TrailHighlightInfo {
+  trailIdSet: Set<string>
+  targetId: string | null
+  deepestVisibleId: string | null
+  relativeSubpathById: Map<string, string>
+}
+
 interface TreeRowProps {
   folderId: string
   depth: number
   directCounts: Map<string, number>
+  trailInfo: TrailHighlightInfo
 }
 
-function FolderTreeRow({ folderId, depth, directCounts }: TreeRowProps) {
+function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProps) {
   const backendMode = useBicasaStore((s) => s.backendMode)
   const folder = useBicasaStore((s) => s.folders[folderId])
   const folders = useBicasaStore((s) => s.folders)
@@ -65,19 +74,60 @@ function FolderTreeRow({ folderId, depth, directCounts }: TreeRowProps) {
   const isActive = activeView === 'folder' && activeFolderId === folder.id
   const isRefreshing = refreshingFolderId === folder.id
   const isRoot = folder.parentId === null
+  const isOnTrail = trailInfo.trailIdSet.has(folder.id)
+  const isTrailFocus = trailInfo.deepestVisibleId === folder.id
+  const isTrailTarget = isTrailFocus && folder.id === trailInfo.targetId
+  const isTrailAncestor = isOnTrail && !isTrailFocus
+  const trailSubpath = trailInfo.relativeSubpathById.get(folder.id)
+  const rowTitle = isTrailTarget
+    ? `所選照片所在目錄：${folder.fullPath}`
+    : isTrailFocus && trailSubpath
+      ? `所選照片位於此目錄內：${trailSubpath}（展開可逐層導引）`
+      : folder.fullPath
   const displayCount =
     backendMode === 'tauri'
       ? (folder.subtreeMediaCount ?? folder.directMediaCount ?? 0)
       : countItemsInSubtree(folder.id, folders, directCounts)
+  const unscanned =
+    backendMode === 'tauri' ? (folder.unscannedSubtreeCount ?? 0) : 0
+  const countLabel =
+    displayCount > 0 && unscanned > 0
+      ? `${displayCount}+`
+      : displayCount > 0
+        ? String(displayCount)
+        : unscanned > 0
+          ? '…'
+          : ''
+  const countTitle =
+    displayCount > 0 && unscanned > 0
+      ? `已索引 ${displayCount} 個檔案，尚有 ${unscanned} 個子資料夾未掃描`
+      : displayCount > 0
+        ? `已索引 ${displayCount} 個媒體檔案（含子資料夾）`
+        : unscanned > 0
+          ? `尚未掃描（含 ${unscanned} 個未掃描資料夾）`
+          : undefined
 
   return (
     <div>
       <div
+        data-folder-id={folder.id}
+        title={rowTitle}
         className={cn(
           'group flex h-7 items-center gap-1 rounded-[6px] pr-1.5 text-[13px] transition-colors duration-120 cursor-pointer',
           isActive
-            ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium'
-            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]',
+            ? cn(
+                'bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium',
+                isTrailTarget
+                  ? 'ring-1 ring-inset ring-[var(--accent)]/75'
+                  : isTrailFocus && 'ring-1 ring-inset ring-[var(--accent)]/45',
+              )
+            : isTrailTarget
+              ? 'bg-[var(--accent-soft)]/70 text-[var(--text-primary)] font-medium ring-1 ring-inset ring-[var(--accent)]/75 hover:bg-[var(--accent-soft)]'
+              : isTrailFocus
+                ? 'bg-[var(--accent-soft)]/35 text-[var(--text-primary)] ring-1 ring-inset ring-[var(--accent)]/45 hover:bg-[var(--bg-surface-hover)]'
+                : isTrailAncestor
+                  ? 'text-[var(--text-primary)]/85 hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]',
         )}
         style={{ paddingLeft: `${8 + depth * 14}px` }}
         onClick={() => navigateToFolder(folder.id)}
@@ -85,7 +135,10 @@ function FolderTreeRow({ folderId, depth, directCounts }: TreeRowProps) {
         <button
           type="button"
           className={cn(
-            'flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+            'flex h-4 w-4 shrink-0 items-center justify-center rounded transition-colors',
+            isTrailFocus && !isTrailTarget
+              ? 'text-[var(--accent-text)] hover:text-[var(--text-primary)]'
+              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
             !hasChildren && 'invisible',
           )}
           onClick={(e) => {
@@ -98,14 +151,41 @@ function FolderTreeRow({ folderId, depth, directCounts }: TreeRowProps) {
         </button>
 
         {isRoot ? (
-          <HardDrive className={cn('h-3.5 w-3.5 shrink-0', isActive ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]')} />
+          <HardDrive
+            className={cn(
+              'h-3.5 w-3.5 shrink-0',
+              isActive || isTrailFocus ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
+            )}
+          />
         ) : isExpanded && hasChildren ? (
-          <FolderOpen className={cn('h-3.5 w-3.5 shrink-0', isActive ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]')} />
+          <FolderOpen
+            className={cn(
+              'h-3.5 w-3.5 shrink-0',
+              isActive || isTrailFocus ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]',
+            )}
+          />
         ) : (
-          <Folder className={cn('h-3.5 w-3.5 shrink-0', isActive ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]')} />
+          <Folder
+            className={cn(
+              'h-3.5 w-3.5 shrink-0',
+              isActive || isTrailFocus ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]',
+            )}
+          />
         )}
 
         <span className="min-w-0 flex-1 truncate">{folder.name}</span>
+
+        {isTrailTarget ? (
+          <span
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)] group-hover:hidden"
+            aria-hidden="true"
+          />
+        ) : isTrailFocus ? (
+          <span
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]/80 group-hover:hidden"
+            aria-hidden="true"
+          />
+        ) : null}
 
         <button
           type="button"
@@ -125,20 +205,28 @@ function FolderTreeRow({ folderId, depth, directCounts }: TreeRowProps) {
 
         <span
           className="tabular-nums text-[11px] text-[var(--text-muted)] group-hover:hidden"
-          title={displayCount > 0 ? `已索引 ${displayCount} 個媒體檔案（含子資料夾）` : undefined}
+          title={countTitle}
         >
-          {displayCount > 0 ? displayCount : ''}
+          {countLabel}
         </span>
       </div>
 
       {hasChildren && isExpanded && (
-        <div>
+        <div className="relative">
+          {isTrailAncestor && (
+            <span
+              className="pointer-events-none absolute top-0 bottom-1 w-px bg-[var(--accent)]/35"
+              style={{ left: `${15 + depth * 14}px` }}
+              aria-hidden="true"
+            />
+          )}
           {folder.childrenIds.map((childId) => (
             <FolderTreeRow
               key={childId}
               folderId={childId}
               depth={depth + 1}
               directCounts={directCounts}
+              trailInfo={trailInfo}
             />
           ))}
         </div>
@@ -154,11 +242,22 @@ export function LeftSidebar() {
   const globalTotalMedia = useBicasaStore((s) => s.globalTotalMedia)
   const globalFavoriteCount = useBicasaStore((s) => s.globalFavoriteCount)
   const scanProgress = useBicasaStore((s) => s.scanProgress)
+  const gentleBgIndex = useBicasaStore((s) => s.gentleBgIndex)
+  const gentleIndexStatus = useBicasaStore((s) => s.gentleIndexStatus)
+  const setGentleBgIndex = useBicasaStore((s) => s.setGentleBgIndex)
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
   const cancelIndexRoot = useBicasaStore((s) => s.cancelIndexRoot)
   const open = useBicasaStore((s) => s.leftSidebarOpen)
   const width = useBicasaStore((s) => s.leftSidebarWidth)
   const activeView = useBicasaStore((s) => s.activeView)
+  const activeFolderId = useBicasaStore((s) => s.activeFolderId)
+  const expandedFolders = useBicasaStore((s) => s.expandedFolders)
+  const selectedPhotoFolderTrail = useBicasaStore((s) => s.selectedPhotoFolderTrail)
+  const userSelectedInView = useBicasaStore((s) => s.userSelectedInView)
+  const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
+  const treeRevealNonce = useBicasaStore((s) => s.treeRevealNonce)
+  const navScrollRef = useRef<HTMLDivElement>(null)
+  const lastRevealNonceRef = useRef(treeRevealNonce)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
   const persons = useBicasaStore((s) => s.persons)
   const hardwareMode = useBicasaStore((s) => s.hardwareMode)
@@ -201,6 +300,99 @@ export function LeftSidebar() {
     }
     return mediaItems.length
   }, [backendMode, globalTotalMedia, mediaItems.length])
+  const activeRoot = useMemo(() => {
+    if (activeView === 'folder' && activeFolderId && folders[activeFolderId]) {
+      const hit = libraryRoots.find((r) => r.id === folders[activeFolderId].rootId)
+      if (hit) return hit
+    }
+    return libraryRoots[0] ?? null
+  }, [activeView, activeFolderId, folders, libraryRoots])
+
+  const trailInfo = useMemo<TrailHighlightInfo>(() => {
+    const empty: TrailHighlightInfo = {
+      trailIdSet: new Set(),
+      targetId: null,
+      deepestVisibleId: null,
+      relativeSubpathById: new Map(),
+    }
+    if ((!userSelectedInView && lightboxMediaId === null) || selectedPhotoFolderTrail.length === 0) {
+      return empty
+    }
+    const targetId = selectedPhotoFolderTrail[selectedPhotoFolderTrail.length - 1].id
+    // Already viewing the exact folder where the selected photo lives — skip redundant trail styling
+    if (activeView === 'folder' && activeFolderId === targetId) {
+      return empty
+    }
+
+    const trailIdSet = new Set(selectedPhotoFolderTrail.map((step) => step.id))
+    const relativeSubpathById = new Map<string, string>()
+    for (let i = 0; i < selectedPhotoFolderTrail.length; i++) {
+      relativeSubpathById.set(
+        selectedPhotoFolderTrail[i].id,
+        selectedPhotoFolderTrail
+          .slice(i)
+          .map((s) => s.name)
+          .join(' › '),
+      )
+    }
+
+    let deepestVisibleId: string | null = null
+    for (let i = 0; i < selectedPhotoFolderTrail.length; i++) {
+      const step = selectedPhotoFolderTrail[i]
+      if (i === 0) {
+        if (!folders[step.id]) break
+        deepestVisibleId = step.id
+      } else {
+        const prev = selectedPhotoFolderTrail[i - 1]
+        if (
+          !expandedFolders.includes(prev.id) ||
+          !folders[prev.id]?.childrenIds.includes(step.id) ||
+          !folders[step.id]
+        ) {
+          break
+        }
+        deepestVisibleId = step.id
+      }
+    }
+
+    return { trailIdSet, targetId, deepestVisibleId, relativeSubpathById }
+  }, [
+    activeView,
+    activeFolderId,
+    expandedFolders,
+    folders,
+    lightboxMediaId,
+    selectedPhotoFolderTrail,
+    userSelectedInView,
+  ])
+
+  const deepestVisibleId = trailInfo.deepestVisibleId
+  useEffect(() => {
+    const isExplicitReveal = treeRevealNonce !== lastRevealNonceRef.current
+    lastRevealNonceRef.current = treeRevealNonce
+
+    if (!open || !deepestVisibleId) return
+
+    const scrollToTarget = () => {
+      const container = navScrollRef.current
+      if (!container) return
+      const el = container.querySelector<HTMLElement>(
+        `[data-folder-id="${deepestVisibleId.replace(/"/g, '\\"')}"]`,
+      )
+      if (!el) return
+      el.scrollIntoView({
+        block: isExplicitReveal ? 'center' : 'nearest',
+        behavior: 'smooth',
+      })
+    }
+
+    const rafId = window.requestAnimationFrame(scrollToTarget)
+    const timerId = isExplicitReveal ? window.setTimeout(scrollToTarget, 210) : undefined
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      if (timerId !== undefined) window.clearTimeout(timerId)
+    }
+  }, [deepestVisibleId, open, treeRevealNonce])
 
   return (
     <aside
@@ -228,7 +420,7 @@ export function LeftSidebar() {
         </div>
 
         {/* Scrollable nav content */}
-        <div className="flex-1 overflow-y-auto px-2 py-3 space-y-5">
+        <div ref={navScrollRef} className="flex-1 overflow-y-auto px-2 py-3 space-y-5">
           {/* Library Shortcuts */}
           <section>
             <div className="mb-1.5 px-2 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
@@ -323,6 +515,7 @@ export function LeftSidebar() {
                     folderId={rid}
                     depth={0}
                     directCounts={directCounts}
+                    trailInfo={trailInfo}
                   />
                 ))
               ) : (
@@ -351,8 +544,9 @@ export function LeftSidebar() {
                   <button
                     type="button"
                     onClick={cancelIndexRoot}
-                    className="shrink-0 text-[10px] text-[#f87171] hover:underline cursor-pointer"
+                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] px-1.5 text-[10px] font-medium text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] transition-colors cursor-pointer"
                   >
+                    <Square className="h-2.5 w-2.5 fill-current" />
                     停止
                   </button>
                 </div>
@@ -375,15 +569,36 @@ export function LeftSidebar() {
                   已索引 {scanProgress.indexedMedia} 筆
                 </div>
               </div>
-            ) : libraryRoots.length > 0 ? (
+            ) : gentleBgIndex && gentleIndexStatus?.active && gentleIndexStatus.remainingUnscanned > 0 ? (
+              <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-1.5 space-y-1">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate text-[var(--text-secondary)]">
+                    背景索引 · 剩 {gentleIndexStatus.remainingUnscanned} 夾
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void setGentleBgIndex(false)}
+                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <Pause className="h-2.5 w-2.5" />
+                    暫停
+                  </button>
+                </div>
+                {gentleIndexStatus.currentFolder && (
+                  <div className="truncate text-[10px] text-[var(--text-muted)]" title={gentleIndexStatus.currentFolder}>
+                    {gentleIndexStatus.currentFolder}
+                  </div>
+                )}
+              </div>
+            ) : activeRoot ? (
               <button
                 type="button"
-                onClick={() => startIndexRoot(libraryRoots[0].id)}
+                onClick={() => startIndexRoot(activeRoot.id)}
                 className="flex h-7 w-full items-center justify-center gap-1.5 rounded-[6px] bg-[var(--bg-surface)]/70 px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                title="遞迴掃描圖庫所有子目錄（不阻塞瀏覽）"
+                title={`遞迴掃描「${activeRoot.path}」所有子目錄`}
               >
-                <RefreshCw className="h-3 w-3" />
-                <span>背景掃描全部子目錄</span>
+                <RefreshCw className="h-3 w-3 shrink-0" />
+                <span className="truncate">掃描「{activeRoot.label}」全部子目錄</span>
               </button>
             ) : null
           ) : (

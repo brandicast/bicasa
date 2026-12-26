@@ -14,7 +14,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { BICASA_THEMES } from '@/lib/themes'
-import { pickDirectoryDialog } from '@/lib/backend'
+import { pickDirectoryDialog, pickExecutableDialog } from '@/lib/backend'
 import {
   Dialog,
   DialogContent,
@@ -52,7 +52,7 @@ const SHORTCUTS = [
   { key: 'Esc', desc: '退出裁切 / 關閉 Lightbox 返回 Grid / 關閉搜尋' },
   { key: '← / →', desc: 'Lightbox 切換上一張 / 下一張（Grid 移動焦點）' },
   { key: 'F', desc: '切換收藏（Favorite）' },
-  { key: 'C', desc: '在 Lightbox 進入 Crop 裁切編輯外掛' },
+  { key: 'C', desc: '在 Lightbox 進入相片編輯模式' },
   { key: 'O', desc: '切換顯示 / 隱藏人臉框 Overlay' },
   { key: 'Ctrl+K', desc: '開啟統一搜尋 / 命令面板' },
   { key: 'Ctrl + 滾輪', desc: '在縮圖牆快速放大 / 縮小縮圖（連動頂部滑桿）' },
@@ -67,6 +67,8 @@ export function SettingsModal() {
 
   const plugins = useBicasaStore((s) => s.plugins)
   const togglePlugin = useBicasaStore((s) => s.togglePlugin)
+  const recheckPlugins = useBicasaStore((s) => s.recheckPlugins)
+  const setPluginExecutable = useBicasaStore((s) => s.setPluginExecutable)
   const installPluginMock = useBicasaStore((s) => s.installPluginMock)
 
   const backendMode = useBicasaStore((s) => s.backendMode)
@@ -74,6 +76,8 @@ export function SettingsModal() {
   const addLibraryRoot = useBicasaStore((s) => s.addLibraryRoot)
   const removeLibraryRoot = useBicasaStore((s) => s.removeLibraryRoot)
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
+  const gentleBgIndex = useBicasaStore((s) => s.gentleBgIndex)
+  const setGentleBgIndex = useBicasaStore((s) => s.setGentleBgIndex)
   const cacheDir = useBicasaStore((s) => s.cacheDir)
   const defaultCacheDir = useBicasaStore((s) => s.defaultCacheDir)
   const isCustomCacheDir = useBicasaStore((s) => s.isCustomCacheDir)
@@ -81,6 +85,7 @@ export function SettingsModal() {
   const cacheTotalBytes = useBicasaStore((s) => s.cacheTotalBytes)
   const cacheLimitGb = useBicasaStore((s) => s.cacheLimitGb)
   const setCacheLimitGb = useBicasaStore((s) => s.setCacheLimitGb)
+  const commitCacheLimitGb = useBicasaStore((s) => s.commitCacheLimitGb)
   const setCacheDirPath = useBicasaStore((s) => s.setCacheDirPath)
   const clearCacheNow = useBicasaStore((s) => s.clearCacheNow)
 
@@ -101,10 +106,31 @@ export function SettingsModal() {
 
   const [newRootPath, setNewRootPath] = useState('')
   const [cachePathDraft, setCachePathDraft] = useState(cacheDir)
+  const [pendingCacheTarget, setPendingCacheTarget] = useState<{ path: string | null; label: string } | null>(null)
+  const [isMigratingCache, setIsMigratingCache] = useState(false)
 
   useEffect(() => {
     setCachePathDraft(cacheDir)
   }, [cacheDir, open])
+
+  const requestCacheDirChange = (targetPath: string | null, label: string) => {
+    if (backendMode === 'tauri' && cacheFileCount > 0) {
+      setPendingCacheTarget({ path: targetPath, label })
+      return
+    }
+    void setCacheDirPath(targetPath, false)
+  }
+
+  const confirmCacheDirChange = async (migrateExisting: boolean) => {
+    if (!pendingCacheTarget || isMigratingCache) return
+    setIsMigratingCache(true)
+    try {
+      await setCacheDirPath(pendingCacheTarget.path, migrateExisting)
+      setPendingCacheTarget(null)
+    } finally {
+      setIsMigratingCache(false)
+    }
+  }
 
   return (
     <Dialog open={open} onOpenChange={setSettingsOpen}>
@@ -146,23 +172,7 @@ export function SettingsModal() {
             {/* Tab 1: General & Library */}
             <TabsContent value="general" className="space-y-5">
               <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-[13px] font-medium text-[var(--text-primary)]">圖庫根目錄</h3>
-                  {backendMode === 'tauri' && (
-                    <Button
-                      type="button"
-                      variant="default"
-                      size="sm"
-                      onClick={async () => {
-                        const picked = await pickDirectoryDialog('選擇照片圖庫資料夾')
-                        if (picked) await addLibraryRoot(picked)
-                      }}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      瀏覽選擇資料夾
-                    </Button>
-                  )}
-                </div>
+                <h3 className="text-[13px] font-medium text-[var(--text-primary)]">圖庫根目錄</h3>
 
                 <div className="space-y-2">
                   {libraryRoots.map((root) => (
@@ -197,7 +207,7 @@ export function SettingsModal() {
                               variant="ghost"
                               size="icon-sm"
                               onClick={() => void removeLibraryRoot(root.id)}
-                              className="text-[var(--text-muted)] hover:text-[#f87171]"
+                              className="text-[var(--text-muted)] hover:text-[var(--danger-text)]"
                               title="從圖庫移除（不會刪除硬碟原檔）"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -214,7 +224,7 @@ export function SettingsModal() {
                   ))}
                   {libraryRoots.length === 0 && (
                     <div className="rounded-[10px] border border-dashed border-[var(--border-strong)] px-4 py-5 text-center text-[12px] text-[var(--text-muted)]">
-                      尚未加入任何圖庫根目錄，請點擊「瀏覽選擇資料夾」或在下方手動輸入路徑。
+                      尚未加入任何圖庫根目錄，請點擊下方「瀏覽…」選擇資料夾，或直接輸入路徑後按「新增目錄」。
                     </div>
                   )}
                 </div>
@@ -232,14 +242,46 @@ export function SettingsModal() {
                     name="libraryRootPath"
                     value={newRootPath}
                     onChange={(e) => setNewRootPath(e.target.value)}
-                    placeholder="輸入新目錄路徑，例如 D:\photo\掃描檔 或 Z:\"
-                    className="h-8 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    placeholder="輸入新目錄路徑，例如 D:\Photos 或 Z:\"
+                    className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   />
-                  <Button type="submit" variant="default" size="md">
+                  {backendMode === 'tauri' && (
+                    <Button
+                      type="button"
+                      variant="default"
+                      size="md"
+                      onClick={async () => {
+                        const picked = await pickDirectoryDialog('選擇照片圖庫資料夾')
+                        if (picked) setNewRootPath(picked)
+                      }}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      瀏覽…
+                    </Button>
+                  )}
+                  <Button type="submit" variant="primary" size="md" disabled={!newRootPath.trim()}>
                     <FolderPlus className="h-3.5 w-3.5" />
                     新增目錄
                   </Button>
                 </form>
+
+                {backendMode === 'tauri' && (
+                  <div className="flex items-center justify-between gap-4 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                        背景索引
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        以單執行緒搭配節流間隔（450ms）緩慢補齊未掃描子資料夾，避免拉高硬碟或 NAS 負載；關閉後僅在手動點開或按重新整理時才掃描。
+                      </div>
+                    </div>
+                    <Switch
+                      checked={gentleBgIndex}
+                      onCheckedChange={(checked) => void setGentleBgIndex(checked)}
+                      aria-label="背景索引"
+                    />
+                  </div>
+                )}
               </section>
 
               <div className="h-px bg-[var(--border-subtle)]" />
@@ -298,7 +340,6 @@ export function SettingsModal() {
                           const picked = await pickDirectoryDialog('選擇縮圖與預覽快取目錄', cacheDir)
                           if (picked) {
                             setCachePathDraft(picked)
-                            await setCacheDirPath(picked)
                           }
                         }}
                       >
@@ -310,8 +351,8 @@ export function SettingsModal() {
                       type="button"
                       variant="primary"
                       size="md"
-                      disabled={!cachePathDraft.trim() || cachePathDraft.trim() === cacheDir}
-                      onClick={() => void setCacheDirPath(cachePathDraft.trim())}
+                      disabled={isMigratingCache || !cachePathDraft.trim() || cachePathDraft.trim() === cacheDir}
+                      onClick={() => requestCacheDirChange(cachePathDraft.trim(), cachePathDraft.trim())}
                     >
                       套用
                     </Button>
@@ -322,7 +363,8 @@ export function SettingsModal() {
                     {isCustomCacheDir && (
                       <button
                         type="button"
-                        onClick={() => void setCacheDirPath(null)}
+                        disabled={isMigratingCache}
+                        onClick={() => requestCacheDirChange(null, defaultCacheDir)}
                         className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer"
                       >
                         <RotateCcw className="h-3 w-3" />
@@ -345,6 +387,7 @@ export function SettingsModal() {
                     step={2}
                     value={[cacheLimitGb]}
                     onValueChange={([v]) => setCacheLimitGb(v)}
+                    onValueCommit={([v]) => void commitCacheLimitGb(v)}
                   />
                 </div>
               </section>
@@ -352,6 +395,16 @@ export function SettingsModal() {
 
             {/* Tab 2: Plugins */}
             <TabsContent value="plugins" className="space-y-6">
+              <div className="flex items-center justify-between rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3.5 py-2.5">
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  系統會自動偵測 PATH 上的 FFmpeg / libheif / ImageMagick / dcraw，亦可為解碼外掛手動指定執行檔路徑。
+                </div>
+                <Button variant="default" size="sm" onClick={() => void recheckPlugins()} className="shrink-0 ml-3">
+                  <RefreshCw className="h-3 w-3" />
+                  重新檢查
+                </Button>
+              </div>
+
               {(['decoder', 'editor', 'search'] as PluginCategory[]).map((cat) => {
                 const list = plugins.filter((p) => p.category === cat)
                 return (
@@ -368,74 +421,114 @@ export function SettingsModal() {
                       {list.map((plugin) => (
                         <div
                           key={plugin.id}
-                          className="flex items-start justify-between gap-4 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
+                          className="flex flex-col gap-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
                         >
-                          <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                                {plugin.name}
-                              </span>
-                              <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
-                                v{plugin.version}
-                              </span>
-                              {plugin.builtIn && (
-                                <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                                  核心內建
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                                  {plugin.name}
                                 </span>
-                              )}
-                              {plugin.phaseLabel && (
-                                <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-text)]">
-                                  {plugin.phaseLabel}
+                                <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
+                                  v{plugin.version}
                                 </span>
-                              )}
-                              <span
-                                className={cn(
-                                  'rounded px-1.5 py-0.5 text-[10px] font-medium',
-                                  plugin.healthStatus === 'healthy' && 'bg-emerald-500/15 text-emerald-500',
-                                  plugin.healthStatus === 'disabled' && 'bg-amber-500/15 text-amber-500',
-                                  plugin.healthStatus === 'planned' && 'bg-[var(--bg-chip)] text-[var(--text-muted)]',
+                                {plugin.builtIn && (
+                                  <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                                    核心內建
+                                  </span>
                                 )}
-                              >
-                                {plugin.healthStatus === 'healthy'
-                                  ? '正常'
-                                  : plugin.healthStatus === 'disabled'
-                                    ? '已停用'
-                                    : '規劃中'}
-                              </span>
-                            </div>
-                            <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                              {plugin.description}
-                            </p>
-                            <div className="flex flex-wrap gap-1 pt-0.5">
-                              {plugin.capabilities.map((cap) => (
+                                {plugin.phaseLabel && (
+                                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-text)]">
+                                    {plugin.phaseLabel}
+                                  </span>
+                                )}
                                 <span
-                                  key={cap}
-                                  className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
+                                  className={cn(
+                                    'rounded px-1.5 py-0.5 text-[10px] font-medium',
+                                    plugin.healthStatus === 'healthy' && 'bg-emerald-500/15 text-emerald-500',
+                                    plugin.healthStatus === 'disabled' && 'bg-amber-500/15 text-amber-500',
+                                    plugin.healthStatus === 'missing' && 'bg-rose-500/15 text-rose-400',
+                                    plugin.healthStatus === 'planned' && 'bg-[var(--bg-chip)] text-[var(--text-muted)]',
+                                  )}
                                 >
-                                  {cap}
+                                  {plugin.healthStatus === 'healthy'
+                                    ? '正常'
+                                    : plugin.healthStatus === 'disabled'
+                                      ? '已停用'
+                                      : plugin.healthStatus === 'missing'
+                                        ? '未安裝'
+                                        : '規劃中'}
                                 </span>
-                              ))}
+                              </div>
+                              <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                                {plugin.description}
+                              </p>
+                              {plugin.healthDetail && (
+                                <p className="truncate text-[11px] text-[var(--text-muted)]" title={plugin.healthDetail}>
+                                  {plugin.healthDetail}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {plugin.capabilities.map((cap) => (
+                                  <span
+                                    key={cap}
+                                    className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
+                                  >
+                                    {cap}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="shrink-0 pt-0.5">
+                              {plugin.installed ? (
+                                <Switch
+                                  checked={plugin.enabled}
+                                  onCheckedChange={() => togglePlugin(plugin.id)}
+                                  aria-label={`切換 ${plugin.name}`}
+                                />
+                              ) : plugin.phaseLabel ? (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => installPluginMock(plugin.id)}
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  敬請期待
+                                </Button>
+                              ) : (
+                                <span className="text-[11px] text-[var(--text-muted)]">待指定工具</span>
+                              )}
                             </div>
                           </div>
 
-                          <div className="shrink-0 pt-0.5">
-                            {plugin.installed ? (
-                              <Switch
-                                checked={plugin.enabled}
-                                onCheckedChange={() => togglePlugin(plugin.id)}
-                                aria-label={`切換 ${plugin.name}`}
-                              />
-                            ) : (
+                          {/* Custom executable path picker for external decoder plugins */}
+                          {backendMode === 'tauri' && plugin.category === 'decoder' && (
+                            <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] pt-2">
                               <Button
-                                variant="outline"
+                                variant="ghost"
                                 size="sm"
-                                onClick={() => installPluginMock(plugin.id)}
+                                onClick={async () => {
+                                  const exe = await pickExecutableDialog(`選擇 ${plugin.name} 執行檔`)
+                                  if (exe) await setPluginExecutable(plugin.id, exe)
+                                }}
+                                className="text-[11px] text-[var(--text-secondary)]"
                               >
-                                <Sparkles className="h-3 w-3" />
-                                敬請期待
+                                <FolderOpen className="h-3 w-3" />
+                                指定執行檔路徑…
                               </Button>
-                            )}
-                          </div>
+                              {plugin.executablePath && (
+                                <button
+                                  type="button"
+                                  onClick={() => void setPluginExecutable(plugin.id, null)}
+                                  className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  改回自動偵測
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -671,6 +764,56 @@ export function SettingsModal() {
           </div>
         </Tabs>
       </DialogContent>
+
+      {/* Cache Directory Migration Confirmation Modal */}
+      <Dialog
+        open={Boolean(pendingCacheTarget)}
+        onOpenChange={(o) => {
+          if (!o && !isMigratingCache) setPendingCacheTarget(null)
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>變更縮圖與預覽快取目錄</DialogTitle>
+            <DialogDescription>
+              目標路徑：{pendingCacheTarget?.label}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="px-5 pb-5 space-y-4">
+            <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              目前快取目錄內有 <span className="tabular-nums font-medium text-[var(--text-primary)]">{cacheFileCount}</span> 個檔案（{formatFileSize(cacheTotalBytes)}）。請選擇切換方式：
+            </p>
+            <div className="flex flex-col gap-2">
+              <Button
+                variant="primary"
+                disabled={isMigratingCache}
+                onClick={() => void confirmCacheDirChange(true)}
+                className="w-full"
+              >
+                {isMigratingCache
+                  ? '搬移快取中…'
+                  : `搬移現有快取（${formatFileSize(cacheTotalBytes)}）`}
+              </Button>
+              <Button
+                variant="default"
+                disabled={isMigratingCache}
+                onClick={() => void confirmCacheDirChange(false)}
+                className="w-full"
+              >
+                僅切換路徑（保留舊檔）
+              </Button>
+              <Button
+                variant="ghost"
+                disabled={isMigratingCache}
+                onClick={() => setPendingCacheTarget(null)}
+                className="w-full"
+              >
+                取消
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </Dialog>
   )
 }

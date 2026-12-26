@@ -1,7 +1,15 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
-import type { CropRecipe, ExifInfo, FolderNode, LibraryRoot, MediaItem, SortOption } from '@/types/bicasa'
+import type {
+  CropRecipe,
+  ExifInfo,
+  FolderNode,
+  LibraryRoot,
+  MediaItem,
+  PluginManifest,
+  SortOption,
+} from '@/types/bicasa'
 
 export interface BackendLibraryRoot {
   id: number
@@ -23,12 +31,21 @@ export interface BackendFolder {
   lastScannedAt: string | null
   directMediaCount: number
   subtreeMediaCount: number
+  unscannedSubtreeCount: number
 }
 
 export interface FolderCount {
   folderId: number
   directMediaCount: number
   subtreeMediaCount: number
+  unscannedSubtreeCount: number
+}
+
+export interface BackendFolderAncestor {
+  id: number
+  parentId: number | null
+  name: string
+  fullPath: string
 }
 
 export interface BackendMediaItem {
@@ -87,6 +104,21 @@ export interface SubtreeUpdatedPayload {
   done: boolean
 }
 
+export interface GentleIndexStatusPayload {
+  enabled: boolean
+  active: boolean
+  remainingUnscanned: number
+  currentFolder: string
+  mediaAdded: number
+}
+
+export interface ExportResult {
+  outputPath: string
+  width: number
+  height: number
+  sizeBytes: number
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
@@ -96,17 +128,38 @@ export function bicasaThumbUrl(
   mtime: number,
   size = 384,
   priority?: number,
+  rev?: string | number,
 ): string {
   const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent)
   const base = isWindows ? 'http://bicasa.localhost' : 'bicasa://localhost'
   const p = priority !== undefined ? `&p=${priority}` : ''
-  return `${base}/thumb/${mediaId}?size=${size}${p}&v=${mtime}`
+  const r = rev !== undefined ? `&rev=${encodeURIComponent(String(rev))}` : ''
+  return `${base}/thumb/${mediaId}?size=${size}${p}&v=${mtime}${r}`
 }
 
-export function bicasaMediaUrl(mediaId: number, mtime: number): string {
+export function bicasaMediaUrl(mediaId: number, mtime: number, rev?: string | number): string {
   const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent)
   const base = isWindows ? 'http://bicasa.localhost' : 'bicasa://localhost'
-  return `${base}/media/${mediaId}?v=${mtime}`
+  const r = rev !== undefined ? `&rev=${encodeURIComponent(String(rev))}` : ''
+  return `${base}/media/${mediaId}?v=${mtime}${r}`
+}
+
+export function bicasaRawMediaUrl(mediaId: number | string, mtime?: number): string {
+  const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent)
+  const base = isWindows ? 'http://bicasa.localhost' : 'bicasa://localhost'
+  return `${base}/media/${mediaId}?raw=1&v=${mtime ?? 0}`
+}
+
+export function withUrlParam(url: string, key: string, value: string | number): string {
+  if (!url.startsWith('http://bicasa.localhost/') && !url.startsWith('bicasa://')) {
+    return url
+  }
+  const re = new RegExp(`([?&])${key}=[^&]*`)
+  if (re.test(url)) {
+    return url.replace(re, `$1${key}=${encodeURIComponent(String(value))}`)
+  }
+  const sep = url.includes('?') ? '&' : '?'
+  return `${url}${sep}${key}=${encodeURIComponent(String(value))}`
 }
 
 export function mapRootToUi(r: BackendLibraryRoot): LibraryRoot {
@@ -133,6 +186,7 @@ export function mapFolderToUi(f: BackendFolder, existingChildrenIds: string[] = 
     hasSubfolders: f.hasSubfolders,
     directMediaCount: f.directMediaCount,
     subtreeMediaCount: f.subtreeMediaCount,
+    unscannedSubtreeCount: f.unscannedSubtreeCount,
   }
 }
 
@@ -157,6 +211,7 @@ export function mapMediaToUi(m: BackendMediaItem): {
     }
   }
 
+  const rev = recipe?.updatedAt
   return {
     item: {
       id: String(m.id),
@@ -174,8 +229,8 @@ export function mapMediaToUi(m: BackendMediaItem): {
       exif,
       isFavorite: m.isFavorite,
       faces: [],
-      thumbUrl: bicasaThumbUrl(m.id, m.mtime, 384),
-      fullUrl: bicasaMediaUrl(m.id, m.mtime),
+      thumbUrl: bicasaThumbUrl(m.id, m.mtime, 384, undefined, rev),
+      fullUrl: bicasaMediaUrl(m.id, m.mtime, rev),
     },
     recipe,
   }
@@ -192,15 +247,29 @@ export async function pickDirectoryDialog(title: string, defaultPath?: string): 
   return typeof picked === 'string' ? picked : null
 }
 
-export async function saveFileDialog(defaultFilename: string): Promise<string | null> {
+export async function saveFileDialog(
+  defaultFilename: string,
+  title = '另存原檔副本',
+): Promise<string | null> {
   if (!isTauriRuntime()) return null
   const ext = defaultFilename.includes('.')
     ? defaultFilename.split('.').pop()?.toLowerCase()
     : undefined
   const picked = await saveDialog({
-    title: '另存原檔副本',
+    title,
     defaultPath: defaultFilename,
-    filters: ext ? [{ name: `${ext.toUpperCase()} 原檔`, extensions: [ext] }] : undefined,
+    filters: ext ? [{ name: `${ext.toUpperCase()} 影像`, extensions: [ext] }] : undefined,
+  })
+  return typeof picked === 'string' ? picked : null
+}
+
+export async function pickExecutableDialog(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null
+  const picked = await openDialog({
+    directory: false,
+    multiple: false,
+    title,
+    filters: [{ name: '執行檔 (*.exe)', extensions: ['exe'] }],
   })
   return typeof picked === 'string' ? picked : null
 }
@@ -212,6 +281,8 @@ export const backend = {
   removeLibraryRoot: (rootId: number) => invoke<void>('remove_library_root', { rootId }),
   getFolderChildren: (folderId: number | null, forceRefresh = false) =>
     invoke<BackendFolder[]>('get_folder_children', { folderId, forceRefresh }),
+  getFolderAncestors: (folderId: number) =>
+    invoke<BackendFolderAncestor[]>('get_folder_ancestors', { folderId }),
   getAllFolderCounts: () => invoke<FolderCount[]>('get_all_folder_counts'),
   refreshFolder: (folderId: number) => invoke<RefreshFolderResult>('refresh_folder', { folderId }),
   getMediaList: (params: {
@@ -223,9 +294,12 @@ export const backend = {
   }) => invoke<BackendMediaItem[]>('get_media_list', params),
   startIndexRoot: (rootId: number) => invoke<void>('start_index_root', { rootId }),
   cancelIndexRoot: () => invoke<void>('cancel_index_root'),
-  scanFolderSubtree: (folderId: number, maxFolders = 40) =>
-    invoke<void>('scan_folder_subtree', { folderId, maxFolders }),
+  scanFolderSubtree: (folderId: number, maxFolders = 40, forceRefresh = false) =>
+    invoke<void>('scan_folder_subtree', { folderId, maxFolders, forceRefresh }),
   cancelFolderSubtreeScan: () => invoke<void>('cancel_folder_subtree_scan'),
+  getGentleBgIndex: () => invoke<boolean>('get_gentle_bg_index'),
+  setGentleBgIndex: (enabled: boolean) => invoke<boolean>('set_gentle_bg_index', { enabled }),
+  cancelVideoTranscodes: () => invoke<void>('cancel_video_transcodes'),
   toggleFavorite: (mediaId: number) => invoke<boolean>('toggle_favorite', { mediaId }),
   saveEditRecipe: (mediaId: number, stepsJson: string) =>
     invoke<void>('save_edit_recipe', { mediaId, stepsJson }),
@@ -233,7 +307,8 @@ export const backend = {
   searchMedia: (query: string, limit = 40) =>
     invoke<BackendMediaItem[]>('search_media', { query, limit }),
   getCacheSettings: () => invoke<CacheSettings>('get_cache_settings'),
-  setCacheDir: (path: string | null) => invoke<CacheSettings>('set_cache_dir', { path }),
+  setCacheDir: (path: string | null, migrateExisting = false) =>
+    invoke<CacheSettings>('set_cache_dir', { path, migrateExisting }),
   setCacheLimitGb: (limitGb: number) => invoke<CacheSettings>('set_cache_limit_gb', { limitGb }),
   clearCache: () => invoke<number>('clear_cache'),
   saveOriginalCopy: (mediaId: number, destPath: string) =>
@@ -241,9 +316,26 @@ export const backend = {
   copyImageToClipboard: (mediaId: number) =>
     invoke<void>('copy_image_to_clipboard', { mediaId }),
   startFileDrag: (mediaId: number) => invoke<void>('start_file_drag', { mediaId }),
+  getPlugins: () => invoke<PluginManifest[]>('get_plugins'),
+  togglePlugin: (pluginId: string) => invoke<PluginManifest[]>('toggle_plugin', { pluginId }),
+  setPluginExecutable: (pluginId: string, executablePath: string | null) =>
+    invoke<PluginManifest[]>('set_plugin_executable', { pluginId, executablePath }),
+  exportEditedMedia: (params: {
+    mediaId: number
+    recipeJson: string
+    destPath: string
+    format: 'jpg' | 'png' | 'webp'
+    quality: number
+    overwriteOriginal: boolean
+  }) => invoke<ExportResult>('export_edited_media', params),
+  openWithExternalApp: (path: string) => invoke<void>('open_with_external_app', { path }),
   revealInExplorer: (path: string) => invoke<void>('reveal_in_explorer', { path }),
   onScanProgress: (handler: (payload: ScanProgressPayload) => void): Promise<UnlistenFn> =>
     listen<ScanProgressPayload>('scan-progress', (ev) => handler(ev.payload)),
   onSubtreeUpdated: (handler: (payload: SubtreeUpdatedPayload) => void): Promise<UnlistenFn> =>
     listen<SubtreeUpdatedPayload>('folder-subtree-updated', (ev) => handler(ev.payload)),
+  onGentleIndexStatus: (handler: (payload: GentleIndexStatusPayload) => void): Promise<UnlistenFn> =>
+    listen<GentleIndexStatusPayload>('gentle-index-status', (ev) => handler(ev.payload)),
+  onCachePruned: (handler: () => void): Promise<UnlistenFn> =>
+    listen('cache-pruned', () => handler()),
 }

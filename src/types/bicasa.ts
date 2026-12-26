@@ -33,6 +33,7 @@ export interface FolderNode {
   hasSubfolders?: boolean
   directMediaCount?: number
   subtreeMediaCount?: number
+  unscannedSubtreeCount?: number
   /** Simulates lazy directory expansion for NAS folders */
   lazyHintCount?: number
 }
@@ -122,7 +123,15 @@ export interface PluginManifest {
   phaseLabel?: string
   capabilities: string[]
   healthStatus: 'healthy' | 'disabled' | 'missing' | 'planned'
+  healthDetail?: string
   installHint?: string
+  executablePath?: string
+}
+
+export interface FolderTrailStep {
+  id: string
+  name: string
+  fullPath: string
 }
 
 export interface ToastMessage {

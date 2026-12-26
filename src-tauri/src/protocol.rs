@@ -7,9 +7,11 @@ use tauri::{UriSchemeContext, UriSchemeResponder};
 
 use crate::db::queries;
 use crate::media::thumbs;
+use crate::plugins::{self, external};
 use crate::state::AppState;
 
 const MAX_RANGE_CHUNK: u64 = 2 * 1024 * 1024; // 2 MB chunk for instant video seek
+const MAX_FULL_RESPONSE_BYTES: u64 = 32 * 1024 * 1024; // Cap non-Range full responses at 32 MB
 
 fn mime_for_ext(ext: &str) -> &'static str {
     match ext {
@@ -50,7 +52,7 @@ fn placeholder_svg(label: &str, is_video: bool) -> Response<Vec<u8>> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(svg.into_bytes())
         .unwrap()
@@ -91,6 +93,104 @@ fn parse_query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
+async fn serve_file_with_range(
+    fp: String,
+    content_type: &'static str,
+    range_header: Option<String>,
+    is_head: bool,
+) -> Response<Vec<u8>> {
+    tokio::task::spawn_blocking(move || -> Response<Vec<u8>> {
+        let Ok(mut file) = File::open(&fp) else {
+            return error_response(StatusCode::NOT_FOUND, "File not found");
+        };
+        let Ok(meta) = file.metadata() else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Metadata error");
+        };
+        let total_len = meta.len();
+
+        if is_head {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, total_len.to_string())
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    "Content-Range, Accept-Ranges, Content-Length",
+                )
+                .body(Vec::new())
+                .unwrap();
+        }
+
+        let effective_range = match range_header {
+            Some(ref rh) => match parse_range_header(rh, total_len) {
+                Some(range) => Some(range),
+                None => {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{}", total_len))
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(
+                            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            "Content-Range, Accept-Ranges, Content-Length",
+                        )
+                        .body(Vec::new())
+                        .unwrap();
+                }
+            },
+            None if content_type.starts_with("video/") && total_len > 0 => {
+                Some((0, (MAX_RANGE_CHUNK - 1).min(total_len - 1)))
+            }
+            None => None,
+        };
+
+        if let Some((start, end)) = effective_range {
+            let chunk_len = end - start + 1;
+            let mut buf = vec![0u8; chunk_len as usize];
+            if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, total_len),
+                    )
+                    .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        "Content-Range, Accept-Ranges, Content-Length",
+                    )
+                    .body(buf)
+                    .unwrap();
+            }
+        }
+
+        let mut buf = Vec::with_capacity(total_len.min(MAX_FULL_RESPONSE_BYTES) as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Read error");
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total_len.to_string())
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Content-Range, Accept-Ranges, Content-Length",
+            )
+            .body(buf)
+            .unwrap()
+    })
+    .await
+    .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
 pub fn handle_bicasa_request<R: tauri::Runtime>(
     _ctx: UriSchemeContext<'_, R>,
     req: http::Request<Vec<u8>>,
@@ -100,6 +200,7 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
     let uri = req.uri().clone();
     let path = uri.path().to_string();
     let query = uri.query().map(|s| s.to_string());
+    let is_head = req.method() == http::Method::HEAD;
     let range_header = req
         .headers()
         .get(header::RANGE)
@@ -118,12 +219,15 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
             return;
         };
 
-        let row = {
+        let is_raw = parse_query_param(query.as_deref(), "raw").as_deref() == Some("1");
+        let force_transcode = parse_query_param(query.as_deref(), "transcode").as_deref() == Some("1");
+
+        let (row, recipe_json, decoder_enabled, ffmpeg_exe, raw_custom_exe, heic_custom_exe) = {
             let Ok(conn) = state.open_read_conn() else {
                 responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"));
                 return;
             };
-            match queries::get_media_protocol_row(&conn, media_id) {
+            let row = match queries::get_media_protocol_row(&conn, media_id) {
                 Ok(Some(r)) => r,
                 Ok(None) => {
                     responder.respond(error_response(StatusCode::NOT_FOUND, "Media not found"));
@@ -133,7 +237,26 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                     responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e));
                     return;
                 }
-            }
+            };
+            let recipe = if is_raw || row.media_type == "video" {
+                None
+            } else {
+                queries::get_edit_recipe_json(&conn, media_id).ok().flatten()
+            };
+            let dec_enabled = match row.decoder_plugin_id.as_deref() {
+                Some(pid) => plugins::is_plugin_enabled(&conn, pid),
+                None => true,
+            };
+            let ff_custom = plugins::get_plugin_executable_path(&conn, "decoder-ffmpeg");
+            let ff_enabled = plugins::is_plugin_enabled(&conn, "decoder-ffmpeg");
+            let ff_exe = if ff_enabled {
+                external::resolve_ffmpeg(ff_custom.as_deref())
+            } else {
+                None
+            };
+            let raw_custom = plugins::get_plugin_executable_path(&conn, "decoder-raw");
+            let heic_custom = plugins::get_plugin_executable_path(&conn, "decoder-heic");
+            (row, recipe, dec_enabled, ff_exe, raw_custom, heic_custom)
         };
 
         if kind == "thumb" {
@@ -144,8 +267,8 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(u32::MAX);
 
-            // Plugin-gated or video formats get clean darkroom placeholders in Phase 1
-            if row.media_type == "video" || row.decoder_plugin_id.is_some() {
+            // Respect plugin enable/disable state for special decoders & videos
+            if !decoder_enabled || (row.media_type == "video" && ffmpeg_exe.is_none()) {
                 let label = row.ext.trim_start_matches('.').to_uppercase();
                 responder.respond(placeholder_svg(&label, row.media_type == "video"));
                 return;
@@ -154,10 +277,16 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
             match thumbs::get_or_generate_thumb(
                 state,
                 row.full_path,
+                row.ext.clone(),
+                row.media_type.clone(),
                 row.mtime,
                 row.size,
                 size,
                 priority,
+                recipe_json,
+                ffmpeg_exe,
+                raw_custom_exe,
+                heic_custom_exe,
             )
             .await
             {
@@ -173,89 +302,234 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                 }
                 Err(_) => {
                     let label = row.ext.trim_start_matches('.').to_uppercase();
-                    responder.respond(placeholder_svg(&label, false));
+                    responder.respond(placeholder_svg(&label, row.media_type == "video"));
                 }
             }
             return;
         }
 
         if kind == "media" {
-            // WebView2 cannot natively decode TIFF, so serve cached high-res JPEG preview
-            if row.ext == ".tif" || row.ext == ".tiff" {
-                match thumbs::get_or_generate_tiff_preview(state, row.full_path, row.mtime, row.size).await {
+            if !decoder_enabled {
+                responder.respond(error_response(
+                    StatusCode::PRECONDITION_FAILED,
+                    "Required decoder plugin is disabled",
+                ));
+                return;
+            }
+
+            let ext_lower = row.ext.as_str();
+
+            // Legacy video formats (.avi/.wmv/.mkv/.mts/.mov) or forced H.264 fallback -> cached MP4 stream via FFmpeg
+            if row.media_type == "video" && (external::is_legacy_video_ext(ext_lower) || force_transcode) {
+                let Some(ff) = ffmpeg_exe else {
+                    responder.respond(error_response(
+                        StatusCode::PRECONDITION_FAILED,
+                        "FFmpeg plugin unavailable",
+                    ));
+                    return;
+                };
+                match thumbs::get_or_transcode_video_stream(
+                    state,
+                    row.full_path,
+                    row.mtime,
+                    row.size,
+                    ff,
+                )
+                .await
+                {
+                    Ok(mp4_path) => {
+                        let resp = serve_file_with_range(
+                            mp4_path.to_string_lossy().to_string(),
+                            "video/mp4",
+                            range_header,
+                            is_head,
+                        )
+                        .await;
+                        responder.respond(resp);
+                    }
+                    Err(e) => responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+                }
+                return;
+            }
+
+            // Images needing server-side preview rendering: TIFF, RAW, HEIC, active CropRecipe, or oversized > 32 MB
+            let has_recipe = recipe_json.is_some();
+            let needs_preview = row.media_type == "image"
+                && (ext_lower == ".tif"
+                    || ext_lower == ".tiff"
+                    || external::is_raw_ext(ext_lower)
+                    || external::is_heic_ext(ext_lower)
+                    || has_recipe
+                    || row.size > MAX_FULL_RESPONSE_BYTES as i64);
+
+            if needs_preview {
+                match thumbs::get_or_generate_image_preview(
+                    state,
+                    row.full_path,
+                    row.ext,
+                    row.mtime,
+                    row.size,
+                    recipe_json,
+                    raw_custom_exe,
+                    heic_custom_exe,
+                )
+                .await
+                {
                     Ok(bytes) => {
+                        let cache_hdr = if has_recipe {
+                            "no-cache"
+                        } else {
+                            "public, max-age=86400"
+                        };
                         let resp = Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "image/jpeg")
-                            .header(header::CACHE_CONTROL, "public, max-age=86400")
+                            .header(header::CACHE_CONTROL, cache_hdr)
                             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                             .body(bytes)
                             .unwrap();
                         responder.respond(resp);
                     }
-                    Err(e) => {
-                        responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e));
-                    }
+                    Err(e) => responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e)),
                 }
                 return;
             }
 
-            let content_type = mime_for_ext(&row.ext);
-            let fp = row.full_path.clone();
-            let resp = tokio::task::spawn_blocking(move || -> Response<Vec<u8>> {
-                let Ok(mut file) = File::open(&fp) else {
-                    return error_response(StatusCode::NOT_FOUND, "File not found");
-                };
-                let Ok(meta) = file.metadata() else {
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Metadata error");
-                };
-                let total_len = meta.len();
-
-                if let Some(ref rh) = range_header {
-                    if let Some((start, end)) = parse_range_header(rh, total_len) {
-                        let chunk_len = end - start + 1;
-                        let mut buf = vec![0u8; chunk_len as usize];
-                        if file.seek(SeekFrom::Start(start)).is_ok()
-                            && file.read_exact(&mut buf).is_ok()
-                        {
-                            return Response::builder()
-                                .status(StatusCode::PARTIAL_CONTENT)
-                                .header(header::CONTENT_TYPE, content_type)
-                                .header(header::ACCEPT_RANGES, "bytes")
-                                .header(
-                                    header::CONTENT_RANGE,
-                                    format!("bytes {}-{}/{}", start, end, total_len),
-                                )
-                                .header(header::CONTENT_LENGTH, chunk_len.to_string())
-                                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                                .body(buf)
-                                .unwrap();
-                        }
-                    }
-                }
-
-                // Full file read (images & small videos)
-                let mut buf = Vec::with_capacity(total_len.min(64 * 1024 * 1024) as usize);
-                if file.read_to_end(&mut buf).is_err() {
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Read error");
-                }
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, content_type)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::CONTENT_LENGTH, total_len.to_string())
-                    .header(header::CACHE_CONTROL, "public, max-age=3600")
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(buf)
-                    .unwrap()
-            })
-            .await
-            .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
-
+            let resp = serve_file_with_range(
+                row.full_path,
+                mime_for_ext(ext_lower),
+                range_header,
+                is_head,
+            )
+            .await;
             responder.respond(resp);
             return;
         }
 
         responder.respond(error_response(StatusCode::NOT_FOUND, "Unknown route"));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parse_range_header_edge_cases() {
+        let total = 10 * 1024 * 1024;
+        assert_eq!(parse_range_header("bytes=0-100", total), Some((0, 100)));
+        assert_eq!(
+            parse_range_header("bytes=0-", total),
+            Some((0, MAX_RANGE_CHUNK - 1))
+        );
+        assert_eq!(
+            parse_range_header("bytes=-500", total),
+            Some((total - 500, total - 1))
+        );
+        assert_eq!(parse_range_header("bytes=99999999-", total), None);
+        assert_eq!(parse_range_header("bytes=500-100", total), None);
+        assert_eq!(parse_range_header("bytes=0-10", 0), None);
+        assert_eq!(parse_range_header("invalid", total), None);
+    }
+
+    #[test]
+    fn serve_file_without_range_returns_206_for_video_and_200_for_small_image() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bicasa_proto_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img_path = dir.join("tiny.jpg");
+        std::fs::write(&img_path, vec![1u8; 1024]).unwrap();
+
+        let vid_path = dir.join("clip.mp4");
+        let mut vf = std::fs::File::create(&vid_path).unwrap();
+        let vid_len = (MAX_RANGE_CHUNK as usize) + 512;
+        vf.write_all(&vec![2u8; vid_len]).unwrap();
+        drop(vf);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let img_resp = serve_file_with_range(
+                img_path.to_string_lossy().to_string(),
+                "image/jpeg",
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(img_resp.status(), StatusCode::OK);
+            assert_eq!(img_resp.body().len(), 1024);
+
+            let vid_resp = serve_file_with_range(
+                vid_path.to_string_lossy().to_string(),
+                "video/mp4",
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(vid_resp.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(vid_resp.body().len() as u64, MAX_RANGE_CHUNK);
+            assert_eq!(
+                vid_resp.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+                format!("bytes 0-{}/{}", MAX_RANGE_CHUNK - 1, vid_len)
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_file_invalid_and_oob_range_returns_416() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bicasa_proto_416_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("sample.mp4");
+        std::fs::write(&fp, vec![9u8; 4096]).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for bad_range in ["bytes=99999-", "bytes=200-100", "invalid-header"] {
+                let resp = serve_file_with_range(
+                    fp.to_string_lossy().to_string(),
+                    "video/mp4",
+                    Some(bad_range.to_string()),
+                    false,
+                )
+                .await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "expected 416 for Range '{}'",
+                    bad_range
+                );
+                assert_eq!(
+                    resp.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+                    "bytes */4096"
+                );
+            }
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

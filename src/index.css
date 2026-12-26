@@ -21,6 +21,7 @@
   --accent-text: #60a5fa;
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, 0.14);
+  --danger-text: #f87171;
   --scrollbar-thumb: rgba(255, 255, 255, 0.12);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.22);
   --sidebar-ease: cubic-bezier(0.2, 0, 0, 1);

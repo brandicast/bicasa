@@ -44,6 +44,49 @@ export function getExtensionLabel(ext: string): string {
   return ext.replace(/^\./, '').toUpperCase()
 }
 
+export const LEGACY_VIDEO_EXTENSIONS = new Set([
+  '.avi',
+  '.wmv',
+  '.mkv',
+  '.mts',
+  '.m2ts',
+  '.mov',
+  '.3gp',
+  '.3g2',
+  '.rm',
+  '.rmvb',
+  '.mpg',
+  '.mpeg',
+  '.m2v',
+  '.vob',
+  '.m4v',
+  '.asf',
+  '.flv',
+  '.dv',
+])
+
+const SPECIAL_IMAGE_EXTENSIONS = new Set([
+  '.heic',
+  '.heif',
+  '.cr3',
+  '.cr2',
+  '.arw',
+  '.nef',
+  '.dng',
+  '.raf',
+  '.tif',
+  '.tiff',
+])
+
+export function isLegacyVideoExt(ext: string): boolean {
+  return LEGACY_VIDEO_EXTENSIONS.has(ext.toLowerCase())
+}
+
+export function isSpecialMediaExt(ext: string): boolean {
+  const lower = ext.toLowerCase()
+  return LEGACY_VIDEO_EXTENSIONS.has(lower) || SPECIAL_IMAGE_EXTENSIONS.has(lower)
+}
+
 export function hasCropChanges(recipe?: {
   x: number
   y: number

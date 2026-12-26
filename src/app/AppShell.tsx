@@ -73,6 +73,7 @@ export default function AppShell() {
   const isCropMode = useBicasaStore((s) => s.isCropMode)
   const themeId = useBicasaStore((s) => s.themeId)
   const backendMode = useBicasaStore((s) => s.backendMode)
+  const isInitializing = useBicasaStore((s) => s.isInitializing)
   const initApp = useBicasaStore((s) => s.initApp)
 
   useEffect(() => {
@@ -147,6 +148,18 @@ export default function AppShell() {
     onZoomReset: resetZoom,
     onZoom100: zoomTo100,
   })
+
+  if (backendMode === 'tauri' && isInitializing) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-muted)] select-none">
+        {/* Future app logo slot */}
+        <div className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--bg-surface)] ring-1 ring-[var(--border-subtle)]">
+          <span className="h-3.5 w-3.5 rounded-full bg-[var(--accent)] opacity-90" />
+        </div>
+        <span className="text-[12px] font-medium tracking-wider opacity-70">Bicasa</span>
+      </div>
+    )
+  }
 
   return (
     <TooltipProvider delayDuration={350}>

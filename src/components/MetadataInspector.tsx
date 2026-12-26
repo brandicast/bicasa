@@ -8,6 +8,7 @@ import {
   Heart,
   PanelRightClose,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -23,6 +24,7 @@ import {
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
 export function MetadataInspector() {
+  const backendMode = useBicasaStore((s) => s.backendMode)
   const open = useBicasaStore((s) => s.rightInspectorOpen)
   const isCropMode = useBicasaStore((s) => s.isCropMode)
   const width = useBicasaStore((s) => s.rightInspectorWidth)
@@ -117,7 +119,7 @@ export function MetadataInspector() {
                     item.height > item.width ? 'object-contain' : 'object-cover',
                   )}
                   style={
-                    isEdited && recipe
+                    backendMode === 'mock' && isEdited && recipe
                       ? {
                           transform: `rotate(${recipe.rotate90 + recipe.straightenDeg}deg) scale(${Math.max(1, 1 / Math.max(recipe.w, recipe.h))})`,
                         }
@@ -355,7 +357,7 @@ export function MetadataInspector() {
                     <div className="flex items-center justify-between text-[12px]">
                       <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
                         <Crop className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        Crop 裁切
+                        裁切與旋轉
                       </span>
                       <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
                         {recipe.aspectPreset === 'free' ? '自由' : recipe.aspectPreset}
@@ -364,14 +366,15 @@ export function MetadataInspector() {
                       </span>
                     </div>
                     <div className="flex gap-1.5">
-                      <Button variant="default" size="sm" onClick={enterCropMode} className="flex-1">
-                        調整裁切
+                      <Button variant="default" size="sm" onClick={enterCropMode} className="flex-1 gap-1.5">
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        <span>編輯</span>
                       </Button>
                       <Button
                         variant="ghost"
                         size="sm"
                         onClick={() => resetCropRecipe(item.id)}
-                        className="text-[var(--text-secondary)] hover:text-[#f87171]"
+                        className="text-[var(--text-secondary)] hover:text-[var(--danger-text)]"
                       >
                         <RotateCcw className="h-3 w-3" />
                         還原原圖
@@ -381,13 +384,10 @@ export function MetadataInspector() {
                 ) : (
                   <div className="flex items-center justify-between rounded-[10px] border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
                     <span>尚未套用編輯步驟</span>
-                    <button
-                      type="button"
-                      onClick={enterCropMode}
-                      className="text-[var(--accent-text)] hover:underline cursor-pointer"
-                    >
-                      開啟裁切
-                    </button>
+                    <Button variant="default" size="sm" onClick={enterCropMode} className="gap-1.5">
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      <span>編輯</span>
+                    </Button>
                   </div>
                 )}
               </div>

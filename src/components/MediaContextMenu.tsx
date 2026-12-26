@@ -2,12 +2,13 @@ import { useEffect, useRef } from 'react'
 import {
   ClipboardCopy,
   Copy,
-  Crop,
   Download,
   FolderOpen,
+  FolderTree,
   Heart,
   Info,
   Maximize2,
+  SlidersHorizontal,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
@@ -38,6 +39,7 @@ export function MediaContextMenu({
   const saveOriginalCopy = useBicasaStore((s) => s.saveOriginalCopy)
   const copyImageToClipboard = useBicasaStore((s) => s.copyImageToClipboard)
   const revealInExplorer = useBicasaStore((s) => s.revealInExplorer)
+  const revealMediaFolderInTree = useBicasaStore((s) => s.revealMediaFolderInTree)
   const pushToast = useBicasaStore((s) => s.pushToast)
 
   useEffect(() => {
@@ -68,7 +70,7 @@ export function MediaContextMenu({
 
   // Viewport clamping so menu never clips off right/bottom edges
   const menuW = 224
-  const menuH = 310
+  const menuH = 348
   const left = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - menuW - 8))
   const top = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - menuH - 8))
 
@@ -102,7 +104,7 @@ export function MediaContextMenu({
           }}
         >
           <Maximize2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-          <span className="flex-1">開啟暗房檢視</span>
+          <span className="flex-1">開啟檢視</span>
           <span className="text-[10px] text-[var(--text-muted)]">Enter</span>
         </button>
       )}
@@ -117,8 +119,8 @@ export function MediaContextMenu({
             onClose()
           }}
         >
-          <Crop className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-          <span className="flex-1">裁切編輯 (Crop)</span>
+          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+          <span className="flex-1">編輯照片</span>
           <span className="text-[10px] text-[var(--text-muted)]">C</span>
         </button>
       )}
@@ -182,6 +184,18 @@ export function MediaContextMenu({
       >
         <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
         <span className="flex-1">複製檔案路徑</span>
+      </button>
+
+      <button
+        type="button"
+        className={rowClass}
+        onClick={() => {
+          onClose()
+          void revealMediaFolderInTree(item.id)
+        }}
+      >
+        <FolderTree className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+        <span className="flex-1">在目錄樹中展開並定位</span>
       </button>
 
       <button
