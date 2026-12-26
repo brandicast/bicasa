@@ -1,0 +1,541 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::UNIX_EPOCH;
+
+use chrono::{DateTime, Local};
+use rayon::prelude::*;
+use rusqlite::params;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use crate::db::queries::{self, FolderDto};
+use crate::media::exif::read_image_meta;
+use crate::state::AppState;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgressEvent {
+    pub root_id: i64,
+    pub scanned_folders: usize,
+    pub total_known_folders: usize,
+    pub indexed_media: usize,
+    pub current_folder: String,
+    pub done: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtreeUpdatedEvent {
+    pub folder_id: i64,
+    pub scanned_subfolders: usize,
+    pub media_added: usize,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MediaClassification {
+    media_type: &'static str,
+    decoder_plugin_id: Option<&'static str>,
+    is_readable_image: bool,
+}
+
+fn classify_extension(ext_lower: &str) -> Option<MediaClassification> {
+    match ext_lower {
+        ".jpg" | ".jpeg" | ".png" | ".webp" | ".gif" | ".bmp" | ".tif" | ".tiff" => {
+            Some(MediaClassification {
+                media_type: "image",
+                decoder_plugin_id: None,
+                is_readable_image: true,
+            })
+        }
+        ".heic" | ".heif" => Some(MediaClassification {
+            media_type: "image",
+            decoder_plugin_id: Some("decoder-heic"),
+            is_readable_image: false,
+        }),
+        ".cr2" | ".cr3" | ".arw" | ".nef" | ".dng" | ".raf" => Some(MediaClassification {
+            media_type: "image",
+            decoder_plugin_id: Some("decoder-raw"),
+            is_readable_image: false,
+        }),
+        ".mp4" | ".webm" => Some(MediaClassification {
+            media_type: "video",
+            decoder_plugin_id: None,
+            is_readable_image: false,
+        }),
+        ".avi" | ".wmv" | ".mkv" | ".mts" | ".mov" => Some(MediaClassification {
+            media_type: "video",
+            decoder_plugin_id: Some("decoder-ffmpeg"),
+            is_readable_image: false,
+        }),
+        _ => None,
+    }
+}
+
+fn directory_has_subfolders(path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with('$') {
+            continue;
+        }
+        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mtime_to_iso(mtime_secs: i64) -> String {
+    DateTime::from_timestamp(mtime_secs, 0)
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%dT%H:%M:%S").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00".to_string())
+}
+
+struct DiscoveredFile {
+    full_path: PathBuf,
+    full_path_str: String,
+    filename: String,
+    ext_lower: String,
+    class: MediaClassification,
+    size: i64,
+    mtime: i64,
+}
+
+/// Scans ONLY immediate children of `folder_id` (lazy expansion, NAS-safe).
+/// Returns updated child folders and number of newly added/updated media files.
+pub fn scan_folder_shallow(
+    state: &AppState,
+    folder_id: i64,
+    force_refresh: bool,
+) -> Result<(Vec<FolderDto>, usize), String> {
+    let folder = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::get_folder(&conn, folder_id)?
+            .ok_or_else(|| format!("Folder {} not found", folder_id))?
+    };
+
+    if !force_refresh && folder.last_scanned_at.is_some() {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let children = queries::list_child_folders(&conn, folder_id)?;
+        return Ok((children, 0));
+    }
+
+    let dir_path = PathBuf::from(&folder.full_path);
+    let read_dir = std::fs::read_dir(&dir_path)
+        .map_err(|e| format!("無法讀取資料夾 {}：{}", dir_path.display(), e))?;
+
+    let mut discovered_dirs: Vec<(String, String, bool)> = Vec::new();
+    let mut discovered_files: Vec<DiscoveredFile> = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with("~$") || name == "$RECYCLE.BIN" {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let path_str = path.to_string_lossy().to_string();
+
+        if ft.is_dir() {
+            let has_sub = directory_has_subfolders(&path);
+            discovered_dirs.push((name, path_str, has_sub));
+        } else if ft.is_file() {
+            let ext_lower = path
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                .unwrap_or_default();
+            let Some(class) = classify_extension(&ext_lower) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size = meta.len() as i64;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            discovered_files.push(DiscoveredFile {
+                full_path: path,
+                full_path_str: path_str,
+                filename: name,
+                ext_lower,
+                class,
+                size,
+                mtime,
+            });
+        }
+    }
+
+    // Fetch existing media rows in this folder so we skip unchanged files!
+    let existing_media: HashMap<String, (i64, i64, i64)> = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT full_path, id, size, mtime FROM media_items WHERE folder_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![folder_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    let files_to_index: Vec<DiscoveredFile> = discovered_files
+        .iter()
+        .filter(|f| match existing_media.get(&f.full_path_str) {
+            Some((_, sz, mt)) => *sz != f.size || *mt != f.mtime,
+            None => true,
+        })
+        .map(|f| DiscoveredFile {
+            full_path: f.full_path.clone(),
+            full_path_str: f.full_path_str.clone(),
+            filename: f.filename.clone(),
+            ext_lower: f.ext_lower.clone(),
+            class: f.class,
+            size: f.size,
+            mtime: f.mtime,
+        })
+        .collect();
+
+    // Extract dimensions + EXIF in parallel using a bounded Rayon pool (4 threads — NAS friendly)
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let indexed_payloads: Vec<_> = pool.install(|| {
+        files_to_index
+            .par_iter()
+            .map(|f| {
+                let meta = if f.class.is_readable_image {
+                    read_image_meta(&f.full_path)
+                } else {
+                    Default::default()
+                };
+                let taken_at = meta.taken_at.unwrap_or_else(|| mtime_to_iso(f.mtime));
+                (f, meta.width, meta.height, taken_at, meta.camera_model, meta.exif_json)
+            })
+            .collect()
+    });
+
+    let seen_dir_paths: HashSet<String> = discovered_dirs.iter().map(|d| d.1.clone()).collect();
+    let seen_file_paths: HashSet<String> =
+        discovered_files.iter().map(|f| f.full_path_str.clone()).collect();
+
+    let updated_count = indexed_payloads.len();
+    let now = queries::now_iso();
+
+    let children = {
+        let mut conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        // Upsert child folders
+        for (name, path_str, has_sub) in &discovered_dirs {
+            tx.execute(
+                "INSERT INTO folders (root_id, parent_id, name, full_path, has_subfolders)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(full_path) DO UPDATE SET
+                    name = excluded.name,
+                    has_subfolders = excluded.has_subfolders",
+                params![folder.root_id, folder_id, name, path_str, if *has_sub { 1 } else { 0 }],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Remove stale child folders deleted from disk
+        if force_refresh {
+            let existing_dirs: Vec<(i64, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, full_path FROM folders WHERE parent_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for (cid, cpath) in existing_dirs {
+                if !seen_dir_paths.contains(&cpath) {
+                    tx.execute(
+                        "DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
+                            SELECT id FROM media_items WHERE folder_id = ?1
+                         )",
+                        params![cid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.execute("DELETE FROM folders WHERE id = ?1", params![cid])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        // Upsert new / changed media items and keep FTS5 in sync
+        for (f, width, height, taken_at, camera_model, exif_json) in &indexed_payloads {
+            tx.execute(
+                "INSERT INTO media_items (
+                    folder_id, full_path, filename, ext, media_type, decoder_plugin_id,
+                    size, mtime, width, height, taken_at, exif_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(full_path) DO UPDATE SET
+                    filename = excluded.filename,
+                    ext = excluded.ext,
+                    media_type = excluded.media_type,
+                    decoder_plugin_id = excluded.decoder_plugin_id,
+                    size = excluded.size,
+                    mtime = excluded.mtime,
+                    width = COALESCE(excluded.width, media_items.width),
+                    height = COALESCE(excluded.height, media_items.height),
+                    taken_at = excluded.taken_at,
+                    exif_json = COALESCE(excluded.exif_json, media_items.exif_json),
+                    updated_at = excluded.updated_at",
+                params![
+                    folder_id,
+                    f.full_path_str,
+                    f.filename,
+                    f.ext_lower,
+                    f.class.media_type,
+                    f.class.decoder_plugin_id,
+                    f.size,
+                    f.mtime,
+                    width,
+                    height,
+                    taken_at,
+                    exif_json,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let media_id: i64 = tx
+                .query_row(
+                    "SELECT id FROM media_items WHERE full_path = ?1",
+                    params![f.full_path_str],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let media_id_str = media_id.to_string();
+            tx.execute(
+                "DELETE FROM media_fts WHERE media_id = ?1",
+                params![media_id_str],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+                 VALUES (?1, ?2, ?3, ?4, '', '')",
+                params![
+                    media_id_str,
+                    f.filename,
+                    folder.full_path,
+                    camera_model.as_deref().unwrap_or("")
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Remove stale files deleted from disk
+        if force_refresh {
+            for (epath, (mid, _, _)) in &existing_media {
+                if !seen_file_paths.contains(epath) {
+                    tx.execute(
+                        "DELETE FROM media_fts WHERE media_id = ?1",
+                        params![mid.to_string()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.execute("DELETE FROM media_items WHERE id = ?1", params![mid])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        // Update folder scan timestamp and subfolder hint
+        tx.execute(
+            "UPDATE folders SET last_scanned_at = ?2, has_subfolders = ?3 WHERE id = ?1",
+            params![folder_id, now, if !discovered_dirs.is_empty() { 1 } else { 0 }],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+
+        queries::list_child_folders(&conn, folder_id)?
+    };
+
+    Ok((children, updated_count))
+}
+
+/// Optional background recursive BFS indexer for a library root.
+/// Emits `scan-progress` events without blocking UI navigation.
+pub fn spawn_background_index_root(app: AppHandle, state: std::sync::Arc<AppState>, root_id: i64) {
+    if state
+        .index_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    state.index_cancel.store(false, Ordering::SeqCst);
+
+    std::thread::spawn(move || {
+        let start_folder_id = {
+            let Ok(conn) = state.db.lock() else {
+                state.index_running.store(false, Ordering::SeqCst);
+                return;
+            };
+            conn.query_row(
+                "SELECT id FROM folders WHERE root_id = ?1 AND parent_id IS NULL LIMIT 1",
+                params![root_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        };
+
+        let Some(root_fid) = start_folder_id else {
+            state.index_running.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        let mut queue: VecDeque<i64> = VecDeque::new();
+        queue.push_back(root_fid);
+        let mut scanned_folders = 0usize;
+        let mut total_known = 1usize;
+        let mut indexed_media = 0usize;
+        let mut cancelled = false;
+
+        while let Some(fid) = queue.pop_front() {
+            if state.index_cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+
+            let folder_name = state
+                .db
+                .lock()
+                .ok()
+                .and_then(|conn| queries::get_folder(&conn, fid).ok().flatten())
+                .map(|f| f.full_path)
+                .unwrap_or_default();
+
+            if let Ok((children, updated)) = scan_folder_shallow(&state, fid, true) {
+                scanned_folders += 1;
+                indexed_media += updated;
+                for c in children {
+                    total_known += 1;
+                    queue.push_back(c.id);
+                }
+            }
+
+            let _ = app.emit(
+                "scan-progress",
+                ScanProgressEvent {
+                    root_id,
+                    scanned_folders,
+                    total_known_folders: total_known,
+                    indexed_media,
+                    current_folder: folder_name,
+                    done: false,
+                    cancelled: false,
+                },
+            );
+        }
+
+        let _ = app.emit(
+            "scan-progress",
+            ScanProgressEvent {
+                root_id,
+                scanned_folders,
+                total_known_folders: total_known,
+                indexed_media,
+                current_folder: String::new(),
+                done: true,
+                cancelled,
+            },
+        );
+
+        state.index_running.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Automatically scans unscanned subfolders beneath a non-root parent folder (capped at `max_folders`)
+/// so empty parent folders like `1963` immediately reveal photos from `1963\06`, `1963\07`, etc.
+/// Uses a generation token so navigating away cleanly supersedes any previous auto-scan.
+pub fn spawn_folder_subtree_scan(
+    app: AppHandle,
+    state: std::sync::Arc<AppState>,
+    folder_id: i64,
+    max_folders: usize,
+) {
+    let my_gen = state.subtree_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let cap = max_folders.clamp(1, 100);
+
+    std::thread::spawn(move || {
+        let initial_children = match scan_folder_shallow(&state, folder_id, false) {
+            Ok((children, _)) => children,
+            Err(_) => {
+                let _ = app.emit(
+                    "folder-subtree-updated",
+                    SubtreeUpdatedEvent {
+                        folder_id,
+                        scanned_subfolders: 0,
+                        media_added: 0,
+                        done: true,
+                    },
+                );
+                return;
+            }
+        };
+
+        let mut queue: VecDeque<i64> = initial_children.into_iter().map(|c| c.id).collect();
+        let mut scanned = 0usize;
+        let mut total_added = 0usize;
+
+        while let Some(child_id) = queue.pop_front() {
+            if state.subtree_gen.load(Ordering::SeqCst) != my_gen || scanned >= cap {
+                break;
+            }
+
+            if let Ok((grandchildren, added)) = scan_folder_shallow(&state, child_id, false) {
+                scanned += 1;
+                total_added += added;
+                for gc in grandchildren {
+                    queue.push_back(gc.id);
+                }
+
+                if added > 0 || scanned % 3 == 0 {
+                    let _ = app.emit(
+                        "folder-subtree-updated",
+                        SubtreeUpdatedEvent {
+                            folder_id,
+                            scanned_subfolders: scanned,
+                            media_added: total_added,
+                            done: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        if state.subtree_gen.load(Ordering::SeqCst) == my_gen {
+            let _ = app.emit(
+                "folder-subtree-updated",
+                SubtreeUpdatedEvent {
+                    folder_id,
+                    scanned_subfolders: scanned,
+                    media_added: total_added,
+                    done: true,
+                },
+            );
+        }
+    });
+}

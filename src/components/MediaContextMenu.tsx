@@ -1,0 +1,216 @@
+import { useEffect, useRef } from 'react'
+import {
+  ClipboardCopy,
+  Copy,
+  Crop,
+  Download,
+  FolderOpen,
+  Heart,
+  Info,
+  Maximize2,
+} from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { useBicasaStore } from '@/stores/useBicasaStore'
+import type { MediaItem } from '@/types/bicasa'
+
+interface MediaContextMenuProps {
+  item: MediaItem
+  x: number
+  y: number
+  inLightbox?: boolean
+  onClose: () => void
+}
+
+export function MediaContextMenu({
+  item,
+  x,
+  y,
+  inLightbox = false,
+  onClose,
+}: MediaContextMenuProps) {
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  const openLightbox = useBicasaStore((s) => s.openLightbox)
+  const enterCropMode = useBicasaStore((s) => s.enterCropMode)
+  const toggleFavorite = useBicasaStore((s) => s.toggleFavorite)
+  const setSelectedMediaId = useBicasaStore((s) => s.setSelectedMediaId)
+  const setRightInspectorOpen = useBicasaStore((s) => s.setRightInspectorOpen)
+  const saveOriginalCopy = useBicasaStore((s) => s.saveOriginalCopy)
+  const copyImageToClipboard = useBicasaStore((s) => s.copyImageToClipboard)
+  const revealInExplorer = useBicasaStore((s) => s.revealInExplorer)
+  const pushToast = useBicasaStore((s) => s.pushToast)
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose()
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    const onScroll = () => onClose()
+
+    window.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', onScroll)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', onScroll)
+    }
+  }, [onClose])
+
+  // Viewport clamping so menu never clips off right/bottom edges
+  const menuW = 224
+  const menuH = 310
+  const left = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - menuW - 8))
+  const top = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - menuH - 8))
+
+  const handleCopyPath = async () => {
+    try {
+      await navigator.clipboard.writeText(item.fullPath)
+      pushToast(`已複製檔案路徑：${item.filename}`, 'success')
+    } catch {
+      pushToast(`路徑：${item.fullPath}`, 'info')
+    }
+  }
+
+  const rowClass =
+    'flex w-full items-center gap-2.5 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-hover)] cursor-pointer'
+
+  return (
+    <div
+      ref={menuRef}
+      role="menu"
+      onContextMenu={(e) => e.preventDefault()}
+      style={{ left, top, width: menuW }}
+      className="fixed z-[90] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-[0_14px_40px_rgba(0,0,0,0.34)] backdrop-blur-md animate-fade-in chrome-select-none"
+    >
+      {!inLightbox && (
+        <button
+          type="button"
+          className={rowClass}
+          onClick={() => {
+            openLightbox(item.id)
+            onClose()
+          }}
+        >
+          <Maximize2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+          <span className="flex-1">開啟暗房檢視</span>
+          <span className="text-[10px] text-[var(--text-muted)]">Enter</span>
+        </button>
+      )}
+
+      {item.mediaType === 'image' && (
+        <button
+          type="button"
+          className={rowClass}
+          onClick={() => {
+            setSelectedMediaId(item.id)
+            enterCropMode()
+            onClose()
+          }}
+        >
+          <Crop className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+          <span className="flex-1">裁切編輯 (Crop)</span>
+          <span className="text-[10px] text-[var(--text-muted)]">C</span>
+        </button>
+      )}
+
+      <button
+        type="button"
+        className={rowClass}
+        onClick={() => {
+          toggleFavorite(item.id)
+          onClose()
+        }}
+      >
+        <Heart
+          className={cn(
+            'h-3.5 w-3.5 shrink-0',
+            item.isFavorite ? 'fill-rose-400 text-rose-400' : 'text-[var(--text-secondary)]',
+          )}
+        />
+        <span className="flex-1">{item.isFavorite ? '取消收藏' : '加入收藏'}</span>
+        <span className="text-[10px] text-[var(--text-muted)]">F</span>
+      </button>
+
+      <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+      <button
+        type="button"
+        className={rowClass}
+        onClick={() => {
+          onClose()
+          void saveOriginalCopy(item.id)
+        }}
+      >
+        <Download className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+        <span className="flex-1">另存原檔副本…</span>
+        <span className="text-[10px] uppercase text-[var(--text-muted)]">
+          {item.ext.replace('.', '')}
+        </span>
+      </button>
+
+      {item.mediaType === 'image' && (
+        <button
+          type="button"
+          className={rowClass}
+          onClick={() => {
+            onClose()
+            void copyImageToClipboard(item.id)
+          }}
+        >
+          <ClipboardCopy className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+          <span className="flex-1">複製影像到剪貼簿</span>
+        </button>
+      )}
+
+      <button
+        type="button"
+        className={rowClass}
+        onClick={() => {
+          void handleCopyPath()
+          onClose()
+        }}
+      >
+        <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+        <span className="flex-1">複製檔案路徑</span>
+      </button>
+
+      <button
+        type="button"
+        className={rowClass}
+        onClick={() => {
+          revealInExplorer(item.fullPath)
+          onClose()
+        }}
+      >
+        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+        <span className="flex-1">在檔案總管中顯示</span>
+      </button>
+
+      <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+      <button
+        type="button"
+        className={rowClass}
+        onClick={() => {
+          setSelectedMediaId(item.id)
+          setRightInspectorOpen(true)
+          onClose()
+        }}
+      >
+        <Info className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+        <span className="flex-1">檢視資訊</span>
+        <span className="text-[10px] text-[var(--text-muted)]">i</span>
+      </button>
+    </div>
+  )
+}
