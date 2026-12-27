@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Folder,
   FolderOpen,
   Heart,
@@ -10,6 +11,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  ScanFace,
   Settings,
   Square,
   Users,
@@ -65,6 +67,22 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
   const toggleFolderExpanded = useBicasaStore((s) => s.toggleFolderExpanded)
   const navigateToFolder = useBicasaStore((s) => s.navigateToFolder)
   const refreshFolder = useBicasaStore((s) => s.refreshFolder)
+  const startFaceScan = useBicasaStore((s) => s.startFaceScan)
+  const pushToast = useBicasaStore((s) => s.pushToast)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
+
+  useEffect(() => {
+    if (!ctxMenu) return
+    const close = () => setCtxMenu(null)
+    window.addEventListener('click', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', close)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('keydown', close)
+    }
+  }, [ctxMenu])
 
   if (!folder) return null
 
@@ -131,6 +149,12 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
         )}
         style={{ paddingLeft: `${8 + depth * 14}px` }}
         onClick={() => navigateToFolder(folder.id)}
+        onContextMenu={(e) => {
+          if (backendMode !== 'tauri') return
+          e.preventDefault()
+          e.stopPropagation()
+          setCtxMenu({ x: e.clientX, y: e.clientY })
+        }}
       >
         <button
           type="button"
@@ -211,6 +235,60 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
         </span>
       </div>
 
+      {ctxMenu && (
+        <div
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 min-w-[172px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl backdrop-blur-md"
+          style={{
+            left: Math.min(ctxMenu.x, window.innerWidth - 190),
+            top: Math.min(ctxMenu.y, window.innerHeight - 132),
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setCtxMenu(null)
+              refreshFolder(folder.id)
+            }}
+            className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            重新整理此資料夾
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={async () => {
+              setCtxMenu(null)
+              try {
+                await navigator.clipboard.writeText(folder.fullPath)
+                pushToast('已複製資料夾路徑', 'success')
+              } catch {
+                pushToast(`路徑：${folder.fullPath}`, 'info')
+              }
+            }}
+            className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+          >
+            <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            複製路徑
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setCtxMenu(null)
+              void startFaceScan('folder', folder.id)
+            }}
+            className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+          >
+            <ScanFace className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+            掃描此資料夾人臉
+          </button>
+        </div>
+      )}
+
       {hasChildren && isExpanded && (
         <div className="relative">
           {isTrailAncestor && (
@@ -261,6 +339,12 @@ export function LeftSidebar() {
   const mediaItems = useBicasaStore((s) => s.mediaItems)
   const persons = useBicasaStore((s) => s.persons)
   const hardwareMode = useBicasaStore((s) => s.hardwareMode)
+  const aiStatus = useBicasaStore((s) => s.aiStatus)
+  const aiModels = useBicasaStore((s) => s.aiModels)
+  const faceScanProgress = useBicasaStore((s) => s.faceScanProgress)
+  const pauseFaceScan = useBicasaStore((s) => s.pauseFaceScan)
+  const resumeFaceScan = useBicasaStore((s) => s.resumeFaceScan)
+  const cancelFaceScan = useBicasaStore((s) => s.cancelFaceScan)
   const themeId = useBicasaStore((s) => s.themeId)
   const setThemeId = useBicasaStore((s) => s.setThemeId)
   const aiScanPaused = useBicasaStore((s) => s.aiScanPaused)
@@ -393,6 +477,27 @@ export function LeftSidebar() {
       if (timerId !== undefined) window.clearTimeout(timerId)
     }
   }, [deepestVisibleId, open, treeRevealNonce])
+
+  const activeModel = useMemo(() => aiModels.find((m) => m.active) ?? null, [aiModels])
+  const effectiveProvider = backendMode === 'tauri' ? (aiStatus?.activeProvider ?? 'unavailable') : hardwareMode
+  const showDmlDot = activeModel !== null && effectiveProvider === 'directml'
+  const showCpuDot = activeModel !== null && effectiveProvider === 'cpu'
+  const aiBadgeLabel = backendMode !== 'tauri'
+    ? hardwareMode === 'directml' ? 'DML' : 'CPU'
+    : !activeModel || effectiveProvider === 'unavailable'
+      ? 'AI'
+      : effectiveProvider === 'directml'
+        ? 'DML'
+        : 'CPU'
+  const aiBadgeTitle = backendMode !== 'tauri'
+    ? hardwareMode === 'directml' ? '模擬 AI 後端：DirectML' : '模擬 AI 後端：CPU'
+    : !activeModel
+      ? '尚未下載人臉模型，點擊前往設定'
+      : effectiveProvider === 'directml'
+        ? `AI 後端：DirectML${aiStatus?.deviceName ? `（${aiStatus.deviceName}）` : ''}`
+        : effectiveProvider === 'cpu'
+          ? `AI 後端：純 CPU${aiStatus?.fallbackReason ? ` · ${aiStatus.fallbackReason}` : ''}`
+          : 'AI 後端暫不可用'
 
   return (
     <aside
@@ -632,25 +737,102 @@ export function LeftSidebar() {
             </div>
           )}
 
+          {/* Real Phase 3A Face Scan Progress Widget */}
+          {backendMode === 'tauri' && faceScanProgress && (
+            <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-1 text-[11px]">
+                <span className="truncate text-[var(--text-secondary)]">
+                  {faceScanProgress.paused
+                    ? '人臉掃描已暫停'
+                    : faceScanProgress.yielding
+                      ? '瀏覽中 · 暫讓位'
+                      : `人臉掃描 ${faceScanProgress.processed}/${faceScanProgress.total}`}
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void (faceScanProgress.paused ? resumeFaceScan() : pauseFaceScan())
+                    }
+                    className="flex h-5 w-5 items-center justify-center rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    title={faceScanProgress.paused ? '繼續掃描' : '暫停掃描'}
+                    aria-label={faceScanProgress.paused ? '繼續掃描' : '暫停掃描'}
+                  >
+                    {faceScanProgress.paused ? (
+                      <Play className="h-2.5 w-2.5 fill-current" />
+                    ) : (
+                      <Pause className="h-2.5 w-2.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void cancelFaceScan()}
+                    className="flex h-5 w-5 items-center justify-center rounded border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] cursor-pointer"
+                    title="停止掃描"
+                    aria-label="停止掃描"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                  </button>
+                </div>
+              </div>
+              <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-all duration-200',
+                    faceScanProgress.paused || faceScanProgress.yielding
+                      ? 'bg-[var(--text-muted)]'
+                      : 'bg-[var(--accent)]',
+                  )}
+                  style={{
+                    width: `${
+                      faceScanProgress.total > 0
+                        ? Math.min(
+                            100,
+                            Math.round((faceScanProgress.processed / faceScanProgress.total) * 100),
+                          )
+                        : 8
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="truncate tabular-nums text-[10px] text-[var(--text-muted)]">
+                已偵測 {faceScanProgress.facesFound} 臉
+                {faceScanProgress.currentFilename ? ` · ${faceScanProgress.currentFilename}` : ''}
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => openSettings('general')}
+              onClick={() => openSettings(backendMode === 'tauri' && !activeModel ? 'ai' : 'general')}
               className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-[6px] px-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Settings className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
               <span className="flex-1 truncate text-left">設定</span>
               <span
                 className="flex items-center gap-1 text-[10px] text-[var(--text-muted)]"
-                title={hardwareMode === 'directml' ? '目前 AI 後端：DirectML' : '目前 AI 後端：純 CPU'}
+                title={aiBadgeTitle}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  openSettings('ai')
+                }}
               >
                 <span
                   className={cn(
                     'h-1.5 w-1.5 rounded-full',
-                    hardwareMode === 'directml' ? 'bg-emerald-500' : 'bg-amber-500',
+                    backendMode !== 'tauri'
+                      ? hardwareMode === 'directml'
+                        ? 'bg-emerald-500'
+                        : 'bg-amber-500'
+                      : showDmlDot
+                        ? 'bg-emerald-500'
+                        : showCpuDot
+                          ? 'bg-amber-500'
+                          : 'bg-[var(--text-muted)]/60',
                   )}
                 />
-                {hardwareMode === 'directml' ? 'DML' : 'CPU'}
+                {aiBadgeLabel}
               </span>
             </button>
 

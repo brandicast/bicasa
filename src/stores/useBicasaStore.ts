@@ -2,21 +2,28 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type {
   ActiveView,
+  AiModelProfile,
+  AiProviderStatus,
   CropRecipe,
+  FaceScanCounts,
+  FaceScanProgress,
   FolderNode,
   FolderTrailStep,
   HardwareMode,
   LibraryRoot,
   MediaItem,
+  ModelDownloadProgress,
   Person,
   PluginManifest,
   SettingsTab,
   SortOption,
+  StorageOverview,
   ToastMessage,
 } from '@/types/bicasa'
 import { applyTheme, getThemeDefinition, type ThemeId } from '@/lib/themes'
 import {
   backend,
+  bicasaFaceUrl,
   isTauriRuntime,
   mapFolderToUi,
   mapMediaToUi,
@@ -42,6 +49,10 @@ let unlistenScanProgress: (() => void) | null = null
 let unlistenSubtreeUpdated: (() => void) | null = null
 let unlistenGentleIndex: (() => void) | null = null
 let unlistenCachePruned: (() => void) | null = null
+let unlistenModelDownload: (() => void) | null = null
+let unlistenFaceScan: (() => void) | null = null
+let initAppSeq = 0
+let initAppInFlight: Promise<void> | null = null
 let lastGentleRefreshAt = 0
 let trailRequestSeq = 0
 let mediaLoadSeq = 0
@@ -80,6 +91,14 @@ interface BicasaState {
   isCustomCacheDir: boolean
   cacheFileCount: number
   cacheTotalBytes: number
+
+  // Phase 3A AI & Storage state
+  aiStatus: AiProviderStatus | null
+  aiModels: AiModelProfile[]
+  modelDownload: ModelDownloadProgress | null
+  faceScanProgress: FaceScanProgress | null
+  faceScanCounts: FaceScanCounts | null
+  storageOverview: StorageOverview | null
 
   // Transient view & navigation state
   activeView: ActiveView
@@ -121,6 +140,29 @@ interface BicasaState {
   refreshLibraryStats: () => Promise<void>
   refreshFolderCounts: () => Promise<void>
   refreshCacheStats: () => Promise<void>
+  refreshAiState: () => Promise<void>
+  refreshStorageOverview: () => Promise<void>
+  loadFacesForMedia: (mediaId: string) => Promise<void>
+  updateAiSettings: (params: {
+    hardwareMode: HardwareMode
+    cpuThreadLimit: number
+    pauseOnBrowse: boolean
+  }) => Promise<void>
+  downloadAiModel: (profileId: string) => Promise<void>
+  cancelAiModelDownload: () => Promise<void>
+  importAiModel: (params: {
+    profileId: string
+    zipPath?: string | null
+    detPath?: string | null
+    recPath?: string | null
+  }) => Promise<boolean>
+  removeAiModel: (profileId: string, clearFaceData: boolean) => Promise<void>
+  switchAiModel: (targetProfileId: string, confirmClearData: boolean) => Promise<void>
+  startFaceScan: (scope: 'folder' | 'all', folderId?: string | null) => Promise<void>
+  pauseFaceScan: () => Promise<void>
+  resumeFaceScan: () => Promise<void>
+  cancelFaceScan: () => Promise<void>
+  resetFaceData: (scope: 'all' | 'errors_only') => Promise<void>
 
   // Layout actions
   toggleLeftSidebar: () => void
@@ -187,6 +229,7 @@ interface BicasaState {
   setCacheLimitGb: (gb: number) => void
   commitCacheLimitGb: (gb: number) => Promise<void>
   setCacheDirPath: (path: string | null, migrateExisting?: boolean) => Promise<boolean>
+  setAiModelsDirPath: (path: string | null, migrateExisting?: boolean) => Promise<boolean>
   clearCacheNow: () => Promise<void>
   addLibraryRoot: (path: string) => Promise<void>
   removeLibraryRoot: (rootId: string) => Promise<void>
@@ -334,6 +377,13 @@ export const useBicasaStore = create<BicasaState>()(
       cacheFileCount: 0,
       cacheTotalBytes: 0,
 
+      aiStatus: null,
+      aiModels: [],
+      modelDownload: null,
+      faceScanProgress: null,
+      faceScanCounts: null,
+      storageOverview: null,
+
       activeView: 'all',
       activeFolderId: START_IN_TAURI ? '' : 'folder-root',
       activePersonId: null,
@@ -369,150 +419,254 @@ export const useBicasaStore = create<BicasaState>()(
 
       initApp: async () => {
         if (!isTauriRuntime()) return
-        set({ isInitializing: true, backendMode: 'tauri' })
+        if (initAppInFlight) return initAppInFlight
 
-        try {
-          if (unlistenScanProgress) {
-            unlistenScanProgress()
-            unlistenScanProgress = null
+        const seq = ++initAppSeq
+        const registerListener = async (
+          promise: Promise<() => void>,
+          getPrev: () => (() => void) | null,
+          assign: (fn: (() => void) | null) => void,
+        ) => {
+          const fn = await promise
+          if (seq !== initAppSeq) {
+            fn()
+            return
           }
-          if (unlistenSubtreeUpdated) {
-            unlistenSubtreeUpdated()
-            unlistenSubtreeUpdated = null
-          }
-          if (unlistenGentleIndex) {
-            unlistenGentleIndex()
-            unlistenGentleIndex = null
-          }
-          if (unlistenCachePruned) {
-            unlistenCachePruned()
-            unlistenCachePruned = null
-          }
-          unlistenCachePruned = await backend.onCachePruned(() => {
-            void get().refreshCacheStats()
-          })
-          unlistenGentleIndex = await backend.onGentleIndexStatus(async (payload) => {
-            set({ gentleIndexStatus: payload })
-            const now = Date.now()
-            const shouldRefresh =
-              payload.remainingUnscanned === 0 ||
-              payload.mediaAdded > 0 ||
-              now - lastGentleRefreshAt > 1200
-            if (shouldRefresh) {
-              lastGentleRefreshAt = now
-              void get().refreshFolderCounts()
-              void get().refreshLibraryStats()
-              if (payload.mediaAdded > 0) {
-                const cur = get()
-                if (cur.activeView === 'all' || cur.activeView === 'folder') {
-                  await get().reloadMediaForCurrentView()
-                }
-              }
-            }
-          })
-          unlistenSubtreeUpdated = await backend.onSubtreeUpdated(async (payload) => {
-            const fidStr = String(payload.folderId)
-            const cur = get()
-            if (cur.activeView === 'folder' && cur.activeFolderId === fidStr) {
-              if (payload.mediaAdded > 0 || payload.done) {
-                await get().reloadMediaForCurrentView()
-              }
-              try {
-                const updatedChildren = await backend.getFolderChildren(payload.folderId, false)
-                set((s) => ({
-                  folders: mergeBackendFolders(s.folders, fidStr, updatedChildren),
-                }))
-              } catch {
-                // ignore transient refresh errors
-              }
-            }
-            if (payload.mediaAdded > 0 || payload.done) {
-              void get().refreshFolderCounts()
-            }
-            if (payload.done) {
-              set((s) => ({
-                autoScanningFolderId: s.autoScanningFolderId === fidStr ? null : s.autoScanningFolderId,
-              }))
-              void get().refreshLibraryStats()
-            }
-          })
-          unlistenScanProgress = await backend.onScanProgress(async (payload) => {
-            if (payload.done) {
-              set({ scanProgress: null })
-              const roots = await backend.getLibraryRoots()
-              set({ libraryRoots: roots.map(mapRootToUi) })
-              await Promise.all([
-                get().refreshLibraryStats(),
-                get().refreshFolderCounts(),
-              ])
-              get().pushToast(
-                payload.cancelled
-                  ? `已停止背景掃描（已索引 ${payload.scannedFolders} 個資料夾）`
-                  : `背景掃描完成：共掃描 ${payload.scannedFolders} 個資料夾、更新 ${payload.indexedMedia} 筆媒體`,
-                'success',
-              )
-              await get().reloadMediaForCurrentView()
-            } else {
-              set({ scanProgress: payload })
-            }
-          })
-
-          const [rootsRaw, rootFoldersRaw, cache, realPlugins, gentleEnabled] = await Promise.all([
-            backend.getLibraryRoots(),
-            backend.getFolderChildren(null, false),
-            backend.getCacheSettings(),
-            backend.getPlugins(),
-            backend.getGentleBgIndex(),
-          ])
-
-          let folderMap: Record<string, FolderNode> = {}
-          const expanded: string[] = []
-          const lazyLoaded: string[] = []
-          for (const rf of rootFoldersRaw) {
-            const rfId = String(rf.id)
-            folderMap[rfId] = mapFolderToUi(rf, [])
-            expanded.push(rfId)
-            lazyLoaded.push(rfId)
-            // Eagerly fetch 1st level children of each root so year folders appear immediately
-            const firstChildren = await backend.getFolderChildren(rf.id, false)
-            folderMap = mergeBackendFolders(folderMap, rfId, firstChildren)
-          }
-
-          const firstRootFolderId = rootFoldersRaw[0] ? String(rootFoldersRaw[0].id) : ''
-
-          set({
-            libraryRoots: rootsRaw.map(mapRootToUi),
-            folders: folderMap,
-            persons: [], // Real AI faces land in Phase 3
-            expandedFolders: expanded,
-            lazyLoadedFolders: lazyLoaded,
-            activeView: firstRootFolderId ? 'folder' : 'all',
-            activeFolderId: firstRootFolderId,
-            cacheDir: cache.cacheDir,
-            defaultCacheDir: cache.defaultCacheDir,
-            isCustomCacheDir: cache.isCustom,
-            cacheFileCount: cache.fileCount,
-            cacheTotalBytes: cache.totalBytes,
-            cacheLimitGb: cache.limitGb,
-            plugins: realPlugins,
-            gentleBgIndex: gentleEnabled,
-            mediaItems: [],
-            editRecipes: {},
-            selectedMediaId: null,
-            selectedPhotoFolderTrail: [],
-            userSelectedInView: false,
-          })
-
-          await Promise.all([
-            get().reloadMediaForCurrentView(),
-            get().refreshLibraryStats(),
-            get().refreshFolderCounts(),
-          ])
-        } catch (err) {
-          get().pushToast(`初始化本機圖庫失敗：${String(err)}`, 'error')
-        } finally {
-          set({ isInitializing: false })
+          const prev = getPrev()
+          if (prev) prev()
+          assign(fn)
         }
+
+        const task = (async () => {
+          set({ isInitializing: true, backendMode: 'tauri' })
+
+          try {
+            await registerListener(
+              backend.onCachePruned(() => {
+                void get().refreshCacheStats()
+              }),
+              () => unlistenCachePruned,
+              (fn) => {
+                unlistenCachePruned = fn
+              },
+            )
+            await registerListener(
+              backend.onModelDownloadProgress(async (payload) => {
+                if (payload.stage === 'done') {
+                  set({ modelDownload: payload })
+                  get().pushToast(`模型「${payload.profileId}」下載與驗證完成`, 'success')
+                  await Promise.all([
+                    get().refreshAiState(),
+                    get().refreshStorageOverview(),
+                    backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
+                  ])
+                  set((s) => (s.modelDownload?.stage === 'done' ? { modelDownload: null } : s))
+                } else if (payload.stage === 'error') {
+                  set({ modelDownload: null })
+                  get().pushToast(`模型下載失敗：${payload.error ?? '未知錯誤'}`, 'error')
+                } else if (payload.stage === 'cancelled') {
+                  set({ modelDownload: null })
+                  get().pushToast(`已取消下載模型「${payload.profileId}」`, 'info')
+                } else {
+                  set({ modelDownload: payload })
+                }
+              }),
+              () => unlistenModelDownload,
+              (fn) => {
+                unlistenModelDownload = fn
+              },
+            )
+            await registerListener(
+              backend.onFaceScanProgress((payload) => {
+                if (!payload.running) {
+                  set({ faceScanProgress: null })
+                  if (payload.error) {
+                    get().pushToast(`人臉掃描中止：${payload.error}`, 'error')
+                  } else if (payload.total > 0) {
+                    get().pushToast(
+                      `人臉掃描結束：已處理 ${payload.processed}/${payload.total} 張、偵測到 ${payload.facesFound} 張人臉`,
+                      'success',
+                    )
+                  }
+                  void get().refreshAiState()
+                  void get().refreshStorageOverview()
+                  const activeId = get().lightboxMediaId ?? get().selectedMediaId
+                  if (activeId) {
+                    void get().loadFacesForMedia(activeId)
+                  }
+                } else {
+                  set({ faceScanProgress: payload })
+                  if (payload.processed === 1 || payload.processed % 5 === 0) {
+                    void backend
+                      .getFaceScanStatus()
+                      .then((counts) => set({ faceScanCounts: counts }))
+                      .catch(() => {})
+                  }
+                  if (payload.facesFound > 0) {
+                    const activeId = get().lightboxMediaId
+                    if (activeId) {
+                      void get().loadFacesForMedia(activeId)
+                    }
+                  }
+                }
+              }),
+              () => unlistenFaceScan,
+              (fn) => {
+                unlistenFaceScan = fn
+              },
+            )
+            await registerListener(
+              backend.onGentleIndexStatus(async (payload) => {
+                set({ gentleIndexStatus: payload })
+                const now = Date.now()
+                const shouldRefresh =
+                  payload.remainingUnscanned === 0 ||
+                  payload.mediaAdded > 0 ||
+                  now - lastGentleRefreshAt > 1200
+                if (shouldRefresh) {
+                  lastGentleRefreshAt = now
+                  void get().refreshFolderCounts()
+                  void get().refreshLibraryStats()
+                  if (payload.mediaAdded > 0) {
+                    const cur = get()
+                    if (cur.activeView === 'all' || cur.activeView === 'folder') {
+                      await get().reloadMediaForCurrentView()
+                    }
+                  }
+                }
+              }),
+              () => unlistenGentleIndex,
+              (fn) => {
+                unlistenGentleIndex = fn
+              },
+            )
+            await registerListener(
+              backend.onSubtreeUpdated(async (payload) => {
+                const fidStr = String(payload.folderId)
+                const cur = get()
+                if (cur.activeView === 'folder' && cur.activeFolderId === fidStr) {
+                  if (payload.mediaAdded > 0 || payload.done) {
+                    await get().reloadMediaForCurrentView()
+                  }
+                  try {
+                    const updatedChildren = await backend.getFolderChildren(payload.folderId, false)
+                    set((s) => ({
+                      folders: mergeBackendFolders(s.folders, fidStr, updatedChildren),
+                    }))
+                  } catch {
+                    // ignore transient refresh errors
+                  }
+                }
+                if (payload.mediaAdded > 0 || payload.done) {
+                  void get().refreshFolderCounts()
+                }
+                if (payload.done) {
+                  set((s) => ({
+                    autoScanningFolderId: s.autoScanningFolderId === fidStr ? null : s.autoScanningFolderId,
+                  }))
+                  void get().refreshLibraryStats()
+                }
+              }),
+              () => unlistenSubtreeUpdated,
+              (fn) => {
+                unlistenSubtreeUpdated = fn
+              },
+            )
+            await registerListener(
+              backend.onScanProgress(async (payload) => {
+                if (payload.done) {
+                  set({ scanProgress: null })
+                  const roots = await backend.getLibraryRoots()
+                  set({ libraryRoots: roots.map(mapRootToUi) })
+                  await Promise.all([
+                    get().refreshLibraryStats(),
+                    get().refreshFolderCounts(),
+                  ])
+                  get().pushToast(
+                    payload.cancelled
+                      ? `已停止背景掃描（已索引 ${payload.scannedFolders} 個資料夾）`
+                      : `背景掃描完成：共掃描 ${payload.scannedFolders} 個資料夾、更新 ${payload.indexedMedia} 筆媒體`,
+                    'success',
+                  )
+                  await get().reloadMediaForCurrentView()
+                } else {
+                  set({ scanProgress: payload })
+                }
+              }),
+              () => unlistenScanProgress,
+              (fn) => {
+                unlistenScanProgress = fn
+              },
+            )
+
+            if (seq !== initAppSeq) return
+
+            const [rootsRaw, rootFoldersRaw, cache, realPlugins, gentleEnabled] = await Promise.all([
+              backend.getLibraryRoots(),
+              backend.getFolderChildren(null, false),
+              backend.getCacheSettings(),
+              backend.getPlugins(),
+              backend.getGentleBgIndex(),
+            ])
+
+            let folderMap: Record<string, FolderNode> = {}
+            const expanded: string[] = []
+            const lazyLoaded: string[] = []
+            for (const rf of rootFoldersRaw) {
+              const rfId = String(rf.id)
+              folderMap[rfId] = mapFolderToUi(rf, [])
+              expanded.push(rfId)
+              lazyLoaded.push(rfId)
+              // Eagerly fetch 1st level children of each root so year folders appear immediately
+              const firstChildren = await backend.getFolderChildren(rf.id, false)
+              folderMap = mergeBackendFolders(folderMap, rfId, firstChildren)
+            }
+
+            if (seq !== initAppSeq) return
+            const firstRootFolderId = rootFoldersRaw[0] ? String(rootFoldersRaw[0].id) : ''
+
+            set({
+              libraryRoots: rootsRaw.map(mapRootToUi),
+              folders: folderMap,
+              persons: [], // Real AI faces land in Phase 3
+              expandedFolders: expanded,
+              lazyLoadedFolders: lazyLoaded,
+              activeView: firstRootFolderId ? 'folder' : 'all',
+              activeFolderId: firstRootFolderId,
+              cacheDir: cache.cacheDir,
+              defaultCacheDir: cache.defaultCacheDir,
+              isCustomCacheDir: cache.isCustom,
+              cacheFileCount: cache.fileCount,
+              cacheTotalBytes: cache.totalBytes,
+              cacheLimitGb: cache.limitGb,
+              plugins: realPlugins,
+              gentleBgIndex: gentleEnabled,
+              mediaItems: [],
+              editRecipes: {},
+              selectedMediaId: null,
+              selectedPhotoFolderTrail: [],
+              userSelectedInView: false,
+            })
+
+            await Promise.all([
+              get().reloadMediaForCurrentView(),
+              get().refreshLibraryStats(),
+              get().refreshFolderCounts(),
+              get().refreshAiState(),
+              get().refreshStorageOverview(),
+            ])
+          } catch (err) {
+            get().pushToast(`初始化本機圖庫失敗：${String(err)}`, 'error')
+          } finally {
+            set({ isInitializing: false })
+            if (seq === initAppSeq) {
+              initAppInFlight = null
+            }
+          }
+        })()
+
+        initAppInFlight = task
+        return task
       },
 
       reloadMediaForCurrentView: async () => {
@@ -633,11 +787,274 @@ export const useBicasaStore = create<BicasaState>()(
         }
       },
 
+      refreshAiState: async () => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const [status, models, counts] = await Promise.all([
+            backend.getAiRuntimeStatus(),
+            backend.getAiModels(),
+            backend.getFaceScanStatus(),
+          ])
+          set({
+            aiStatus: status,
+            aiModels: models,
+            faceScanCounts: counts,
+            hardwareMode: status.configuredMode,
+            cpuThreadLimit: status.cpuThreadLimit,
+            pauseAiOnBrowse: status.pauseOnBrowse,
+          })
+        } catch {
+          // ignore transient AI probe error
+        }
+      },
+
+      refreshStorageOverview: async () => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const overview = await backend.getStorageOverview()
+          set({
+            storageOverview: overview,
+            cacheDir: overview.thumbCache.cacheDir,
+            defaultCacheDir: overview.thumbCache.defaultCacheDir,
+            isCustomCacheDir: overview.thumbCache.isCustom,
+            cacheFileCount: overview.thumbCache.fileCount,
+            cacheTotalBytes: overview.thumbCache.totalBytes,
+            cacheLimitGb: overview.thumbCache.limitGb,
+          })
+        } catch {
+          // ignore transient overview error
+        }
+      },
+
+      loadFacesForMedia: async (mediaId) => {
+        if (get().backendMode !== 'tauri') return
+        const idNum = Number(mediaId)
+        if (Number.isNaN(idNum)) return
+        try {
+          const rawFaces = await backend.getMediaFaces(idNum)
+          const mapped = rawFaces.map((f) => ({
+            id: String(f.id),
+            personId: f.personId != null ? String(f.personId) : null,
+            bbox: f.bbox,
+            confidence: f.confidence,
+            thumbUrl: f.thumbPath ? bicasaFaceUrl(f.id) : undefined,
+            modelProfile: f.modelProfile,
+          }))
+          set((s) => ({
+            mediaItems: s.mediaItems.map((m) =>
+              m.id === mediaId ? { ...m, faces: mapped } : m,
+            ),
+          }))
+        } catch {
+          // ignore transient face load error
+        }
+      },
+
+      updateAiSettings: async (params) => {
+        set({
+          hardwareMode: params.hardwareMode,
+          cpuThreadLimit: params.cpuThreadLimit,
+          pauseAiOnBrowse: params.pauseOnBrowse,
+        })
+        if (get().backendMode !== 'tauri') {
+          get().pushToast(
+            params.hardwareMode === 'directml'
+              ? '推論後端已切換為 DirectML（模擬）'
+              : '推論後端已強制切換為純 CPU 模式（模擬）',
+            'info',
+          )
+          return
+        }
+        try {
+          const status = await backend.setAiSettings(params)
+          set({
+            aiStatus: status,
+            hardwareMode: status.configuredMode,
+            cpuThreadLimit: status.cpuThreadLimit,
+            pauseAiOnBrowse: status.pauseOnBrowse,
+          })
+          if (status.fallbackReason) {
+            get().pushToast(status.fallbackReason, 'error')
+          } else {
+            get().pushToast(
+              status.activeProvider === 'directml'
+                ? `推論後端已啟用 DirectML${status.deviceName ? `（${status.deviceName}）` : ''}`
+                : `推論後端已切換為純 CPU（上限 ${status.cpuThreadLimit} 執行緒）`,
+              'success',
+            )
+          }
+        } catch (err) {
+          get().pushToast(`儲存 AI 設定失敗：${String(err)}`, 'error')
+        }
+      },
+
+      downloadAiModel: async (profileId) => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast('模擬模式不支援下載模型', 'info')
+          return
+        }
+        try {
+          await backend.downloadAiModel(profileId)
+        } catch (err) {
+          set({ modelDownload: null })
+          get().pushToast(`啟動模型下載失敗：${String(err)}`, 'error')
+        }
+      },
+
+      cancelAiModelDownload: async () => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          await backend.cancelAiModelDownload()
+        } catch {
+          // ignore
+        }
+      },
+
+      importAiModel: async (params) => {
+        if (get().backendMode !== 'tauri') return false
+        try {
+          const models = await backend.importAiModel(params)
+          set({ aiModels: models })
+          get().pushToast(`已成功匯入模型「${params.profileId}」`, 'success')
+          await Promise.all([
+            get().refreshAiState(),
+            get().refreshStorageOverview(),
+            backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
+          ])
+          return true
+        } catch (err) {
+          get().pushToast(`匯入模型失敗：${String(err)}`, 'error')
+          return false
+        }
+      },
+
+      removeAiModel: async (profileId, clearFaceData) => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const models = await backend.removeAiModel(profileId, clearFaceData)
+          set({
+            aiModels: models,
+            mediaItems: clearFaceData
+              ? get().mediaItems.map((m) => ({ ...m, faces: [] }))
+              : get().mediaItems,
+          })
+          get().pushToast(
+            clearFaceData
+              ? `已移除模型「${profileId}」並清空既有人臉資料`
+              : `已移除模型「${profileId}」（保留既有人臉資料）`,
+            'success',
+          )
+          await Promise.all([
+            get().refreshAiState(),
+            get().refreshStorageOverview(),
+            backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
+          ])
+        } catch (err) {
+          get().pushToast(`移除模型失敗：${String(err)}`, 'error')
+        }
+      },
+
+      switchAiModel: async (targetProfileId, confirmClearData) => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const models = await backend.switchAiModel(targetProfileId, confirmClearData)
+          set({
+            aiModels: models,
+            mediaItems: confirmClearData
+              ? get().mediaItems.map((m) => ({ ...m, faces: [] }))
+              : get().mediaItems,
+          })
+          get().pushToast(
+            confirmClearData
+              ? `已切換至「${targetProfileId}」並清除舊模型掃描結果`
+              : `已將「${targetProfileId}」設為使用中模型`,
+            'success',
+          )
+          await Promise.all([
+            get().refreshAiState(),
+            get().refreshStorageOverview(),
+            backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
+          ])
+        } catch (err) {
+          get().pushToast(`切換模型失敗：${String(err)}`, 'error')
+        }
+      },
+
+      startFaceScan: async (scope, folderId) => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast('模擬模式不支援背景人臉掃描', 'info')
+          return
+        }
+        const activeModel = get().aiModels.find((m) => m.active)
+        if (!activeModel) {
+          get().pushToast('請先在「設定 → AI 與硬體」下載並啟用人臉辨識模型', 'info')
+          get().openSettings('ai')
+          return
+        }
+        try {
+          const fidNum = folderId != null && folderId !== '' ? Number(folderId) : null
+          await backend.startFaceScan(scope, fidNum)
+          get().pushToast(
+            scope === 'folder' ? '已啟動資料夾人臉掃描佇列' : '已啟動全圖庫人臉掃描佇列',
+            'info',
+          )
+        } catch (err) {
+          get().pushToast(`無法啟動人臉掃描：${String(err)}`, 'error')
+        }
+      },
+
+      pauseFaceScan: async () => {
+        if (get().backendMode !== 'tauri') return
+        await backend.pauseFaceScan().catch(() => {})
+      },
+
+      resumeFaceScan: async () => {
+        if (get().backendMode !== 'tauri') return
+        await backend.resumeFaceScan().catch(() => {})
+      },
+
+      cancelFaceScan: async () => {
+        if (get().backendMode !== 'tauri') return
+        await backend.cancelFaceScan().catch(() => {})
+      },
+
+      resetFaceData: async (scope) => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const result = await backend.resetFaceData(scope)
+          if (scope === 'errors_only') {
+            get().pushToast(`已將 ${result} 個失敗項目重設為待掃描`, 'success')
+          } else {
+            const mb = (result / (1024 * 1024)).toFixed(1)
+            set((s) => ({
+              mediaItems: s.mediaItems.map((m) => ({ ...m, faces: [] })),
+            }))
+            get().pushToast(`已清空全部人臉資料與頭像（釋放 ${mb} MB）`, 'success')
+          }
+          await Promise.all([
+            get().refreshAiState(),
+            get().refreshStorageOverview(),
+          ])
+        } catch (err) {
+          get().pushToast(`重設人臉資料失敗：${String(err)}`, 'error')
+        }
+      },
+
       toggleLeftSidebar: () => set((s) => ({ leftSidebarOpen: !s.leftSidebarOpen })),
       setLeftSidebarWidth: (w) =>
         set({ leftSidebarWidth: Math.min(360, Math.max(200, Math.round(w))) }),
       toggleRightInspector: () =>
-        set((s) => (s.isCropMode ? s : { rightInspectorOpen: !s.rightInspectorOpen })),
+        set((s) => {
+          if (s.isCropMode) return s
+          const next = !s.rightInspectorOpen
+          if (next && s.backendMode === 'tauri') {
+            const activeId = s.lightboxMediaId ?? s.selectedMediaId
+            if (activeId) {
+              queueMicrotask(() => void get().loadFacesForMedia(activeId))
+            }
+          }
+          return { rightInspectorOpen: next }
+        }),
       setRightInspectorOpen: (open) => set({ rightInspectorOpen: open }),
       setRightInspectorWidth: (w) =>
         set({ rightInspectorWidth: Math.min(380, Math.max(240, Math.round(w))) }),
@@ -951,6 +1368,9 @@ export const useBicasaStore = create<BicasaState>()(
       setSelectedMediaId: (id) => {
         set({ selectedMediaId: id, userSelectedInView: id !== null })
         get().syncSelectedPhotoFolderTrail(id)
+        if (id && get().backendMode === 'tauri' && get().rightInspectorOpen) {
+          void get().loadFacesForMedia(id)
+        }
       },
       syncSelectedPhotoFolderTrail: (mediaId) => {
         const seq = ++trailRequestSeq
@@ -1095,6 +1515,9 @@ export const useBicasaStore = create<BicasaState>()(
           isCropMode: false,
         })
         get().syncSelectedPhotoFolderTrail(mediaId)
+        if (get().backendMode === 'tauri') {
+          void get().loadFacesForMedia(mediaId)
+        }
       },
       closeLightbox: () => {
         if (get().backendMode === 'tauri') {
@@ -1118,6 +1541,9 @@ export const useBicasaStore = create<BicasaState>()(
         }
         set({ lightboxMediaId: nextId, selectedMediaId: nextId })
         get().syncSelectedPhotoFolderTrail(nextId)
+        if (get().backendMode === 'tauri') {
+          void get().loadFacesForMedia(nextId)
+        }
       },
       enterCropMode: () => {
         const cropEnabled = get().plugins.find((p) => p.id === 'editor-crop')?.enabled
@@ -1432,16 +1858,26 @@ export const useBicasaStore = create<BicasaState>()(
         get().pushToast(`「${plugin.name}」將於 ${plugin.phaseLabel ?? '後續階段'} 正式推出`, 'info')
       },
       setHardwareMode: (hardwareMode) => {
-        set({ hardwareMode })
-        get().pushToast(
-          hardwareMode === 'directml'
-            ? '推論後端已切換為 DirectML（自動支援 AMD / NVIDIA / Intel）'
-            : '推論後端已強制切換為純 CPU 模式',
-          'info',
-        )
+        void get().updateAiSettings({
+          hardwareMode,
+          cpuThreadLimit: get().cpuThreadLimit,
+          pauseOnBrowse: get().pauseAiOnBrowse,
+        })
       },
-      setCpuThreadLimit: (cpuThreadLimit) => set({ cpuThreadLimit }),
-      setPauseAiOnBrowse: (pauseAiOnBrowse) => set({ pauseAiOnBrowse }),
+      setCpuThreadLimit: (cpuThreadLimit) => {
+        void get().updateAiSettings({
+          hardwareMode: get().hardwareMode,
+          cpuThreadLimit,
+          pauseOnBrowse: get().pauseAiOnBrowse,
+        })
+      },
+      setPauseAiOnBrowse: (pauseAiOnBrowse) => {
+        void get().updateAiSettings({
+          hardwareMode: get().hardwareMode,
+          cpuThreadLimit: get().cpuThreadLimit,
+          pauseOnBrowse: pauseAiOnBrowse,
+        })
+      },
       toggleAiScanPaused: () => set((s) => ({ aiScanPaused: !s.aiScanPaused })),
       setCacheLimitGb: (cacheLimitGb) => {
         set({ cacheLimitGb })
@@ -1488,6 +1924,32 @@ export const useBicasaStore = create<BicasaState>()(
           return true
         } catch (err) {
           get().pushToast(`變更快取路徑失敗：${String(err)}`, 'error')
+          return false
+        }
+      },
+      setAiModelsDirPath: async (path, migrateExisting = false) => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast('模擬模式不支援變更模型目錄', 'info')
+          return false
+        }
+        try {
+          const overview = await backend.setAiModelsDir(path, migrateExisting)
+          set({ storageOverview: overview })
+          await Promise.all([
+            get().refreshAiState(),
+            backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
+          ])
+          get().pushToast(
+            migrateExisting
+              ? `已搬移模型並更新目錄為「${overview.aiModels.dir}」`
+              : path
+                ? `已切換模型目錄為「${overview.aiModels.dir}」（原檔案保留未刪）`
+                : '已重設為預設模型目錄',
+            'success',
+          )
+          return true
+        } catch (err) {
+          get().pushToast(`變更 AI 模型目錄失敗：${String(err)}`, 'error')
           return false
         }
       },
@@ -1622,16 +2084,21 @@ export const useBicasaStore = create<BicasaState>()(
 
       setSearchOpen: (searchOpen) => set({ searchOpen }),
       openSettings: (tab) => {
-        set((s) => ({ settingsOpen: true, settingsTab: tab ?? s.settingsTab }))
+        const nextTab = tab ?? get().settingsTab
+        set({ settingsOpen: true, settingsTab: nextTab })
         if (get().backendMode === 'tauri') {
           void get().refreshCacheStats()
+          void get().refreshStorageOverview()
+          void get().refreshAiState()
         }
       },
       setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
       setSettingsTab: (settingsTab) => {
         set({ settingsTab })
-        if (settingsTab === 'general' && get().backendMode === 'tauri') {
-          void get().refreshCacheStats()
+        if (settingsTab === 'storage' && get().backendMode === 'tauri') {
+          void get().refreshStorageOverview()
+        } else if (settingsTab === 'ai' && get().backendMode === 'tauri') {
+          void get().refreshAiState()
         } else if (settingsTab === 'plugins' && get().backendMode === 'tauri') {
           void backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {})
         }

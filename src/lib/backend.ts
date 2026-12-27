@@ -2,13 +2,20 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import type {
+  AiModelProfile,
+  AiProviderStatus,
   CropRecipe,
   ExifInfo,
+  FaceBbox,
+  FaceScanCounts,
+  FaceScanProgress,
   FolderNode,
   LibraryRoot,
   MediaItem,
+  ModelDownloadProgress,
   PluginManifest,
   SortOption,
+  StorageOverview,
 } from '@/types/bicasa'
 
 export interface BackendLibraryRoot {
@@ -119,6 +126,16 @@ export interface ExportResult {
   sizeBytes: number
 }
 
+export interface BackendMediaFace {
+  id: number
+  mediaId: number
+  personId: number | null
+  bbox: FaceBbox
+  confidence: number
+  thumbPath: string | null
+  modelProfile: string | null
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
@@ -148,6 +165,12 @@ export function bicasaRawMediaUrl(mediaId: number | string, mtime?: number): str
   const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent)
   const base = isWindows ? 'http://bicasa.localhost' : 'bicasa://localhost'
   return `${base}/media/${mediaId}?raw=1&v=${mtime ?? 0}`
+}
+
+export function bicasaFaceUrl(faceId: number | string): string {
+  const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent)
+  const base = isWindows ? 'http://bicasa.localhost' : 'bicasa://localhost'
+  return `${base}/face/${faceId}`
 }
 
 export function withUrlParam(url: string, key: string, value: string | number): string {
@@ -274,6 +297,20 @@ export async function pickExecutableDialog(title: string): Promise<string | null
   return typeof picked === 'string' ? picked : null
 }
 
+export async function pickFileDialog(
+  title: string,
+  filters: Array<{ name: string; extensions: string[] }>,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null
+  const picked = await openDialog({
+    directory: false,
+    multiple: false,
+    title,
+    filters,
+  })
+  return typeof picked === 'string' ? picked : null
+}
+
 export const backend = {
   getLibraryRoots: () => invoke<BackendLibraryRoot[]>('get_library_roots'),
   getLibraryStats: () => invoke<LibraryStats>('get_library_stats'),
@@ -338,4 +375,45 @@ export const backend = {
     listen<GentleIndexStatusPayload>('gentle-index-status', (ev) => handler(ev.payload)),
   onCachePruned: (handler: () => void): Promise<UnlistenFn> =>
     listen('cache-pruned', () => handler()),
+  // Phase 3A: AI Runtime, Model Management, Face Scan & Storage Overview
+  getAiRuntimeStatus: () => invoke<AiProviderStatus>('get_ai_runtime_status'),
+  setAiSettings: (params: {
+    hardwareMode: 'directml' | 'cpu'
+    cpuThreadLimit: number
+    pauseOnBrowse: boolean
+  }) => invoke<AiProviderStatus>('set_ai_settings', params),
+  getAiModels: () => invoke<AiModelProfile[]>('get_ai_models'),
+  downloadAiModel: (profileId: string) => invoke<void>('download_ai_model', { profileId }),
+  cancelAiModelDownload: () => invoke<void>('cancel_ai_model_download'),
+  importAiModel: (params: {
+    profileId: string
+    zipPath?: string | null
+    detPath?: string | null
+    recPath?: string | null
+  }) => invoke<AiModelProfile[]>('import_ai_model', params),
+  removeAiModel: (profileId: string, clearFaceData: boolean) =>
+    invoke<AiModelProfile[]>('remove_ai_model', { profileId, clearFaceData }),
+  hasOtherModelFaceData: (targetProfileId: string) =>
+    invoke<boolean>('has_other_model_face_data', { targetProfileId }),
+  switchAiModel: (targetProfileId: string, confirmClearData: boolean) =>
+    invoke<AiModelProfile[]>('switch_ai_model', { targetProfileId, confirmClearData }),
+  startFaceScan: (scope: 'folder' | 'all', folderId?: number | null) =>
+    invoke<void>('start_face_scan', { scope, folderId: folderId ?? null }),
+  pauseFaceScan: () => invoke<void>('pause_face_scan'),
+  resumeFaceScan: () => invoke<void>('resume_face_scan'),
+  cancelFaceScan: () => invoke<void>('cancel_face_scan'),
+  notifyUserBrowsingActivity: () => invoke<void>('notify_user_browsing_activity'),
+  resetFaceData: (scope: 'all' | 'errors_only' = 'all') =>
+    invoke<number>('reset_face_data', { scope }),
+  getFaceScanStatus: () => invoke<FaceScanCounts>('get_face_scan_status'),
+  getMediaFaces: (mediaId: number) => invoke<BackendMediaFace[]>('get_media_faces', { mediaId }),
+  getStorageOverview: () => invoke<StorageOverview>('get_storage_overview'),
+  setAiModelsDir: (path: string | null, migrateExisting = false) =>
+    invoke<StorageOverview>('set_ai_models_dir', { path, migrateExisting }),
+  onModelDownloadProgress: (
+    handler: (payload: ModelDownloadProgress) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ModelDownloadProgress>('bicasa://ai-model-download', (ev) => handler(ev.payload)),
+  onFaceScanProgress: (handler: (payload: FaceScanProgress) => void): Promise<UnlistenFn> =>
+    listen<FaceScanProgress>('bicasa://face-scan-progress', (ev) => handler(ev.payload)),
 }

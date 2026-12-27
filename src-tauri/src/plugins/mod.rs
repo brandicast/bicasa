@@ -1,7 +1,7 @@
 pub mod crop;
 pub mod external;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use image::DynamicImage;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -130,7 +130,11 @@ pub fn set_plugin_executable_path(
     Ok(())
 }
 
-pub fn load_plugin_manifests(conn: &Connection) -> Vec<PluginManifestDto> {
+pub fn load_plugin_manifests(
+    conn: &Connection,
+    models_dir: Option<&Path>,
+    active_model_profile: &str,
+) -> Vec<PluginManifestDto> {
     let mut manifests = Vec::new();
 
     // 1. HEIC/HEIF Decoder
@@ -295,20 +299,51 @@ pub fn load_plugin_manifests(conn: &Connection) -> Vec<PluginManifestDto> {
         install_hint: None,
         executable_path: None,
     });
+    let (faces_installed, faces_health_status, faces_health_detail) = match models_dir {
+        Some(dir) => {
+            let active_ok = !active_model_profile.is_empty()
+                && crate::ai::models::verify_installed_model(dir, active_model_profile).is_ok();
+            if active_ok {
+                (
+                    true,
+                    "healthy".to_string(),
+                    Some(format!("已安裝作用中模型：{}", active_model_profile)),
+                )
+            } else if let Some(found) = crate::ai::models::first_installed_profile_id(dir) {
+                (
+                    true,
+                    "disabled".to_string(),
+                    Some(format!("已偵測模型 {}，請於「設定 → AI 與硬體」設為使用中", found)),
+                )
+            } else {
+                (
+                    false,
+                    "missing".to_string(),
+                    Some("尚未下載人臉辨識模型，請前往「設定 → AI 與硬體」下載或匯入".to_string()),
+                )
+            }
+        }
+        None => (
+            false,
+            "missing".to_string(),
+            Some("尚未下載人臉辨識模型".to_string()),
+        ),
+    };
+    let faces_enabled = faces_installed && faces_health_status == "healthy";
     manifests.push(PluginManifestDto {
         id: "search-faces".to_string(),
         name: "Faces-book 人臉搜尋".to_string(),
-        version: "0.3.0-plan".to_string(),
+        version: "0.3.0".to_string(),
         category: "search".to_string(),
-        description: "SCRFD + ArcFace ONNX（AMD DirectML 自動降級 CPU），支援多選人物交集 (AND) 與聯集 (OR) 篩選。".to_string(),
-        enabled: false,
-        installed: false,
+        description: "SCRFD + ArcFace ONNX（DirectML 自動降級 CPU），支援背景人臉偵測與 512 維特徵提取（Phase 3B 開放自動分群與多選篩選）。".to_string(),
+        enabled: faces_enabled,
+        installed: faces_installed,
         built_in: false,
-        phase_label: Some("Phase 3".to_string()),
-        capabilities: vec!["人臉分群".into(), "交集/聯集篩選".into(), "DirectML/CPU".into()],
-        health_status: "planned".to_string(),
-        health_detail: None,
-        install_hint: None,
+        phase_label: Some("Phase 3A".to_string()),
+        capabilities: vec!["SCRFD 偵測".into(), "ArcFace 512D".into(), "DirectML / CPU".into()],
+        health_status: faces_health_status,
+        health_detail: faces_health_detail,
+        install_hint: Some("前往「設定 → AI 與硬體」下載 buffalo_l 或 buffalo_sc 模型。".to_string()),
         executable_path: None,
     });
     manifests.push(PluginManifestDto {
@@ -345,7 +380,7 @@ mod tests {
         assert!(is_plugin_enabled(&conn, "editor-crop"));
         set_plugin_enabled(&conn, "editor-crop", false).unwrap();
         assert!(!is_plugin_enabled(&conn, "editor-crop"));
-        let manifests = load_plugin_manifests(&conn);
+        let manifests = load_plugin_manifests(&conn, None, "");
         let crop_m = manifests.iter().find(|p| p.id == "editor-crop").unwrap();
         assert!(!crop_m.enabled);
         assert_eq!(crop_m.health_status, "disabled");
@@ -353,7 +388,7 @@ mod tests {
         // Re-enable
         set_plugin_enabled(&conn, "editor-crop", true).unwrap();
         assert!(is_plugin_enabled(&conn, "editor-crop"));
-        let manifests = load_plugin_manifests(&conn);
+        let manifests = load_plugin_manifests(&conn, None, "");
         let crop_m = manifests.iter().find(|p| p.id == "editor-crop").unwrap();
         assert!(crop_m.enabled);
         assert_eq!(crop_m.health_status, "healthy");

@@ -274,21 +274,29 @@ export function MetadataInspector() {
                 </div>
                 <div className="space-y-1.5">
                   {item.faces.map((face) => {
-                    const person = persons.find((p) => p.id === face.personId)
-                    if (!person) return null
-                    const isEditing = editingPersonId === person.id
+                    const person = face.personId
+                      ? persons.find((p) => p.id === face.personId)
+                      : undefined
+                    const isEditing = person ? editingPersonId === person.id : false
+                    const avatarSrc = person?.coverAvatarUrl ?? face.thumbUrl
                     return (
                       <div
                         key={face.id}
                         className="flex items-center gap-2.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2"
                       >
-                        <img
-                          src={person.coverAvatarUrl}
-                          alt={person.name}
-                          className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
-                        />
+                        {avatarSrc ? (
+                          <img
+                            src={avatarSrc}
+                            alt={person?.name ?? '未分類人臉'}
+                            className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
+                          />
+                        ) : (
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)] ring-1 ring-[var(--border-subtle)]">
+                            臉
+                          </div>
+                        )}
                         <div className="min-w-0 flex-1">
-                          {isEditing ? (
+                          {person && isEditing ? (
                             <form
                               onSubmit={(e) => {
                                 e.preventDefault()
@@ -312,7 +320,7 @@ export function MetadataInspector() {
                                 <Check className="h-3 w-3" />
                               </button>
                             </form>
-                          ) : (
+                          ) : person ? (
                             <>
                               <button
                                 type="button"
@@ -325,9 +333,18 @@ export function MetadataInspector() {
                                 信心度 {Math.round(face.confidence * 100)}%
                               </span>
                             </>
+                          ) : (
+                            <>
+                              <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                                未分類人臉
+                              </div>
+                              <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
+                                信心度 {Math.round(face.confidence * 100)}%
+                              </span>
+                            </>
                           )}
                         </div>
-                        {!isEditing && (
+                        {person && !isEditing && (
                           <button
                             type="button"
                             onClick={() => {

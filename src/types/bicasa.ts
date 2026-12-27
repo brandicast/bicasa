@@ -4,7 +4,7 @@ export type SortOption = 'date-desc' | 'date-asc' | 'name-asc' | 'size-desc'
 
 export type ActiveView = 'all' | 'favorites' | 'people' | 'folder' | 'person-detail'
 
-export type SettingsTab = 'general' | 'plugins' | 'ai' | 'appearance'
+export type SettingsTab = 'general' | 'storage' | 'plugins' | 'ai' | 'appearance'
 
 export type HardwareMode = 'directml' | 'cpu'
 
@@ -59,9 +59,11 @@ export interface FaceBbox {
 
 export interface FaceDetection {
   id: string
-  personId: string
+  personId: string | null
   bbox: FaceBbox
   confidence: number
+  thumbUrl?: string
+  modelProfile?: string | null
 }
 
 export interface Person {
@@ -138,4 +140,96 @@ export interface ToastMessage {
   id: string
   message: string
   tone: 'info' | 'success' | 'error'
+}
+
+export interface AiProviderStatus {
+  configuredMode: HardwareMode
+  activeProvider: 'directml' | 'cpu' | 'unavailable'
+  deviceName: string | null
+  fallbackReason: string | null
+  cpuThreadLimit: number
+  pauseOnBrowse: boolean
+}
+
+export interface AiModelProfile {
+  id: string
+  name: string
+  description: string
+  recommended: boolean
+  downloadUrl: string
+  downloadSizeMb: number
+  diskSizeMb: number
+  detFilename: string
+  recFilename: string
+  installed: boolean
+  active: boolean
+  diskBytes: number
+  installedAt: string | null
+  sha256Map: Record<string, string> | null
+}
+
+export interface ModelDownloadProgress {
+  profileId: string
+  downloadedBytes: number
+  totalBytes: number
+  stage: 'downloading' | 'extracting' | 'verifying' | 'done' | 'error' | 'cancelled'
+  error: string | null
+}
+
+export interface FaceScanProgress {
+  running: boolean
+  paused: boolean
+  yielding: boolean
+  processed: number
+  total: number
+  facesFound: number
+  currentFilename: string
+  activeProvider: string
+  error: string | null
+}
+
+export interface FaceScanCounts {
+  totalImages: number
+  scannedImages: number
+  pendingImages: number
+  errorImages: number
+  totalFaces: number
+}
+
+export interface StorageOverview {
+  thumbCache: {
+    cacheDir: string
+    defaultCacheDir: string
+    isCustom: boolean
+    fileCount: number
+    totalBytes: number
+    limitGb: number
+  }
+  faceThumbs: {
+    dir: string
+    fileCount: number
+    totalBytes: number
+    totalFaces: number
+    scannedImages: number
+    pendingImages: number
+    errorImages: number
+  }
+  aiModels: {
+    dir: string
+    defaultDir: string
+    isCustom: boolean
+    totalBytes: number
+    activeProfile: string
+    profiles: Array<{
+      id: string
+      name: string
+      installed: boolean
+      active: boolean
+      diskBytes: number
+    }>
+  }
+  database: {
+    path: string
+    totalBytes: number
+  }
 }

@@ -221,6 +221,48 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
             return;
         }
         let kind = parts[0];
+
+        // Independent face thumbnail cache route: `bicasa://face/{face_id}`
+        if kind == "face" {
+            let id_str = parts[1];
+            if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+                responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid face id"));
+                return;
+            }
+            let Ok(face_id) = id_str.parse::<u64>() else {
+                responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid face id"));
+                return;
+            };
+            if face_id == 0 {
+                responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid face id"));
+                return;
+            }
+            let prefix = format!("{:02x}", face_id % 256);
+            let fp = state
+                .face_thumbs_dir
+                .join(prefix)
+                .join(format!("{}.webp", face_id));
+            match tokio::fs::read(&fp).await {
+                Ok(bytes) => {
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/webp")
+                        .header(header::CACHE_CONTROL, "public, max-age=86400")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .body(bytes)
+                        .unwrap();
+                    responder.respond(resp);
+                }
+                Err(_) => {
+                    responder.respond(error_response(
+                        StatusCode::NOT_FOUND,
+                        "Face thumbnail not found",
+                    ));
+                }
+            }
+            return;
+        }
+
         let Ok(media_id) = parts[1].parse::<i64>() else {
             responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid media id"));
             return;

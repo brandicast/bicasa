@@ -160,7 +160,7 @@ fn thumb_path(cache_dir: &Path, hash: &str, size: u32, recipe_tag: Option<&str>)
     }
 }
 
-fn preview_path(cache_dir: &Path, hash: &str, recipe_tag: Option<&str>) -> PathBuf {
+pub fn preview_path(cache_dir: &Path, hash: &str, recipe_tag: Option<&str>) -> PathBuf {
     let prefix = &hash[0..2];
     match recipe_tag {
         Some(rt) => cache_dir
@@ -182,7 +182,7 @@ fn video_cache_path(cache_dir: &Path, hash: &str) -> PathBuf {
         .join(format!("{}_stream.mp4", hash))
 }
 
-fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
+pub fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     match orientation {
         2 => img.fliph(),
         3 => img.rotate180(),
@@ -993,7 +993,7 @@ pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn is_windows_system_dir(target_norm: &Path) -> bool {
+pub(crate) fn is_windows_system_dir(target_norm: &Path) -> bool {
     for env_key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
@@ -1481,6 +1481,39 @@ mod tests {
         assert!(user_preview_file.exists(), "clear must preserve non-Bicasa file in previews/");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_and_prune_never_touch_sibling_face_thumbs() {
+        let base = std::env::temp_dir().join(format!(
+            "bicasa_face_isolation_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cache = base.join("cache");
+        let face_dir = base.join("face_thumbs").join("01");
+        fs::create_dir_all(cache.join("thumbs").join("aa")).unwrap();
+        fs::create_dir_all(cache.join("previews").join("bb")).unwrap();
+        fs::write(cache.join(CACHE_MARKER_FILE), b"bicasa-cache-v1\n").unwrap();
+        fs::create_dir_all(&face_dir).unwrap();
+
+        let thumb_file = cache.join("thumbs").join("aa").join(fake_thumb_name(1, 384));
+        write_sized_file(&thumb_file, 400, 3_600);
+        let face_thumb = face_dir.join("1.webp");
+        write_sized_file(&face_thumb, 400, 10_000);
+
+        let prune_res = prune_cache_dir(&cache, 100);
+        assert_eq!(prune_res.deleted_files, 1);
+        assert!(!thumb_file.exists());
+        assert!(face_thumb.exists(), "prune_cache_dir must never delete face_thumbs");
+
+        write_sized_file(&thumb_file, 400, 3_600);
+        let freed = clear_cache_dir(&cache);
+        assert_eq!(freed, 400);
+        assert!(!thumb_file.exists());
+        assert!(face_thumb.exists(), "clear_cache_dir must never delete face_thumbs");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(target_os = "windows")]

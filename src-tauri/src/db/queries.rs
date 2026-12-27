@@ -227,7 +227,24 @@ pub fn list_library_roots(conn: &Connection) -> Result<Vec<LibraryRootDto>, Stri
     Ok(out)
 }
 
-pub fn remove_library_root(conn: &Connection, root_id: i64) -> Result<(), String> {
+pub fn remove_library_root(conn: &Connection, root_id: i64) -> Result<Vec<String>, String> {
+    // Collect face thumbnail relative paths before ON DELETE CASCADE removes `faces` rows
+    let mut face_stmt = conn
+        .prepare(
+            "SELECT f.thumb_path
+             FROM faces f
+             JOIN media_items m ON m.id = f.media_id
+             JOIN folders d ON d.id = m.folder_id
+             WHERE d.root_id = ?1 AND f.thumb_path IS NOT NULL AND f.thumb_path != ''",
+        )
+        .map_err(|e| format!("Failed to query face thumbs for root: {}", e))?;
+    let orphan_thumbs: Vec<String> = face_stmt
+        .query_map(params![root_id], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("Failed to iterate face thumbs for root: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(face_stmt);
+
     // Delete associated FTS rows first
     conn.execute(
         "DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
@@ -239,7 +256,7 @@ pub fn remove_library_root(conn: &Connection, root_id: i64) -> Result<(), String
 
     conn.execute("DELETE FROM library_roots WHERE id = ?1", params![root_id])
         .map_err(|e| format!("Failed to delete library_root: {}", e))?;
-    Ok(())
+    Ok(orphan_thumbs)
 }
 
 pub fn get_all_folder_counts(conn: &Connection) -> Result<Vec<FolderCountDto>, String> {
@@ -701,6 +718,222 @@ pub fn search_media_fts(
     iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceBboxDto {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFaceDto {
+    pub id: i64,
+    pub media_id: i64,
+    pub person_id: Option<i64>,
+    pub bbox: FaceBboxDto,
+    pub confidence: f32,
+    pub thumb_path: Option<String>,
+    pub model_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceScanCountsDto {
+    pub total_images: i64,
+    pub scanned_images: i64,
+    pub pending_images: i64,
+    pub error_images: i64,
+    pub total_faces: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FaceScanTarget {
+    pub id: i64,
+    pub full_path: String,
+    pub filename: String,
+    pub ext: String,
+    pub mtime: i64,
+    pub size: i64,
+}
+
+pub fn list_media_faces(conn: &Connection, media_id: i64) -> Result<Vec<MediaFaceDto>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, media_id, person_id, bbox_json, confidence, thumb_path, model_profile
+             FROM faces
+             WHERE media_id = ?1 AND is_ignored = 0
+             ORDER BY confidence DESC, id ASC",
+        )
+        .map_err(|e| format!("Failed to prepare list_media_faces: {}", e))?;
+
+    let iter = stmt
+        .query_map(params![media_id], |row| {
+            let bbox_json: String = row.get(3)?;
+            let bbox = serde_json::from_str::<FaceBboxDto>(&bbox_json).unwrap_or(FaceBboxDto {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            });
+            Ok(MediaFaceDto {
+                id: row.get(0)?,
+                media_id: row.get(1)?,
+                person_id: row.get(2)?,
+                bbox,
+                confidence: row.get(4)?,
+                thumb_path: row.get(5)?,
+                model_profile: row.get(6)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query list_media_faces: {}", e))?;
+
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn get_face_scan_counts(conn: &Connection) -> Result<FaceScanCountsDto, String> {
+    let (total_images, scanned_images, pending_images, error_images): (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN face_scan_status IN (1, 2) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN face_scan_status = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN face_scan_status = 3 THEN 1 ELSE 0 END), 0)
+             FROM media_items
+             WHERE media_type = 'image'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| format!("Failed to count face scan statuses: {}", e))?;
+
+    let total_faces: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM faces WHERE is_ignored = 0",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("Failed to count faces: {}", e))?;
+
+    Ok(FaceScanCountsDto {
+        total_images,
+        scanned_images,
+        pending_images,
+        error_images,
+        total_faces,
+    })
+}
+
+pub fn list_pending_face_scan_items(
+    conn: &Connection,
+    scope: &str,
+    folder_id: Option<i64>,
+) -> Result<Vec<FaceScanTarget>, String> {
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<FaceScanTarget> {
+        Ok(FaceScanTarget {
+            id: row.get(0)?,
+            full_path: row.get(1)?,
+            filename: row.get(2)?,
+            ext: row.get(3)?,
+            mtime: row.get(4)?,
+            size: row.get(5)?,
+        })
+    };
+
+    if scope == "folder" {
+        let fid = folder_id.ok_or_else(|| "folder_id is required for folder face scan".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "WITH RECURSIVE sub(id) AS (
+                    SELECT id FROM folders WHERE id = ?1
+                    UNION ALL
+                    SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                 )
+                 SELECT m.id, m.full_path, m.filename, m.ext, m.mtime, m.size
+                 FROM media_items m
+                 WHERE m.media_type = 'image'
+                   AND m.face_scan_status = 0
+                   AND m.folder_id IN (SELECT id FROM sub)
+                 ORDER BY m.id ASC",
+            )
+            .map_err(|e| format!("Failed to prepare folder face scan queue: {}", e))?;
+        let iter = stmt
+            .query_map(params![fid], map_row)
+            .map_err(|e| format!("Failed to query folder face scan queue: {}", e))?;
+        return iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, full_path, filename, ext, mtime, size
+             FROM media_items
+             WHERE media_type = 'image' AND face_scan_status = 0
+             ORDER BY id ASC",
+        )
+        .map_err(|e| format!("Failed to prepare all face scan queue: {}", e))?;
+    let iter = stmt
+        .query_map([], map_row)
+        .map_err(|e| format!("Failed to query all face scan queue: {}", e))?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn has_faces_from_other_model(conn: &Connection, target_profile: &str) -> Result<bool, String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM faces WHERE COALESCE(model_profile, '') != ?1)",
+            params![target_profile],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("Failed to check existing face model profile: {}", e))?;
+    Ok(exists != 0)
+}
+
+/// Atomically clears all faces, persons, and resets `media_items.face_scan_status = 0`.
+/// Optionally updates `ai_active_model_profile` in the same transaction when switching models.
+pub fn clear_all_face_data_tx(
+    conn: &Connection,
+    new_active_model_profile: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("Failed to begin clear face data transaction: {}", e))?;
+    let res = (|| -> Result<(), rusqlite::Error> {
+        conn.execute("DELETE FROM faces", [])?;
+        conn.execute("DELETE FROM persons", [])?;
+        conn.execute("UPDATE media_items SET face_scan_status = 0", [])?;
+        if let Some(profile) = new_active_model_profile {
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_active_model_profile', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![profile, now],
+            )?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit clear face data transaction: {}", e))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(format!("Failed to clear face data: {}", e))
+        }
+    }
+}
+
+pub fn reset_error_face_scans(conn: &Connection) -> Result<u64, String> {
+    let changed = conn
+        .execute(
+            "UPDATE media_items SET face_scan_status = 0 WHERE face_scan_status = 3",
+            [],
+        )
+        .map_err(|e| format!("Failed to reset error face scans: {}", e))?;
+    Ok(changed as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,7 +953,68 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 1);
+        assert_eq!(ver, 2);
+    }
+
+    #[test]
+    fn migration_v1_to_v2_preserves_existing_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE library_roots (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, label TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+            CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, root_id INTEGER NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE, parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, name TEXT NOT NULL, full_path TEXT NOT NULL UNIQUE, has_subfolders INTEGER NOT NULL DEFAULT 0, last_scanned_at TEXT);
+            CREATE TABLE media_items (id INTEGER PRIMARY KEY AUTOINCREMENT, folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE, full_path TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, ext TEXT NOT NULL, media_type TEXT NOT NULL, decoder_plugin_id TEXT, size INTEGER NOT NULL, mtime INTEGER NOT NULL, width INTEGER, height INTEGER, duration_ms INTEGER, taken_at TEXT, exif_json TEXT, is_favorite INTEGER NOT NULL DEFAULT 0, rating INTEGER NOT NULL DEFAULT 0, face_scan_status INTEGER NOT NULL DEFAULT 0, semantic_scan_status INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+            CREATE VIRTUAL TABLE media_fts USING fts5(media_id UNINDEXED, filename, folder_path, camera_model, tags_text, ai_caption, tokenize='unicode61');
+            CREATE TABLE persons (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, cover_face_id INTEGER, is_hidden INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+            CREATE TABLE faces (id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE, person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL, bbox_json TEXT NOT NULL, confidence REAL NOT NULL, embedding BLOB, thumb_path TEXT);
+            CREATE TABLE edit_recipes (id INTEGER PRIMARY KEY AUTOINCREMENT, media_id INTEGER NOT NULL UNIQUE REFERENCES media_items(id) ON DELETE CASCADE, steps_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE plugin_configs (plugin_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, config_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL);
+            PRAGMA user_version = 1;
+            ",
+        ).unwrap();
+
+        conn.execute("INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Photos', 'Photos', '2026-01-01')", []).unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Photos', 'C:\\\\Photos')", params![rid]).unwrap();
+        let fid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at, face_scan_status) VALUES (?1, 'C:\\\\Photos\\\\a.jpg', 'a.jpg', '.jpg', 'image', 100, 100, '2026-01-01', 1)", params![fid]).unwrap();
+        let mid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO persons (name, created_at) VALUES ('Alice', '2026-01-01')", []).unwrap();
+        let pid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO faces (media_id, person_id, bbox_json, confidence, thumb_path) VALUES (?1, ?2, '{\"x\":0.1,\"y\":0.2,\"w\":0.3,\"h\":0.4}', 0.92, '01/1.webp')", params![mid, pid]).unwrap();
+
+        schema::run_migrations(&conn).unwrap();
+        // Idempotent second run must not fail
+        schema::run_migrations(&conn).unwrap();
+
+        let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 2);
+
+        let (person_name, is_unnamed, centroid): (String, i64, Option<Vec<u8>>) = conn
+            .query_row("SELECT name, is_unnamed, centroid FROM persons WHERE id = ?1", params![pid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(person_name, "Alice");
+        assert_eq!(is_unnamed, 1);
+        assert!(centroid.is_none());
+
+        let (conf, is_manual, is_ignored, model_profile): (f64, i64, i64, Option<String>) = conn
+            .query_row("SELECT confidence, is_manual, is_ignored, model_profile FROM faces WHERE media_id = ?1", params![mid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert!((conf - 0.92).abs() < 1e-6);
+        assert_eq!(is_manual, 0);
+        assert_eq!(is_ignored, 0);
+        assert!(model_profile.is_none());
+
+        let idx_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_faces_ignored'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(idx_count, 1);
     }
 
     #[test]

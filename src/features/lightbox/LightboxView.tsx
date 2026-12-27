@@ -33,6 +33,8 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const plugins = useBicasaStore((s) => s.plugins)
   const openWithExternalApp = useBicasaStore((s) => s.openWithExternalApp)
+  const pauseAiOnBrowse = useBicasaStore((s) => s.pauseAiOnBrowse)
+  const lastBrowseNotifyRef = useRef(0)
   const ffmpegEnabled = Boolean(plugins.find((p) => p.id === 'decoder-ffmpeg')?.enabled)
   const isLegacyExt = isLegacyVideoExt(item.ext)
 
@@ -175,7 +177,16 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
                 : '內建播放器無法解碼此影片格式或轉碼失敗。',
             )
           }}
-          onTimeUpdate={(e) => setElapsedSec(e.currentTarget.currentTime)}
+          onTimeUpdate={(e) => {
+            setElapsedSec(e.currentTarget.currentTime)
+            if (pauseAiOnBrowse && !e.currentTarget.paused) {
+              const now = Date.now()
+              if (now - lastBrowseNotifyRef.current >= 500) {
+                lastBrowseNotifyRef.current = now
+                void backend.notifyUserBrowsingActivity().catch(() => {})
+              }
+            }
+          }}
           className={cn(
             'block max-h-[calc(100vh-200px)] max-w-full w-auto h-auto object-contain cursor-pointer',
             loadError && 'hidden',
@@ -645,9 +656,13 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
               {showFaceOverlay && !isEdited && item.faces.length > 0 && (
                 <div className="pointer-events-none absolute inset-0">
                   {item.faces.map((face) => {
-                    const person = persons.find((p) => p.id === face.personId)
-                    if (!person) return null
+                    const person = face.personId
+                      ? persons.find((p) => p.id === face.personId)
+                      : undefined
                     const isOpen = activeFacePopoverId === face.id
+                    const label = person
+                      ? person.name
+                      : `未分類人臉 · ${Math.round(face.confidence * 100)}%`
                     return (
                       <div
                         key={face.id}
@@ -667,23 +682,23 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                               setActiveFacePopoverId(null)
                             } else {
                               setActiveFacePopoverId(face.id)
-                              setFaceNameDraft(person.isUnnamed ? '' : person.name)
+                              setFaceNameDraft(person && !person.isUnnamed ? person.name : '')
                             }
                           }}
                           className={cn(
                             'group/face relative h-full w-full rounded-[6px] border transition-colors cursor-pointer',
                             isOpen
                               ? 'border-[var(--accent)] bg-[var(--accent)]/10 shadow-[0_0_0_1px_rgba(59,130,246,0.6)]'
-                              : 'border-white/45 bg-transparent hover:border-[var(--accent)] hover:bg-[var(--accent)]/8',
+                              : 'border-white/55 bg-transparent hover:border-[var(--accent)] hover:bg-[var(--accent)]/10',
                           )}
-                          aria-label={`人物：${person.name}`}
+                          aria-label={label}
                         >
                           <span className="absolute -bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-[4px] border border-white/15 bg-[#141418]/90 px-1.5 py-0.5 text-[11px] font-medium text-white shadow-md backdrop-blur-md">
-                            {person.name}
+                            {label}
                           </span>
                         </button>
 
-                        {isOpen && (
+                        {isOpen && person && (
                           <div
                             onClick={(e) => e.stopPropagation()}
                             className="absolute left-1/2 top-[calc(100%+28px)] z-30 w-48 -translate-x-1/2 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-2.5 shadow-2xl backdrop-blur-md"
@@ -720,6 +735,32 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                             >
                               查看「{person.name}」所有照片
                             </button>
+                          </div>
+                        )}
+
+                        {isOpen && !person && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute left-1/2 top-[calc(100%+28px)] z-30 flex w-48 -translate-x-1/2 items-center gap-2.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-2.5 shadow-2xl backdrop-blur-md"
+                          >
+                            {face.thumbUrl && (
+                              <img
+                                src={face.thumbUrl}
+                                alt="未分類人臉"
+                                className="h-10 w-10 shrink-0 rounded-full object-cover ring-1 ring-white/15"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                                未分類人臉
+                              </div>
+                              <div className="tabular-nums text-[10px] text-[var(--text-muted)]">
+                                信心值 {Math.round(face.confidence * 100)}%
+                              </div>
+                              <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                                自動分群與命名將於 Phase 3B 開放
+                              </div>
+                            </div>
                           </div>
                         )}
                       </div>

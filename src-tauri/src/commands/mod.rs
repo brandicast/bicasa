@@ -7,9 +7,10 @@ use arboard::{Clipboard, ImageData};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
+use crate::ai::{models, pipeline, runtime, worker};
 use crate::db::queries::{
-    self, FolderAncestorDto, FolderCountDto, FolderDto, LibraryRootDto, LibraryStatsDto,
-    MediaItemDto,
+    self, FaceScanCountsDto, FolderAncestorDto, FolderCountDto, FolderDto, LibraryRootDto,
+    LibraryStatsDto, MediaFaceDto, MediaItemDto,
 };
 use crate::media::{scanner, thumbs};
 use crate::plugins::{self, crop, PluginManifestDto};
@@ -37,7 +38,7 @@ pub fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
     RuntimeInfo {
         app_version: env!("CARGO_PKG_VERSION"),
         platform: std::env::consts::OS,
-        mode: "phase-2-plugins-core",
+        mode: "phase-3a-ai-faces",
         db_path: state.db_path.to_string_lossy().to_string(),
         cache_dir: state.current_cache_dir().to_string_lossy().to_string(),
     }
@@ -70,8 +71,14 @@ pub fn add_library_root(
 
 #[tauri::command]
 pub fn remove_library_root(root_id: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::remove_library_root(&conn, root_id)
+    let orphan_thumbs = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::remove_library_root(&conn, root_id)?
+    };
+    if !orphan_thumbs.is_empty() {
+        pipeline::delete_orphan_face_thumbs(&state.face_thumbs_dir, &orphan_thumbs);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -293,10 +300,14 @@ pub async fn set_cache_dir(
     // Always validate roots, system dirs, marker & nested paths BEFORE creating any subdirectories on disk
     let library_root_paths: Vec<String> = {
         let conn = state.open_read_conn()?;
-        queries::list_library_roots(&conn)?
+        let mut paths: Vec<String> = queries::list_library_roots(&conn)?
             .into_iter()
             .map(|r| r.path)
-            .collect()
+            .collect();
+        paths.push(state.current_models_dir().to_string_lossy().to_string());
+        paths.push(state.default_models_dir.to_string_lossy().to_string());
+        paths.push(state.face_thumbs_dir.to_string_lossy().to_string());
+        paths
     };
     thumbs::validate_custom_cache_dir(&old_dir, &target, &library_root_paths)?;
     ensure_cache_subdirs(&target)?;
@@ -457,7 +468,13 @@ pub async fn start_file_drag(
 #[tauri::command]
 pub fn get_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginManifestDto>, String> {
     let conn = state.open_read_conn()?;
-    Ok(plugins::load_plugin_manifests(&conn))
+    let active = state.current_active_model_profile();
+    let models_dir = state.current_models_dir();
+    Ok(plugins::load_plugin_manifests(
+        &conn,
+        Some(&models_dir),
+        &active,
+    ))
 }
 
 #[tauri::command]
@@ -468,7 +485,13 @@ pub fn toggle_plugin(
     let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     let next = !plugins::is_plugin_enabled(&conn, &plugin_id);
     plugins::set_plugin_enabled(&conn, &plugin_id, next)?;
-    Ok(plugins::load_plugin_manifests(&conn))
+    let active = state.current_active_model_profile();
+    let models_dir = state.current_models_dir();
+    Ok(plugins::load_plugin_manifests(
+        &conn,
+        Some(&models_dir),
+        &active,
+    ))
 }
 
 #[tauri::command]
@@ -479,7 +502,378 @@ pub fn set_plugin_executable(
 ) -> Result<Vec<PluginManifestDto>, String> {
     let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     plugins::set_plugin_executable_path(&conn, &plugin_id, executable_path)?;
-    Ok(plugins::load_plugin_manifests(&conn))
+    let active = state.current_active_model_profile();
+    let models_dir = state.current_models_dir();
+    Ok(plugins::load_plugin_manifests(
+        &conn,
+        Some(&models_dir),
+        &active,
+    ))
+}
+
+// ============================================================================
+// Phase 3A: AI Runtime, Model Management, Face Scan & Storage Overview
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceThumbsStorageDto {
+    pub dir: String,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub total_faces: i64,
+    pub scanned_images: i64,
+    pub pending_images: i64,
+    pub error_images: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelStorageEntryDto {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub active: bool,
+    pub disk_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelsStorageDto {
+    pub dir: String,
+    pub default_dir: String,
+    pub is_custom: bool,
+    pub total_bytes: u64,
+    pub active_profile: String,
+    pub profiles: Vec<AiModelStorageEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseStorageDto {
+    pub path: String,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageOverviewDto {
+    pub thumb_cache: thumbs::CacheStats,
+    pub face_thumbs: FaceThumbsStorageDto,
+    pub ai_models: AiModelsStorageDto,
+    pub database: DatabaseStorageDto,
+}
+
+#[tauri::command]
+pub async fn get_ai_runtime_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<runtime::AiProviderStatus, String> {
+    if let Ok(cached) = state.cached_ai_status.lock() {
+        if let Some(status) = cached.clone() {
+            return Ok(status);
+        }
+    }
+    let mode = state.current_ai_hardware_mode();
+    let threads = state.ai_cpu_threads.load(Ordering::SeqCst).clamp(1, 8);
+    let pause = state.ai_pause_on_browse.load(Ordering::SeqCst);
+    let status = tokio::task::spawn_blocking(move || runtime::probe_runtime(&mode, threads, pause))
+        .await
+        .map_err(|e| format!("AI 硬體探針執行失敗：{}", e))?;
+    if let Ok(mut cached) = state.cached_ai_status.lock() {
+        *cached = Some(status.clone());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn set_ai_settings(
+    hardware_mode: String,
+    cpu_thread_limit: u32,
+    pause_on_browse: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<runtime::AiProviderStatus, String> {
+    let norm_mode = runtime::normalize_hardware_mode(&hardware_mode).to_string();
+    let threads = cpu_thread_limit.clamp(1, 8);
+    {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::set_setting(&conn, "ai_hardware_mode", &norm_mode)?;
+        queries::set_setting(&conn, "ai_cpu_threads", &threads.to_string())?;
+        queries::set_setting(
+            &conn,
+            "ai_pause_on_browse",
+            if pause_on_browse { "1" } else { "0" },
+        )?;
+    }
+    if let Ok(mut guard) = state.ai_hardware_mode.write() {
+        *guard = norm_mode.clone();
+    }
+    state.ai_cpu_threads.store(threads, Ordering::SeqCst);
+    state.ai_pause_on_browse.store(pause_on_browse, Ordering::SeqCst);
+    if let Ok(mut cached) = state.cached_ai_status.lock() {
+        *cached = None;
+    }
+
+    let status = tokio::task::spawn_blocking(move || {
+        runtime::probe_runtime(&norm_mode, threads, pause_on_browse)
+    })
+    .await
+    .map_err(|e| format!("AI 硬體探針執行失敗：{}", e))?;
+    if let Ok(mut cached) = state.cached_ai_status.lock() {
+        *cached = Some(status.clone());
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn get_ai_models(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<models::AiModelProfileDto>, String> {
+    let active = state.current_active_model_profile();
+    Ok(models::list_model_profiles(&state.current_models_dir(), &active))
+}
+
+#[tauri::command]
+pub async fn download_ai_model(
+    profile_id: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    models::download_model_profile(app, state.inner().clone(), profile_id).await
+}
+
+#[tauri::command]
+pub fn cancel_ai_model_download(state: State<'_, Arc<AppState>>) {
+    state.model_download_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub async fn import_ai_model(
+    profile_id: String,
+    zip_path: Option<String>,
+    det_path: Option<String>,
+    rec_path: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<models::AiModelProfileDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        models::import_model_profile(
+            &st,
+            &profile_id,
+            zip_path.as_deref(),
+            det_path.as_deref(),
+            rec_path.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let active = state.current_active_model_profile();
+    Ok(models::list_model_profiles(&state.current_models_dir(), &active))
+}
+
+#[tauri::command]
+pub async fn remove_ai_model(
+    profile_id: String,
+    clear_face_data: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<models::AiModelProfileDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        models::remove_model_profile(&st, &profile_id, clear_face_data)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let active = state.current_active_model_profile();
+    Ok(models::list_model_profiles(&state.current_models_dir(), &active))
+}
+
+#[tauri::command]
+pub fn has_other_model_face_data(
+    target_profile_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let conn = state.open_read_conn()?;
+    queries::has_faces_from_other_model(&conn, &target_profile_id)
+}
+
+#[tauri::command]
+pub async fn switch_ai_model(
+    target_profile_id: String,
+    confirm_clear_data: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<models::AiModelProfileDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        models::switch_active_model_profile(&st, &target_profile_id, confirm_clear_data)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let active = state.current_active_model_profile();
+    Ok(models::list_model_profiles(&state.current_models_dir(), &active))
+}
+
+#[tauri::command]
+pub fn start_face_scan(
+    scope: String,
+    folder_id: Option<i64>,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    worker::spawn_face_scan(app, state.inner().clone(), scope, folder_id)
+}
+
+#[tauri::command]
+pub fn pause_face_scan(state: State<'_, Arc<AppState>>) {
+    state.face_scan_paused.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn resume_face_scan(state: State<'_, Arc<AppState>>) {
+    state.face_scan_paused.store(false, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn cancel_face_scan(state: State<'_, Arc<AppState>>) {
+    state.face_scan_cancel.store(true, Ordering::SeqCst);
+    state.face_scan_paused.store(false, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn notify_user_browsing_activity(state: State<'_, Arc<AppState>>) {
+    state
+        .last_browse_activity_ms
+        .store(worker::now_epoch_ms(), Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn reset_face_data(
+    scope: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<u64, String> {
+    let mode = scope.unwrap_or_else(|| "all".to_string());
+    if mode == "errors_only" {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        return queries::reset_error_face_scans(&conn);
+    }
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        st.stop_and_wait_face_scan(std::time::Duration::from_millis(1500));
+        {
+            let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            queries::clear_all_face_data_tx(&conn, None)?;
+        }
+        let freed = pipeline::clear_face_thumbs_dir(&st.face_thumbs_dir);
+        Ok(freed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn get_face_scan_status(state: State<'_, Arc<AppState>>) -> Result<FaceScanCountsDto, String> {
+    let conn = state.open_read_conn()?;
+    queries::get_face_scan_counts(&conn)
+}
+
+#[tauri::command]
+pub fn get_media_faces(
+    media_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<MediaFaceDto>, String> {
+    let conn = state.open_read_conn()?;
+    queries::list_media_faces(&conn, media_id)
+}
+
+#[tauri::command]
+pub async fn set_ai_models_dir(
+    path: Option<String>,
+    migrate_existing: Option<bool>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<StorageOverviewDto, String> {
+    let st = state.inner().clone();
+    let migrate = migrate_existing.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        models::set_models_dir(&st, path.as_deref(), migrate)
+    })
+    .await
+    .map_err(|e| format!("變更 AI 模型目錄失敗：{}", e))??;
+    get_storage_overview(state).await
+}
+
+#[tauri::command]
+pub async fn get_storage_overview(
+    state: State<'_, Arc<AppState>>,
+) -> Result<StorageOverviewDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<StorageOverviewDto, String> {
+        let current_cache = st.current_cache_dir();
+        let default_cache = st.default_cache_dir.clone();
+        let (cache_files, cache_bytes) = thumbs::compute_cache_stats(&current_cache);
+        let limit_gb = st.cache_limit_gb.load(Ordering::SeqCst).clamp(1, 256);
+
+        let (face_files, face_bytes) = pipeline::compute_dir_stats(&st.face_thumbs_dir);
+        let face_counts = {
+            let conn = st.open_read_conn()?;
+            queries::get_face_scan_counts(&conn)?
+        };
+
+        let active_profile = st.current_active_model_profile();
+        let current_models = st.current_models_dir();
+        let default_models = st.default_models_dir.clone();
+        let model_profiles = models::list_model_profiles(&current_models, &active_profile);
+        let models_total_bytes = models::dir_disk_bytes(&current_models);
+        let profile_entries = model_profiles
+            .into_iter()
+            .map(|p| AiModelStorageEntryDto {
+                id: p.id,
+                name: p.name,
+                installed: p.installed,
+                active: p.active,
+                disk_bytes: p.disk_bytes,
+            })
+            .collect();
+
+        let mut db_bytes = std::fs::metadata(&st.db_path).map(|m| m.len()).unwrap_or(0);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", st.db_path.to_string_lossy(), suffix));
+            if let Ok(m) = std::fs::metadata(&sidecar) {
+                db_bytes = db_bytes.saturating_add(m.len());
+            }
+        }
+
+        Ok(StorageOverviewDto {
+            thumb_cache: thumbs::CacheStats {
+                cache_dir: current_cache.to_string_lossy().to_string(),
+                default_cache_dir: default_cache.to_string_lossy().to_string(),
+                is_custom: current_cache != default_cache,
+                file_count: cache_files,
+                total_bytes: cache_bytes,
+                limit_gb,
+            },
+            face_thumbs: FaceThumbsStorageDto {
+                dir: st.face_thumbs_dir.to_string_lossy().to_string(),
+                file_count: face_files,
+                total_bytes: face_bytes,
+                total_faces: face_counts.total_faces,
+                scanned_images: face_counts.scanned_images,
+                pending_images: face_counts.pending_images,
+                error_images: face_counts.error_images,
+            },
+            ai_models: AiModelsStorageDto {
+                dir: current_models.to_string_lossy().to_string(),
+                default_dir: default_models.to_string_lossy().to_string(),
+                is_custom: current_models != default_models,
+                total_bytes: models_total_bytes,
+                active_profile,
+                profiles: profile_entries,
+            },
+            database: DatabaseStorageDto {
+                path: st.db_path.to_string_lossy().to_string(),
+                total_bytes: db_bytes,
+            },
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -2,17 +2,19 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use rusqlite::Connection;
 use tokio::sync::{oneshot, Notify};
 
+use crate::ai::runtime::{self, AiProviderStatus};
 use crate::db;
 
 const READ_POOL_MAX: usize = 8;
 pub const CACHE_MARKER_FILE: &str = ".bicasa-cache-dir";
+pub const MODELS_MARKER_FILE: &str = ".bicasa-models-dir";
 
 /// RAII wrapper around a pooled read-only SQLite connection.
 /// Automatically returns the connection to `pool` on drop.
@@ -155,6 +157,9 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub default_cache_dir: PathBuf,
     pub cache_dir: RwLock<PathBuf>,
+    pub default_models_dir: PathBuf,
+    pub models_dir: RwLock<PathBuf>,
+    pub face_thumbs_dir: PathBuf,
     pub db: Mutex<Connection>,
     pub thumb_gate: Arc<ThumbPriorityGate>,
     pub thumb_inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
@@ -172,6 +177,20 @@ pub struct AppState {
     pub cache_prune_running: Arc<AtomicBool>,
     pub shutdown_requested: Arc<AtomicBool>,
     pub read_pool: Arc<Mutex<Vec<Connection>>>,
+    // Phase 3A AI state
+    pub ai_hardware_mode: RwLock<String>,
+    pub ai_cpu_threads: AtomicU32,
+    pub ai_pause_on_browse: AtomicBool,
+    pub ai_active_model_profile: RwLock<String>,
+    pub model_download_cancel: Arc<AtomicBool>,
+    pub model_download_running: Arc<AtomicBool>,
+    pub face_scan_running: Arc<AtomicBool>,
+    pub face_scan_paused: Arc<AtomicBool>,
+    pub face_scan_cancel: Arc<AtomicBool>,
+    pub face_scan_done_mtx: Arc<Mutex<bool>>,
+    pub face_scan_done_cv: Arc<Condvar>,
+    pub last_browse_activity_ms: Arc<AtomicU64>,
+    pub cached_ai_status: Mutex<Option<AiProviderStatus>>,
 }
 
 impl AppState {
@@ -184,7 +203,17 @@ impl AppState {
 
         let db_path = base_dir.join("bicasa.db");
         let default_cache_dir = base_dir.join("cache");
+        let default_models_dir = base_dir.join("models");
+        let face_thumbs_dir = base_dir.join("face_thumbs");
         ensure_cache_subdirs(&default_cache_dir)?;
+        ensure_models_dir(&default_models_dir)?;
+        std::fs::create_dir_all(&face_thumbs_dir).map_err(|e| {
+            format!(
+                "Failed to create face thumbs dir {}: {}",
+                face_thumbs_dir.display(),
+                e
+            )
+        })?;
 
         let conn = db::open_connection(&db_path)?;
         db::schema::run_migrations(&conn)?;
@@ -204,6 +233,20 @@ impl AppState {
             default_cache_dir.clone()
         };
 
+        let configured_models = db::queries::get_setting(&conn, "ai_models_dir")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_models_dir.clone());
+
+        let active_models_dir = if ensure_models_dir(&configured_models).is_ok() {
+            configured_models
+        } else {
+            let _ = ensure_models_dir(&default_models_dir);
+            default_models_dir.clone()
+        };
+
         let gentle_enabled = db::queries::get_setting(&conn, "gentle_bg_index")
             .ok()
             .flatten()
@@ -216,10 +259,36 @@ impl AppState {
             .unwrap_or(8)
             .clamp(1, 256);
 
+        let default_threads = runtime::default_cpu_threads();
+        let ai_hardware_mode = db::queries::get_setting(&conn, "ai_hardware_mode")
+            .ok()
+            .flatten()
+            .map(|s| runtime::normalize_hardware_mode(&s).to_string())
+            .unwrap_or_else(|| "directml".to_string());
+        let ai_cpu_threads = db::queries::get_setting(&conn, "ai_cpu_threads")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_threads)
+            .clamp(1, 8);
+        let ai_pause_on_browse = db::queries::get_setting(&conn, "ai_pause_on_browse")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let ai_active_model_profile = db::queries::get_setting(&conn, "ai_active_model_profile")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
         Ok(Self {
             db_path,
             default_cache_dir,
             cache_dir: RwLock::new(active_cache_dir),
+            default_models_dir,
+            models_dir: RwLock::new(active_models_dir),
+            face_thumbs_dir,
             db: Mutex::new(conn),
             thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -237,6 +306,19 @@ impl AppState {
             cache_prune_running: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             read_pool: Arc::new(Mutex::new(Vec::new())),
+            ai_hardware_mode: RwLock::new(ai_hardware_mode),
+            ai_cpu_threads: AtomicU32::new(ai_cpu_threads),
+            ai_pause_on_browse: AtomicBool::new(ai_pause_on_browse),
+            ai_active_model_profile: RwLock::new(ai_active_model_profile),
+            model_download_cancel: Arc::new(AtomicBool::new(false)),
+            model_download_running: Arc::new(AtomicBool::new(false)),
+            face_scan_running: Arc::new(AtomicBool::new(false)),
+            face_scan_paused: Arc::new(AtomicBool::new(false)),
+            face_scan_cancel: Arc::new(AtomicBool::new(false)),
+            face_scan_done_mtx: Arc::new(Mutex::new(true)),
+            face_scan_done_cv: Arc::new(Condvar::new()),
+            last_browse_activity_ms: Arc::new(AtomicU64::new(0)),
+            cached_ai_status: Mutex::new(None),
         })
     }
 
@@ -246,13 +328,21 @@ impl AppState {
             .map_err(|e| format!("Failed to create test dir {}: {}", base_dir.display(), e))?;
         let db_path = base_dir.join("test.db");
         let default_cache_dir = base_dir.join("cache");
+        let default_models_dir = base_dir.join("models");
+        let face_thumbs_dir = base_dir.join("face_thumbs");
         ensure_cache_subdirs(&default_cache_dir)?;
+        ensure_models_dir(&default_models_dir)?;
+        std::fs::create_dir_all(&face_thumbs_dir)
+            .map_err(|e| format!("Failed to create test face_thumbs dir: {}", e))?;
         let conn = db::open_connection(&db_path)?;
         db::schema::run_migrations(&conn)?;
         Ok(Self {
             db_path,
             default_cache_dir: default_cache_dir.clone(),
             cache_dir: RwLock::new(default_cache_dir),
+            default_models_dir: default_models_dir.clone(),
+            models_dir: RwLock::new(default_models_dir),
+            face_thumbs_dir,
             db: Mutex::new(conn),
             thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -270,7 +360,50 @@ impl AppState {
             cache_prune_running: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             read_pool: Arc::new(Mutex::new(Vec::new())),
+            ai_hardware_mode: RwLock::new("cpu".to_string()),
+            ai_cpu_threads: AtomicU32::new(runtime::default_cpu_threads()),
+            ai_pause_on_browse: AtomicBool::new(true),
+            ai_active_model_profile: RwLock::new(String::new()),
+            model_download_cancel: Arc::new(AtomicBool::new(false)),
+            model_download_running: Arc::new(AtomicBool::new(false)),
+            face_scan_running: Arc::new(AtomicBool::new(false)),
+            face_scan_paused: Arc::new(AtomicBool::new(false)),
+            face_scan_cancel: Arc::new(AtomicBool::new(false)),
+            face_scan_done_mtx: Arc::new(Mutex::new(true)),
+            face_scan_done_cv: Arc::new(Condvar::new()),
+            last_browse_activity_ms: Arc::new(AtomicU64::new(0)),
+            cached_ai_status: Mutex::new(None),
         })
+    }
+
+    pub fn current_ai_hardware_mode(&self) -> String {
+        self.ai_hardware_mode
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "directml".to_string())
+    }
+
+    pub fn current_active_model_profile(&self) -> String {
+        self.ai_active_model_profile
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_active_model_profile_mem(&self, profile_id: &str) {
+        if let Ok(mut guard) = self.ai_active_model_profile.write() {
+            *guard = profile_id.to_string();
+        }
+    }
+
+    pub fn stop_and_wait_face_scan(&self, timeout: Duration) {
+        self.face_scan_cancel.store(true, AtomicOrdering::SeqCst);
+        self.face_scan_paused.store(false, AtomicOrdering::SeqCst);
+        if let Ok(guard) = self.face_scan_done_mtx.lock() {
+            let _ = self
+                .face_scan_done_cv
+                .wait_timeout_while(guard, timeout, |done| !*done);
+        }
     }
 
     pub fn register_transcode_cancel(&self) -> Arc<AtomicBool> {
@@ -338,6 +471,13 @@ impl AppState {
             .unwrap_or_else(|_| self.default_cache_dir.clone())
     }
 
+    pub fn current_models_dir(&self) -> PathBuf {
+        self.models_dir
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| self.default_models_dir.clone())
+    }
+
     pub fn open_read_conn(&self) -> Result<PooledReadConn, String> {
         let reused = self.read_pool.lock().ok().and_then(|mut pool| pool.pop());
         let conn = match reused {
@@ -360,6 +500,17 @@ pub fn ensure_cache_subdirs(dir: &Path) -> Result<(), String> {
     if !marker.is_file() {
         std::fs::write(&marker, b"bicasa-cache-v1\n")
             .map_err(|e| format!("無法寫入快取標記檔 {}: {}", marker.display(), e))?;
+    }
+    Ok(())
+}
+
+pub fn ensure_models_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("無法建立 AI 模型目錄 {}: {}", dir.display(), e))?;
+    let marker = dir.join(MODELS_MARKER_FILE);
+    if !marker.is_file() {
+        std::fs::write(&marker, b"bicasa-models-v1\n")
+            .map_err(|e| format!("無法寫入模型目錄標記檔 {}: {}", marker.display(), e))?;
     }
     Ok(())
 }

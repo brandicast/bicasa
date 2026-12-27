@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Check, Eye, EyeOff, Merge, Pencil } from 'lucide-react'
+import { Check, Eye, EyeOff, Merge, Pencil, ScanFace, Settings } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -17,6 +17,11 @@ export function PeopleView() {
   const mediaItems = useBicasaStore((s) => s.mediaItems)
   const showHiddenPersons = useBicasaStore((s) => s.showHiddenPersons)
   const setShowHiddenPersons = useBicasaStore((s) => s.setShowHiddenPersons)
+  const aiModels = useBicasaStore((s) => s.aiModels)
+  const faceScanCounts = useBicasaStore((s) => s.faceScanCounts)
+  const faceScanProgress = useBicasaStore((s) => s.faceScanProgress)
+  const startFaceScan = useBicasaStore((s) => s.startFaceScan)
+  const openSettings = useBicasaStore((s) => s.openSettings)
   const navigateToPersonDetail = useBicasaStore((s) => s.navigateToPersonDetail)
   const renamePerson = useBicasaStore((s) => s.renamePerson)
   const mergePersons = useBicasaStore((s) => s.mergePersons)
@@ -30,7 +35,11 @@ export function PeopleView() {
   const photoCountByPerson = useMemo(() => {
     const map = new Map<string, number>()
     for (const item of mediaItems) {
-      const uniqueIds = new Set(item.faces.map((f) => f.personId))
+      const uniqueIds = new Set(
+        item.faces
+          .map((f) => f.personId)
+          .filter((pid): pid is string => pid !== null),
+      )
       for (const pid of uniqueIds) {
         map.set(pid, (map.get(pid) ?? 0) + 1)
       }
@@ -43,6 +52,11 @@ export function PeopleView() {
   const mergeSource = mergeSourceId ? persons.find((p) => p.id === mergeSourceId) ?? null : null
   const mergeCandidates = persons.filter((p) => p.id !== mergeSourceId)
 
+  const activeModel = aiModels.find((m) => m.active) ?? null
+  const scannedImages = faceScanCounts?.scannedImages ?? 0
+  const pendingImages = faceScanCounts?.pendingImages ?? 0
+  const totalFaces = faceScanCounts?.totalFaces ?? 0
+
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-[var(--bg-canvas)] px-6 py-5">
       {/* Header */}
@@ -53,8 +67,8 @@ export function PeopleView() {
           </h1>
           <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
             {backendMode === 'tauri'
-              ? 'AI 人臉辨識（ONNX Runtime DirectML / CPU）將於 Phase 3 啟用，屆時可跨資料夾自動分群與命名。'
-              : 'Phase 0 模擬人臉分群介面。點擊頭像查看跨資料夾照片，亦可重新命名、合併或隱藏群組。'}
+              ? '透過本機 AI 辨識照片中的人臉，支援跨資料夾管理與檢視。'
+              : '模擬人臉分群介面。點擊頭像查看跨資料夾照片，亦可重新命名、合併或隱藏群組。'}
           </p>
         </div>
 
@@ -72,12 +86,92 @@ export function PeopleView() {
 
       {visiblePersons.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-[12px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-sidebar)]/40 px-6 py-16 text-center">
-          <div className="text-[14px] font-medium text-[var(--text-primary)]">
-            尚未建立人物資料
-          </div>
-          <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
-            目前為 Phase 1（極速本機 / NAS 瀏覽核心）。AI 人臉偵測（SCRFD + ArcFace，自動支援 AMD DirectML 與 CPU 降級）將於 Gate 1 通過後的 Phase 3 接入。
-          </p>
+          {!activeModel ? (
+            <>
+              <div className="text-[14px] font-medium text-[var(--text-primary)]">
+                尚未下載人臉辨識模型
+              </div>
+              <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
+                請先下載並啟用人臉辨識模型（提供高精度與輕量兩種選擇），即可開始偵測照片中的人臉並顯示偵測框。
+              </p>
+              {backendMode === 'tauri' && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="mt-4"
+                  onClick={() => openSettings('ai')}
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  前往下載人臉模型
+                </Button>
+              )}
+            </>
+          ) : scannedImages === 0 ? (
+            <>
+              <div className="text-[14px] font-medium text-[var(--text-primary)]">
+                模型已就緒，尚未執行人臉掃描
+              </div>
+              <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
+                你可以點擊下方按鈕掃描全部已索引圖片、前往「設定 → AI 與硬體」，或在
+                <strong className="font-medium text-[var(--text-secondary)]">
+                  左側資料夾樹對任意資料夾按右鍵 → 掃描此資料夾人臉
+                </strong>
+                開始掃描。
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={Boolean(faceScanProgress)}
+                  onClick={() => void startFaceScan('all')}
+                >
+                  <ScanFace className="h-3.5 w-3.5" />
+                  {faceScanProgress
+                    ? `掃描中（${faceScanProgress.processed}/${faceScanProgress.total}）`
+                    : '掃描全部已索引圖片'}
+                </Button>
+                <Button
+                  variant="default"
+                  size="sm"
+                  onClick={() => openSettings('ai')}
+                >
+                  前往 AI 與硬體設定
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="tabular-nums text-[14px] font-medium text-[var(--text-primary)]">
+                已掃描 {scannedImages.toLocaleString()} 張圖片，共偵測到 {totalFaces.toLocaleString()} 張人臉
+              </div>
+              <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
+                開啟已掃描的照片並按{' '}
+                <kbd className="rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-sans text-[11px] font-medium text-[var(--text-primary)]">
+                  O
+                </kbd>{' '}
+                可檢視偵測框，人物自動分群功能即將開放。
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {pendingImages > 0 && !faceScanProgress && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void startFaceScan('all')}
+                  >
+                    <ScanFace className="h-3.5 w-3.5" />
+                    繼續掃描剩餘圖片 ({pendingImages.toLocaleString()})
+                  </Button>
+                )}
+                <Button
+                  variant="default"
+                  size="sm"
+                  onClick={() => openSettings('ai')}
+                >
+                  管理 AI 掃描設定
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       ) : (
       /* Circular Portrait Grid */

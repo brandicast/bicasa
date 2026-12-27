@@ -1,3 +1,4 @@
+mod ai;
 mod commands;
 mod db;
 mod media;
@@ -114,7 +115,11 @@ pub fn run() {
                     close_state
                         .index_cancel
                         .store(true, std::sync::atomic::Ordering::SeqCst);
+                    close_state
+                        .model_download_cancel
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     close_state.cancel_all_video_transcodes();
+                    close_state.stop_and_wait_face_scan(std::time::Duration::from_millis(1500));
                     close_state.wait_for_transcodes_to_finish(std::time::Duration::from_millis(1500));
                     close_state.drain_read_pool();
                     close_state.checkpoint_wal_truncate();
@@ -168,6 +173,25 @@ pub fn run() {
             commands::export_edited_media,
             commands::open_with_external_app,
             commands::reveal_in_explorer,
+            commands::get_ai_runtime_status,
+            commands::set_ai_settings,
+            commands::get_ai_models,
+            commands::download_ai_model,
+            commands::cancel_ai_model_download,
+            commands::import_ai_model,
+            commands::remove_ai_model,
+            commands::has_other_model_face_data,
+            commands::switch_ai_model,
+            commands::start_face_scan,
+            commands::pause_face_scan,
+            commands::resume_face_scan,
+            commands::cancel_face_scan,
+            commands::notify_user_browsing_activity,
+            commands::reset_face_data,
+            commands::get_face_scan_status,
+            commands::get_media_faces,
+            commands::get_storage_overview,
+            commands::set_ai_models_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bicasa");

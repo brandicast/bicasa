@@ -77,6 +77,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const headerContainerRef = useRef<HTMLDivElement>(null)
   const dragPendingRef = useRef<{ id: string; startX: number; startY: number } | null>(null)
+  const lastBrowseNotifyRef = useRef(0)
   const [containerWidth, setContainerWidth] = useState(960)
   const [headerOffset, setHeaderOffset] = useState(0)
   const [subfoldersExpanded, setSubfoldersExpanded] = useState(false)
@@ -94,6 +95,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const libraryRoots = useBicasaStore((s) => s.libraryRoots)
   const persons = useBicasaStore((s) => s.persons)
   const backendMode = useBicasaStore((s) => s.backendMode)
+  const pauseAiOnBrowse = useBicasaStore((s) => s.pauseAiOnBrowse)
   const autoScanningFolderId = useBicasaStore((s) => s.autoScanningFolderId)
   const unscannedFolderCount = useBicasaStore((s) => s.unscannedFolderCount)
   const globalTotalMedia = useBicasaStore((s) => s.globalTotalMedia)
@@ -309,7 +311,19 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       )}
 
       {/* Virtualized Grid Viewport */}
-      <div ref={scrollRef} className="relative flex-1 overflow-y-auto overflow-x-hidden">
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          if (backendMode === 'tauri' && pauseAiOnBrowse) {
+            const now = Date.now()
+            if (now - lastBrowseNotifyRef.current >= 500) {
+              lastBrowseNotifyRef.current = now
+              void backend.notifyUserBrowsingActivity().catch(() => {})
+            }
+          }
+        }}
+        className="relative flex-1 overflow-y-auto overflow-x-hidden"
+      >
         {/* Opaque, layer-isolated header block measured into virtualizer scrollMargin (prevents WebView2 black gaps) */}
         <div
           ref={headerContainerRef}

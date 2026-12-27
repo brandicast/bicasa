@@ -121,5 +121,31 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
         }
     }
 
+    if current_version < 2 {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Failed to begin DB migration v2 transaction: {}", e))?;
+        let migration_res = conn.execute_batch(
+            "
+            ALTER TABLE faces ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE faces ADD COLUMN is_ignored INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE faces ADD COLUMN model_profile TEXT;
+            ALTER TABLE persons ADD COLUMN is_unnamed INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE persons ADD COLUMN centroid BLOB;
+            CREATE INDEX IF NOT EXISTS idx_faces_ignored ON faces(is_ignored);
+            PRAGMA user_version = 2;
+            ",
+        );
+        match migration_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| format!("Failed to commit DB migration v2: {}", e))?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(format!("Failed to run DB migration v2: {}", e));
+            }
+        }
+    }
+
     Ok(())
 }
