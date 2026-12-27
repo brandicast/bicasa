@@ -96,6 +96,10 @@ fn classify_extension(ext_lower: &str) -> Option<MediaClassification> {
     }
 }
 
+pub fn is_supported_media_ext(ext_lower: &str) -> bool {
+    classify_extension(ext_lower).is_some()
+}
+
 fn is_ignored_dir_name(name: &str) -> bool {
     name.starts_with('.')
         || name.starts_with('$')

@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, Notify};
 use crate::db;
 
 const READ_POOL_MAX: usize = 8;
+pub const CACHE_MARKER_FILE: &str = ".bicasa-cache-dir";
 
 /// RAII wrapper around a pooled read-only SQLite connection.
 /// Automatically returns the connection to `pool` on drop.
@@ -176,17 +177,14 @@ pub struct AppState {
 impl AppState {
     pub fn initialize() -> Result<Self, String> {
         let base_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(std::env::temp_dir)
             .join("Bicasa");
         std::fs::create_dir_all(&base_dir)
             .map_err(|e| format!("Failed to create app data dir {}: {}", base_dir.display(), e))?;
 
         let db_path = base_dir.join("bicasa.db");
         let default_cache_dir = base_dir.join("cache");
-        std::fs::create_dir_all(default_cache_dir.join("thumbs"))
-            .map_err(|e| format!("Failed to create default thumbs dir: {}", e))?;
-        std::fs::create_dir_all(default_cache_dir.join("previews"))
-            .map_err(|e| format!("Failed to create default previews dir: {}", e))?;
+        ensure_cache_subdirs(&default_cache_dir)?;
 
         let conn = db::open_connection(&db_path)?;
         db::schema::run_migrations(&conn)?;
@@ -358,6 +356,11 @@ pub fn ensure_cache_subdirs(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("無法建立縮圖快取目錄 {}: {}", dir.join("thumbs").display(), e))?;
     std::fs::create_dir_all(dir.join("previews"))
         .map_err(|e| format!("無法建立預覽快取目錄 {}: {}", dir.join("previews").display(), e))?;
+    let marker = dir.join(CACHE_MARKER_FILE);
+    if !marker.is_file() {
+        std::fs::write(&marker, b"bicasa-cache-v1\n")
+            .map_err(|e| format!("無法寫入快取標記檔 {}: {}", marker.display(), e))?;
+    }
     Ok(())
 }
 

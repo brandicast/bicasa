@@ -1,6 +1,7 @@
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
@@ -177,10 +178,17 @@ pub fn encode_image_bytes(
             Ok(cursor.into_inner())
         }
         "webp" => {
-            let rgb = img.to_rgb8();
-            let (w, h) = rgb.dimensions();
-            let enc = webp::Encoder::from_rgb(&rgb, w, h);
-            Ok(enc.encode(q as f32).to_vec())
+            if img.color().has_alpha() {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let enc = webp::Encoder::from_rgba(&rgba, w, h);
+                Ok(enc.encode(q as f32).to_vec())
+            } else {
+                let rgb = img.to_rgb8();
+                let (w, h) = rgb.dimensions();
+                let enc = webp::Encoder::from_rgb(&rgb, w, h);
+                Ok(enc.encode(q as f32).to_vec())
+            }
         }
         _ => {
             let rgb = img.to_rgb8();
@@ -197,12 +205,23 @@ pub fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("無法建立輸出資料夾：{}", e))?;
     }
-    let tmp_name = format!(
-        ".{}.bicasa-tmp",
-        dest.file_name().and_then(|s| s.to_str()).unwrap_or("export")
-    );
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".bicasa_export_{}_{}.tmp", std::process::id(), nanos);
     let tmp_path = dest.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes).map_err(|e| format!("寫入暫存檔失敗：{}", e))?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("寫入暫存檔失敗：{}", e));
+    }
     fs::rename(&tmp_path, dest).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("覆寫或重新命名輸出檔失敗：{}", e)
@@ -394,5 +413,26 @@ mod tests {
         assert!(copy.exists());
         assert_eq!(fs::read(&orig).unwrap(), orig_bytes_before);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_webp_preserves_alpha_channel() {
+        let mut rgba = RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                if x < 16 || x >= 48 || y < 16 || y >= 48 {
+                    rgba.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                } else {
+                    rgba.put_pixel(x, y, Rgba([40, 160, 230, 255]));
+                }
+            }
+        }
+        let img = DynamicImage::ImageRgba8(rgba);
+        let encoded = encode_image_bytes(&img, "webp", 90).unwrap();
+        let decoded = image::load_from_memory_with_format(&encoded, ImageFormat::WebP).unwrap();
+        assert!(decoded.color().has_alpha(), "decoded WebP must preserve alpha channel");
+        let out = decoded.to_rgba8();
+        assert_eq!(out.get_pixel(2, 2).0[3], 0, "transparent corner must stay transparent");
+        assert_eq!(out.get_pixel(32, 32).0[3], 255, "opaque center must stay opaque");
     }
 }

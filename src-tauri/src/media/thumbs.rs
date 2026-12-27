@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use crate::media::exif::read_exif_orientation;
 use crate::plugins::crop::{self, CropPlugin};
 use crate::plugins::external;
-use crate::state::AppState;
+use crate::state::{AppState, CACHE_MARKER_FILE};
 
 const PRUNE_WRITE_BYTES_THRESHOLD: u64 = 50 * 1024 * 1024;
 const PRUNE_WRITE_FILES_THRESHOLD: u64 = 200;
@@ -56,6 +56,53 @@ pub(crate) fn is_temp_cache_file(path: &Path) -> bool {
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     name.starts_with(".bicasa_tmp_") || name.ends_with(".bicasa-tmp.mp4")
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strictly checks whether a filename matches Bicasa's cache naming scheme
+/// (or temporary cache files), preventing accidental deletion of user files.
+pub fn is_bicasa_cache_file(path: &Path) -> bool {
+    if is_temp_cache_file(path) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.len() <= 41 {
+        return false;
+    }
+    let (prefix, rest) = name.split_at(41);
+    let hash = &prefix[..40];
+    if !is_lower_hex(hash) || !prefix.ends_with('_') {
+        return false;
+    }
+    if rest == "preview.jpg" || rest == "stream.mp4" {
+        return true;
+    }
+    if let Some(size_str) = rest.strip_suffix(".webp") {
+        if is_digits(size_str) {
+            return true;
+        }
+        if let Some(after_ed) = size_str.strip_prefix("ed_") {
+            if let Some((recipe_hash, px)) = after_ed.split_once('_') {
+                return recipe_hash.len() == 8 && is_lower_hex(recipe_hash) && is_digits(px);
+            }
+        }
+        return false;
+    }
+    if let Some(after_ed) = rest.strip_prefix("ed_") {
+        if let Some(recipe_hash) = after_ed.strip_suffix("_preview.jpg") {
+            return recipe_hash.len() == 8 && is_lower_hex(recipe_hash);
+        }
+    }
+    false
 }
 
 /// Lightweight Windows-friendly LRU touch: only updates `mtime` if older than 24h
@@ -605,16 +652,41 @@ fn visit_dir_stats(dir: &Path, files: &mut u64, bytes: &mut u64) {
     }
 }
 
+fn clear_cache_subdir_recursive(dir: &Path, freed_bytes: &mut u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            clear_cache_subdir_recursive(&path, freed_bytes);
+            // Only removes empty subdirectories; non-Bicasa files keep their folder intact.
+            let _ = fs::remove_dir(&path);
+        } else if ft.is_file() && is_bicasa_cache_file(&path) {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&path).is_ok() {
+                *freed_bytes = freed_bytes.saturating_add(len);
+            }
+        }
+    }
+}
+
 pub fn clear_cache_dir(cache_dir: &Path) -> u64 {
-    let (_, before_bytes) = compute_cache_stats(cache_dir);
+    if !cache_dir.join(CACHE_MARKER_FILE).is_file() {
+        return 0;
+    }
+    let mut freed_bytes = 0u64;
     for sub in ["thumbs", "previews"] {
         let target = cache_dir.join(sub);
-        if target.exists() {
-            let _ = fs::remove_dir_all(&target);
+        if target.is_dir() {
+            clear_cache_subdir_recursive(&target, &mut freed_bytes);
         }
         let _ = fs::create_dir_all(&target);
     }
-    before_bytes
+    freed_bytes
 }
 
 struct PruneFlagGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -642,7 +714,7 @@ fn collect_prune_candidates(
         if ft.is_dir() {
             collect_prune_candidates(&path, now, total_bytes, candidates);
         } else if ft.is_file() {
-            if is_temp_cache_file(&path) {
+            if is_temp_cache_file(&path) || !is_bicasa_cache_file(&path) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -663,9 +735,12 @@ fn collect_prune_candidates(
     }
 }
 
-/// Evicts least-recently-used cache files (by `mtime`, skipping temps & files modified < 60s ago)
-/// down to 85% of `limit_bytes` whenever total cache size exceeds `limit_bytes`.
+/// Evicts least-recently-used cache files (by `mtime`, skipping temps, non-Bicasa files,
+/// & files modified < 60s ago) down to 85% of `limit_bytes` whenever total cache size exceeds `limit_bytes`.
 pub fn prune_cache_dir(cache_dir: &Path, limit_bytes: u64) -> PruneResult {
+    if !cache_dir.join(CACHE_MARKER_FILE).is_file() {
+        return PruneResult::default();
+    }
     let now = SystemTime::now();
     let mut total_bytes = 0u64;
     let mut candidates = Vec::new();
@@ -816,7 +891,19 @@ fn migrate_subdir_recursive(
     Ok(())
 }
 
-fn normalize_path_for_prefix_check(p: &Path) -> PathBuf {
+/// Strips Windows verbatim prefixes (`\\?\UNC\` or `\\?\`) while preserving original case.
+pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", unc))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+pub fn normalize_path_for_compare(p: &Path) -> PathBuf {
     use std::path::Component;
 
     let abs = if p.is_absolute() {
@@ -858,7 +945,9 @@ fn normalize_path_for_prefix_check(p: &Path) -> PathBuf {
     }
 
     let mut s = cleaned.to_string_lossy().replace('/', "\\");
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{}", unc);
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
         s = stripped.to_string();
     }
     #[cfg(target_os = "windows")]
@@ -868,10 +957,72 @@ fn normalize_path_for_prefix_check(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+#[cfg(target_os = "windows")]
+fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let file = fs::File::open(path).ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    if info.dwVolumeSerialNumber == 0 && info.nFileIndexHigh == 0 && info.nFileIndexLow == 0 {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if normalize_path_for_compare(a) == normalize_path_for_compare(b) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let (Some(id_a), Some(id_b)) = (windows_file_identity(a), windows_file_identity(b)) {
+            return id_a == id_b;
+        }
+    }
+    false
+}
+
+fn is_windows_system_dir(target_norm: &Path) -> bool {
+    for env_key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let sys_norm = normalize_path_for_compare(Path::new(trimmed));
+                if target_norm == sys_norm || target_norm.starts_with(&sys_norm) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(first_normal) = target_norm.components().find_map(|c| match c {
+        std::path::Component::Normal(name) => name.to_str().map(|s| s.to_lowercase()),
+        _ => None,
+    }) {
+        if matches!(
+            first_normal.as_str(),
+            "windows" | "program files" | "program files (x86)" | "programdata"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates that `from` and `to` do not nest or overlap — even before `to` exists on disk.
 pub fn validate_cache_dir_transition(from: &Path, to: &Path) -> Result<(), String> {
-    let from_norm = normalize_path_for_prefix_check(from);
-    let to_norm = normalize_path_for_prefix_check(to);
+    let from_norm = normalize_path_for_compare(from);
+    let to_norm = normalize_path_for_compare(to);
     if from_norm == to_norm {
         return Ok(());
     }
@@ -881,11 +1032,68 @@ pub fn validate_cache_dir_transition(from: &Path, to: &Path) -> Result<(), Strin
     Ok(())
 }
 
+/// Comprehensive safety check before changing cache directory (must run BEFORE creating subdirs).
+pub fn validate_custom_cache_dir(
+    old_dir: &Path,
+    target: &Path,
+    library_roots: &[String],
+) -> Result<(), String> {
+    validate_cache_dir_transition(old_dir, target)?;
+
+    let target_norm = normalize_path_for_compare(target);
+
+    // Reject drive roots (e.g. C:\, D:\, \\server\share\)
+    let has_normal_segment = target_norm
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)));
+    if target_norm.parent().is_none() || !has_normal_segment {
+        return Err("快取目錄不能設為磁碟根目錄，請選擇專屬子資料夾（例如 D:\\BicasaCache）".to_string());
+    }
+
+    // Reject Windows system directories
+    if is_windows_system_dir(&target_norm) {
+        return Err("快取目錄不能設為 Windows 系統或程式目錄，請改選其他專屬子資料夾".to_string());
+    }
+
+    // Reject any overlap with configured library roots
+    for root in library_roots {
+        let root_norm = normalize_path_for_compare(Path::new(root));
+        if target_norm == root_norm
+            || target_norm.starts_with(&root_norm)
+            || root_norm.starts_with(&target_norm)
+        {
+            return Err("快取目錄不能與圖庫根目錄相同或互為上下層巢狀目錄".to_string());
+        }
+    }
+
+    // Reject existing non-empty directories that do not carry the Bicasa cache marker
+    if target.exists() {
+        if !target.is_dir() {
+            return Err("指定的快取路徑不是有效的資料夾".to_string());
+        }
+        let has_marker = target.join(CACHE_MARKER_FILE).is_file();
+        if !has_marker {
+            let is_non_empty = fs::read_dir(target)
+                .map_err(|e| format!("無法讀取目標快取資料夾：{}", e))?
+                .next()
+                .is_some();
+            if is_non_empty {
+                return Err(
+                    "目標資料夾不是空的且非 Bicasa 快取目錄。為避免誤刪檔案，請改選空資料夾或新建專屬子資料夾（例如 D:\\BicasaCache）"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Safely migrates existing cache files from `from` to `to` (same-volume rename or cross-volume copy+delete).
 /// Rejects identical or nested paths and never deletes a source file on error.
 pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<(u64, u64), String> {
     validate_cache_dir_transition(from, to)?;
-    if normalize_path_for_prefix_check(from) == normalize_path_for_prefix_check(to) {
+    if normalize_path_for_compare(from) == normalize_path_for_compare(to) {
         return Ok((0, 0));
     }
 
@@ -926,7 +1134,16 @@ mod tests {
         ));
         fs::create_dir_all(root.join("thumbs").join("aa")).unwrap();
         fs::create_dir_all(root.join("previews").join("bb")).unwrap();
+        fs::write(root.join(CACHE_MARKER_FILE), b"bicasa-cache-v1\n").unwrap();
         root
+    }
+
+    fn fake_thumb_name(id: u64, size: u32) -> String {
+        format!("{:040x}_{}.webp", id, size)
+    }
+
+    fn fake_preview_name(id: u64) -> String {
+        format!("{:040x}_preview.jpg", id)
     }
 
     fn write_sized_file(path: &Path, size: usize, age_secs: u64) {
@@ -941,7 +1158,7 @@ mod tests {
     fn prune_evicts_over_limit_down_to_85_percent_watermark() {
         let root = make_temp_root("watermark");
         for i in 0..10u64 {
-            let p = root.join("thumbs").join("aa").join(format!("f{}.webp", i));
+            let p = root.join("thumbs").join("aa").join(fake_thumb_name(i, 384));
             write_sized_file(&p, 100, 10_000 - i * 100);
         }
 
@@ -955,9 +1172,9 @@ mod tests {
     #[test]
     fn prune_keeps_recently_touched_and_evicts_oldest_first() {
         let root = make_temp_root("lru_order");
-        let oldest = root.join("thumbs").join("aa").join("oldest.webp");
-        let touched = root.join("thumbs").join("aa").join("touched.webp");
-        let newer = root.join("previews").join("bb").join("newer.jpg");
+        let oldest = root.join("thumbs").join("aa").join(fake_thumb_name(1, 384));
+        let touched = root.join("thumbs").join("aa").join(fake_thumb_name(2, 384));
+        let newer = root.join("previews").join("bb").join(fake_preview_name(3));
 
         write_sized_file(&oldest, 100, 40 * 3600);
         write_sized_file(&touched, 100, 48 * 3600);
@@ -978,8 +1195,8 @@ mod tests {
         let root = make_temp_root("skip_safety");
         let tmp_ext = root.join("thumbs").join("aa").join("writing.tmp");
         let tmp_prefix = root.join("previews").join("bb").join(".bicasa_tmp_123_456.mp4");
-        let recent = root.join("thumbs").join("aa").join("fresh.webp");
-        let old = root.join("thumbs").join("aa").join("old.webp");
+        let recent = root.join("thumbs").join("aa").join(fake_thumb_name(10, 384));
+        let old = root.join("thumbs").join("aa").join(fake_thumb_name(11, 384));
 
         write_sized_file(&tmp_ext, 500, 5_000);
         write_sized_file(&tmp_prefix, 500, 5_000);
@@ -999,7 +1216,7 @@ mod tests {
     fn prune_lowering_limit_evicts_excess_immediately() {
         let root = make_temp_root("lower_limit");
         for i in 0..5u64 {
-            let p = root.join("thumbs").join("aa").join(format!("item{}.webp", i));
+            let p = root.join("thumbs").join("aa").join(fake_thumb_name(i + 100, 384));
             write_sized_file(&p, 200, 1_000 + i * 100);
         }
         let res_high = prune_cache_dir(&root, 2000);
@@ -1137,5 +1354,183 @@ mod tests {
             "RGB channels must not shift/corrupt, got {:?}",
             center
         );
+    }
+
+    #[test]
+    fn paths_refer_to_same_file_handles_case_slashes_and_verbatim_prefix() {
+        let root = make_temp_root("same_file");
+        let orig = root.join("thumbs").join("aa").join("Photo.JPG");
+        fs::write(&orig, b"abc").unwrap();
+
+        let alt_slash = PathBuf::from(orig.to_string_lossy().replace('\\', "/"));
+        let upper = PathBuf::from(orig.to_string_lossy().to_uppercase());
+        let verbatim = PathBuf::from(format!(r"\\?\{}", orig.to_string_lossy()));
+        let other = root.join("thumbs").join("aa").join("Other.JPG");
+
+        assert!(paths_refer_to_same_file(&orig, &orig));
+        assert!(paths_refer_to_same_file(&orig, &alt_slash));
+        assert!(paths_refer_to_same_file(&orig, &verbatim));
+        #[cfg(target_os = "windows")]
+        assert!(paths_refer_to_same_file(&orig, &upper));
+        #[cfg(not(target_os = "windows"))]
+        let _ = upper;
+        assert!(!paths_refer_to_same_file(&orig, &other));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_custom_cache_dir_rejects_roots_system_library_and_nonempty_unmarked() {
+        let old_cache = make_temp_root("custom_old");
+        let lib_root = std::env::temp_dir().join(format!(
+            "bicasa_lib_overlap_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&lib_root).unwrap();
+        let libs = vec![lib_root.to_string_lossy().to_string()];
+
+        // Drive roots and Windows system dirs
+        #[cfg(target_os = "windows")]
+        {
+            assert!(validate_custom_cache_dir(&old_cache, Path::new(r"C:\"), &libs).is_err());
+            assert!(validate_custom_cache_dir(&old_cache, Path::new(r"D:\"), &libs).is_err());
+            assert!(validate_custom_cache_dir(&old_cache, Path::new(r"C:\Windows"), &libs).is_err());
+            assert!(validate_custom_cache_dir(&old_cache, Path::new(r"C:\Program Files\TestCache"), &libs).is_err());
+        }
+
+        // Library overlap: identical, child, and parent
+        assert!(validate_custom_cache_dir(&old_cache, &lib_root, &libs).is_err());
+        assert!(validate_custom_cache_dir(&old_cache, &lib_root.join("cache"), &libs).is_err());
+        assert!(validate_custom_cache_dir(&old_cache, lib_root.parent().unwrap(), &libs).is_err());
+
+        // Non-empty unmarked dir must be rejected
+        let unmarked = std::env::temp_dir().join(format!(
+            "bicasa_unmarked_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&unmarked).unwrap();
+        fs::write(unmarked.join("family.jpg"), b"precious").unwrap();
+        assert!(validate_custom_cache_dir(&old_cache, &unmarked, &libs).is_err());
+
+        // Empty dir and marked dir must be accepted
+        let empty_dir = std::env::temp_dir().join(format!(
+            "bicasa_empty_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(validate_custom_cache_dir(&old_cache, &empty_dir, &libs).is_ok());
+
+        fs::write(unmarked.join(CACHE_MARKER_FILE), b"bicasa-cache-v1\n").unwrap();
+        assert!(validate_custom_cache_dir(&old_cache, &unmarked, &libs).is_ok());
+
+        let _ = fs::remove_dir_all(&old_cache);
+        let _ = fs::remove_dir_all(&lib_root);
+        let _ = fs::remove_dir_all(&unmarked);
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn clear_and_prune_only_delete_bicasa_files_inside_marked_dir() {
+        let root = make_temp_root("whitelist");
+        let valid_thumb = root.join("thumbs").join("aa").join(fake_thumb_name(1, 384));
+        let valid_edited = root
+            .join("thumbs")
+            .join("aa")
+            .join(format!("{:040x}_ed_{:08x}_384.webp", 2u64, 0xdeadbeefu32));
+        let valid_preview = root.join("previews").join("bb").join(fake_preview_name(3));
+        let valid_stream = root
+            .join("previews")
+            .join("bb")
+            .join(format!("{:040x}_stream.mp4", 4u64));
+        let user_thumb_file = root.join("thumbs").join("aa").join("family.jpg");
+        let user_preview_file = root.join("previews").join("bb").join("family.jpg");
+
+        write_sized_file(&valid_thumb, 300, 3_000);
+        write_sized_file(&valid_edited, 300, 2_500);
+        write_sized_file(&valid_preview, 300, 2_000);
+        write_sized_file(&valid_stream, 300, 1_500);
+        write_sized_file(&user_thumb_file, 500, 9_000);
+        write_sized_file(&user_preview_file, 500, 9_000);
+
+        // Without marker file, neither prune nor clear may delete anything
+        fs::remove_file(root.join(CACHE_MARKER_FILE)).unwrap();
+        let blocked_prune = prune_cache_dir(&root, 100);
+        assert_eq!(blocked_prune.deleted_files, 0);
+        assert_eq!(clear_cache_dir(&root), 0);
+        assert!(valid_thumb.exists());
+        assert!(user_thumb_file.exists());
+
+        // Restore marker: prune deletes only old valid cache files and keeps family.jpg
+        fs::write(root.join(CACHE_MARKER_FILE), b"bicasa-cache-v1\n").unwrap();
+        let prune_res = prune_cache_dir(&root, 600);
+        assert!(prune_res.deleted_files >= 2);
+        assert!(!valid_thumb.exists());
+        assert!(user_thumb_file.exists(), "prune must preserve non-Bicasa file in thumbs/");
+        assert!(user_preview_file.exists(), "prune must preserve non-Bicasa file in previews/");
+
+        // Clear removes remaining valid Bicasa files and still preserves family.jpg
+        let freed = clear_cache_dir(&root);
+        assert!(freed > 0);
+        assert!(!valid_edited.exists());
+        assert!(!valid_preview.exists());
+        assert!(!valid_stream.exists());
+        assert!(user_thumb_file.exists(), "clear must preserve non-Bicasa file in thumbs/");
+        assert!(user_preview_file.exists(), "clear must preserve non-Bicasa file in previews/");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn paths_refer_to_same_file_detects_ntfs_hardlink() {
+        let root = make_temp_root("hardlink");
+        let orig = root.join("thumbs").join("aa").join("orig.jpg");
+        let hardlink = root.join("previews").join("bb").join("alias.jpg");
+        let other = root.join("thumbs").join("aa").join("other.jpg");
+        fs::write(&orig, b"same-content").unwrap();
+        fs::write(&other, b"same-content").unwrap();
+
+        let id_orig =
+            windows_file_identity(&orig).expect("GetFileInformationByHandle must succeed on orig");
+        let id_other =
+            windows_file_identity(&other).expect("GetFileInformationByHandle must succeed on other");
+        assert_ne!(
+            id_orig, id_other,
+            "distinct files must have distinct volume/index identity"
+        );
+        assert_eq!(
+            windows_file_identity(&PathBuf::from(orig.to_string_lossy().to_uppercase())),
+            Some(id_orig)
+        );
+        assert!(
+            !paths_refer_to_same_file(&orig, &other),
+            "distinct copy with identical bytes must not be treated as same file"
+        );
+
+        match fs::hard_link(&orig, &hardlink) {
+            Ok(()) => {
+                assert_ne!(
+                    normalize_path_for_compare(&orig),
+                    normalize_path_for_compare(&hardlink)
+                );
+                assert_eq!(windows_file_identity(&hardlink), Some(id_orig));
+                assert!(
+                    paths_refer_to_same_file(&orig, &hardlink),
+                    "NTFS hardlink must be detected as same file"
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!(
+                    "note: skipping hard_link assertion due to sandbox PermissionDenied: {}",
+                    e
+                );
+            }
+            Err(e) => panic!("unexpected hard_link error: {}", e),
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

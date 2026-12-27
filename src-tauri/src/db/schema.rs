@@ -6,7 +6,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Failed to query user_version: {}", e))?;
 
     if current_version < 1 {
-        conn.execute_batch(
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Failed to begin DB migration v1 transaction: {}", e))?;
+        let migration_res = conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS app_settings (
                 key        TEXT PRIMARY KEY,
@@ -106,8 +108,17 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
 
             PRAGMA user_version = 1;
             ",
-        )
-        .map_err(|e| format!("Failed to run DB migration v1: {}", e))?;
+        );
+        match migration_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| format!("Failed to commit DB migration v1: {}", e))?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(format!("Failed to run DB migration v1: {}", e));
+            }
+        }
     }
 
     Ok(())

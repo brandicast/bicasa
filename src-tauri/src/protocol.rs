@@ -169,7 +169,14 @@ async fn serve_file_with_range(
             }
         }
 
-        let mut buf = Vec::with_capacity(total_len.min(MAX_FULL_RESPONSE_BYTES) as usize);
+        if !content_type.starts_with("video/") && total_len > MAX_FULL_RESPONSE_BYTES {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "File exceeds maximum full-response limit",
+            );
+        }
+
+        let mut buf = Vec::with_capacity(total_len as usize);
         if file.read_to_end(&mut buf).is_err() {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Read error");
         }
@@ -528,6 +535,41 @@ mod tests {
                     "bytes */4096"
                 );
             }
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_file_non_video_over_32mb_without_range_returns_413() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bicasa_proto_413_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("huge.jpg");
+        let f = std::fs::File::create(&fp).unwrap();
+        f.set_len(MAX_FULL_RESPONSE_BYTES + 1024).unwrap();
+        drop(f);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let resp = serve_file_with_range(
+                fp.to_string_lossy().to_string(),
+                "image/jpeg",
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         });
 
         let _ = std::fs::remove_dir_all(&dir);

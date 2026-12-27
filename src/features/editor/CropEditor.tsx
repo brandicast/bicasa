@@ -673,6 +673,9 @@ export function CropEditor() {
                     <AlertTriangle className="h-3.5 w-3.5" />
                     覆寫原檔（進階・不可復原）
                   </div>
+                  <p className="text-[11px] leading-relaxed text-[var(--danger-text)]">
+                    覆寫原檔會重新編碼影像，原始 EXIF（拍攝日期、相機、GPS）與 ICC 色彩設定檔將會永久移除且無法復原。
+                  </p>
                   <label className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer">
                     <input
                       id="confirm-overwrite-original"

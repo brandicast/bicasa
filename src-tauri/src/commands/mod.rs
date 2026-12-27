@@ -290,8 +290,15 @@ pub async fn set_cache_dir(
         }
     };
 
-    // Always validate nested/overlapping paths BEFORE creating any subdirectories on disk
-    thumbs::validate_cache_dir_transition(&old_dir, &target)?;
+    // Always validate roots, system dirs, marker & nested paths BEFORE creating any subdirectories on disk
+    let library_root_paths: Vec<String> = {
+        let conn = state.open_read_conn()?;
+        queries::list_library_roots(&conn)?
+            .into_iter()
+            .map(|r| r.path)
+            .collect()
+    };
+    thumbs::validate_custom_cache_dir(&old_dir, &target, &library_root_paths)?;
     ensure_cache_subdirs(&target)?;
 
     if migrate_existing.unwrap_or(false) && old_dir != target {
@@ -361,6 +368,9 @@ pub fn save_original_copy(
     };
     let src = Path::new(&row.full_path);
     let dst = Path::new(&dest_path);
+    if thumbs::paths_refer_to_same_file(src, dst) {
+        return Err("目標路徑不能與原始檔案相同，請選擇其他檔名或位置".to_string());
+    }
     std::fs::copy(src, dst)
         .map_err(|e| format!("另存原檔副本失敗：{}", e))?;
     Ok(())
@@ -499,13 +509,17 @@ pub async fn export_edited_media(
         crop::validate_overwrite_ext(&row.ext)?;
     }
 
+    let src_path = PathBuf::from(&row.full_path);
     let output_path = if overwrite_original {
-        PathBuf::from(&row.full_path)
+        src_path.clone()
     } else {
-        PathBuf::from(&dest_path)
+        let dst = PathBuf::from(&dest_path);
+        if thumbs::paths_refer_to_same_file(&src_path, &dst) {
+            return Err("「另存新檔」的目標路徑不可與原檔相同；若確定要覆寫原檔，請使用下方的「覆寫原檔」選項".to_string());
+        }
+        dst
     };
 
-    let src_path = PathBuf::from(&row.full_path);
     let ext_lower = row.ext.clone();
     let fmt = if overwrite_original {
         row.ext.trim_start_matches('.').to_lowercase()
@@ -566,38 +580,278 @@ pub async fn export_edited_media(
     Ok(result)
 }
 
+const BLOCKED_EXTERNAL_EXTS: &[&str] = &[
+    ".exe", ".bat", ".cmd", ".com", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".hta", ".url", ".reg", ".pif", ".chm", ".msc", ".cpl", ".scf", ".msi",
+    ".msp", ".scr", ".lnk", ".jar", ".appx", ".msix", ".msixbundle", ".application", ".py",
+    ".pyw", ".sh",
+];
+
+fn has_blocked_external_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            let dotted = format!(".{}", ext.to_lowercase());
+            BLOCKED_EXTERNAL_EXTS.contains(&dotted.as_str())
+        })
+        .unwrap_or(false)
+}
+
+fn has_supported_media_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            let dotted = format!(".{}", ext.to_lowercase());
+            scanner::is_supported_media_ext(&dotted)
+        })
+        .unwrap_or(false)
+}
+
+fn validate_external_target_path(
+    conn: &rusqlite::Connection,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("檔案路徑為空".to_string());
+    }
+    let raw = Path::new(trimmed);
+    if has_blocked_external_ext(raw) || !has_supported_media_ext(raw) {
+        return Err("基於安全考量，僅允許開啟支援的照片或影片媒體檔案".to_string());
+    }
+    if !raw.is_file() {
+        return Err("檔案不存在或無法存取".to_string());
+    }
+    let canonical = std::fs::canonicalize(raw)
+        .map_err(|e| format!("無法解析檔案路徑：{}", e))?;
+    if has_blocked_external_ext(&canonical) || !has_supported_media_ext(&canonical) {
+        return Err("基於安全考量，僅允許開啟支援的照片或影片媒體檔案".to_string());
+    }
+
+    let target_norm = thumbs::normalize_path_for_compare(&canonical);
+    let mut allowed_by_root = false;
+    let mut stmt = conn
+        .prepare("SELECT path FROM library_roots WHERE enabled = 1")
+        .map_err(|e| format!("查詢圖庫根目錄失敗：{}", e))?;
+    let roots = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("讀取圖庫根目錄失敗：{}", e))?;
+    for root_res in roots.flatten() {
+        let root_norm = thumbs::normalize_path_for_compare(Path::new(&root_res));
+        if target_norm.starts_with(&root_norm) {
+            allowed_by_root = true;
+            break;
+        }
+    }
+    if !allowed_by_root {
+        return Err("基於安全考量，僅允許開啟已啟用圖庫目錄內的媒體檔案".to_string());
+    }
+
+    Ok(thumbs::strip_verbatim_prefix(&canonical))
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
 #[tauri::command]
-pub fn open_with_external_app(path: String) -> Result<(), String> {
+pub fn open_with_external_app(
+    path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let safe_path = {
+        let conn = state.open_read_conn()?;
+        validate_external_target_path(&conn, &path)?
+    };
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .creation_flags(0x0800_0000)
-            .args(["/C", "start", "", &path])
-            .spawn()
-            .map_err(|e| format!("無法以外部程式開啟：{}", e))?;
+        use std::ffi::OsStr;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op_w = to_wide_null(OsStr::new("open"));
+        let file_w = to_wide_null(safe_path.as_os_str());
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_w.as_ptr(),
+                file_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret as usize) <= 32 {
+            return Err(format!("無法以外部程式開啟（錯誤碼 {}）", ret as usize));
+        }
         return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
+        let _ = safe_path;
         Ok(())
     }
 }
 
 #[tauri::command]
-pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+pub fn reveal_in_explorer(
+    path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let safe_path = {
+        let conn = state.open_read_conn()?;
+        validate_external_target_path(&conn, &path)?
+    };
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", path))
-            .spawn()
-            .map_err(|e| format!("無法開啟檔案總管：{}", e))?;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        struct PidlGuard(*mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST);
+        impl Drop for PidlGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { ILFree(self.0) };
+                }
+            }
+        }
+
+        let com_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        let _com_guard = ComGuard(com_hr >= 0);
+
+        let wide_path = to_wide_null(safe_path.as_os_str());
+        let pidl = unsafe { ILCreateFromPathW(wide_path.as_ptr()) };
+        if pidl.is_null() {
+            return Err("無法建立檔案總管項目位置".to_string());
+        }
+        let _pidl_guard = PidlGuard(pidl);
+
+        let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+        if hr < 0 {
+            return Err(format!("無法開啟檔案總管定位（HRESULT 0x{:08X}）", hr as u32));
+        }
         return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
+        let _ = safe_path;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn validate_external_target_path_blocks_executables_and_outside_paths() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "bicasa_ext_guard_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let enabled_root = base.join("enabled_lib");
+        let disabled_root = base.join("disabled_lib");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&enabled_root).unwrap();
+        std::fs::create_dir_all(&disabled_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let state = AppState::for_test(&base).unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            let _ = queries::insert_library_root(&conn, &enabled_root.to_string_lossy()).unwrap();
+            let dis = queries::insert_library_root(&conn, &disabled_root.to_string_lossy()).unwrap();
+            conn.execute(
+                "UPDATE library_roots SET enabled = 0 WHERE id = ?1",
+                rusqlite::params![dis.id],
+            )
+            .unwrap();
+        }
+
+        let conn = state.open_read_conn().unwrap();
+
+        // Dangerous extensions inside enabled library must all be rejected
+        for ext in BLOCKED_EXTERNAL_EXTS {
+            let bad = enabled_root.join(format!("payload{}", ext));
+            std::fs::write(&bad, b"x").unwrap();
+            assert!(
+                validate_external_target_path(&conn, &bad.to_string_lossy()).is_err(),
+                "expected {} to be blocked",
+                ext
+            );
+        }
+
+        // Non-media files inside enabled library must be rejected by strict allowlist
+        for ext in [".txt", ".pdf", ".doc", ".zip", ".svg"] {
+            let non_media = enabled_root.join(format!("note{}", ext));
+            std::fs::write(&non_media, b"data").unwrap();
+            assert!(
+                validate_external_target_path(&conn, &non_media.to_string_lossy()).is_err(),
+                "expected non-media {} to be blocked",
+                ext
+            );
+        }
+
+        // Valid jpg outside library or inside disabled library (even if indexed in media_items) must be rejected
+        let outside_jpg = outside_dir.join("photo.jpg");
+        let disabled_jpg = disabled_root.join("photo.jpg");
+        std::fs::write(&outside_jpg, b"jpg").unwrap();
+        std::fs::write(&disabled_jpg, b"jpg").unwrap();
+        {
+            let write_conn = state.db.lock().unwrap();
+            let dis_folder_id: i64 = write_conn
+                .query_row(
+                    "SELECT id FROM folders WHERE full_path = ?1",
+                    rusqlite::params![queries::normalize_root_path(&disabled_root.to_string_lossy())],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            write_conn
+                .execute(
+                    "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at)
+                     VALUES (?1, ?2, 'photo.jpg', '.jpg', 'image', 3, 0, ?3)",
+                    rusqlite::params![
+                        dis_folder_id,
+                        disabled_jpg.to_string_lossy().to_string(),
+                        queries::now_iso()
+                    ],
+                )
+                .unwrap();
+        }
+        assert!(validate_external_target_path(&conn, &outside_jpg.to_string_lossy()).is_err());
+        assert!(validate_external_target_path(&conn, &disabled_jpg.to_string_lossy()).is_err());
+
+        // Valid media files inside enabled library with shell metacharacters, comma, spaces & CJK must pass
+        let safe_jpg = enabled_root.join("Mom & Dad ^ %1, 旅遊照片.jpg");
+        let safe_mp4 = enabled_root.join("clip.mp4");
+        std::fs::write(&safe_jpg, b"jpg").unwrap();
+        std::fs::write(&safe_mp4, b"mp4").unwrap();
+        let validated = validate_external_target_path(&conn, &safe_jpg.to_string_lossy()).unwrap();
+        assert!(validated.is_file());
+        assert!(!validated.to_string_lossy().starts_with(r"\\?\"));
+        assert!(validate_external_target_path(&conn, &safe_mp4.to_string_lossy()).is_ok());
+
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
