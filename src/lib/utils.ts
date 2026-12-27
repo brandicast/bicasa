@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
+import { getHtmlLang, getResolvedLocale } from '@/i18n'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -37,7 +38,25 @@ export function formatDateTime(iso: string): string {
 
 export function formatShortDate(iso: string): string {
   const d = new Date(iso)
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+  if (Number.isNaN(d.getTime())) return iso
+  const resolved = getResolvedLocale()
+  if (resolved === 'zh-TW') {
+    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+  }
+  const tag = resolved === 'en' ? 'en-US' : getHtmlLang()
+  try {
+    return new Intl.DateTimeFormat(tag, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    }).format(d)
+  } catch {
+    return new Intl.DateTimeFormat('en-US', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    }).format(d)
+  }
 }
 
 export function getExtensionLabel(ext: string): string {

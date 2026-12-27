@@ -17,6 +17,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useT } from '@/i18n'
+import { localizeBackendError } from '@/i18n/localizeBackend'
 import { backend, bicasaRawMediaUrl, saveFileDialog } from '@/lib/backend'
 import { cn, formatFileSize } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
@@ -24,13 +26,13 @@ import type { AspectPreset, CropRecipe } from '@/types/bicasa'
 
 type DragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w'
 
-const PRESET_LIST: Array<{ key: AspectPreset; label: string; ratio?: number }> = [
-  { key: 'free', label: '自由' },
-  { key: 'original', label: '原始比例' },
-  { key: '1:1', label: '1:1', ratio: 1 },
-  { key: '4:3', label: '4:3', ratio: 4 / 3 },
-  { key: '3:2', label: '3:2', ratio: 3 / 2 },
-  { key: '16:9', label: '16:9', ratio: 16 / 9 },
+const PRESET_LIST: Array<{ key: AspectPreset; ratio?: number }> = [
+  { key: 'free' },
+  { key: 'original' },
+  { key: '1:1', ratio: 1 },
+  { key: '4:3', ratio: 4 / 3 },
+  { key: '3:2', ratio: 3 / 2 },
+  { key: '16:9', ratio: 16 / 9 },
 ]
 
 function clamp(val: number, min: number, max: number) {
@@ -38,6 +40,7 @@ function clamp(val: number, min: number, max: number) {
 }
 
 export function CropEditor() {
+  const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
@@ -150,10 +153,10 @@ export function CropEditor() {
     const recipe = buildCurrentRecipe()
     if (backendMode !== 'tauri') {
       setExportOpen(false)
-      pushToast(`已模擬匯出副本「${exportFilename}」（原圖保留完整）`, 'success')
+      pushToast(t('toast.exportCopyMock', { filename: exportFilename }), 'success')
       return
     }
-    const dest = await saveFileDialog(exportFilename, '匯出裁切副本')
+    const dest = await saveFileDialog(exportFilename, t('editor.saveCropCopyTitle'))
     if (!dest) return
     setIsExporting(true)
     try {
@@ -167,11 +170,15 @@ export function CropEditor() {
       })
       setExportOpen(false)
       pushToast(
-        `已匯出 ${res.width}×${res.height}（${formatFileSize(res.sizeBytes)}）· 原圖未變更`,
+        t('toast.exportCopyDone', {
+          w: res.width,
+          h: res.height,
+          size: formatFileSize(res.sizeBytes),
+        }),
         'success',
       )
     } catch (err) {
-      pushToast(`匯出失敗：${String(err)}`, 'error')
+      pushToast(t('toast.exportCopyFailed', { error: localizeBackendError(err, t) }), 'error')
     } finally {
       setIsExporting(false)
     }
@@ -194,9 +201,9 @@ export function CropEditor() {
       setOverwriteConfirm(false)
       await reloadMediaForCurrentView()
       exitCropMode()
-      pushToast(`已覆寫原檔（${res.width}×${res.height}）`, 'success')
+      pushToast(t('toast.overwriteDone', { w: res.width, h: res.height }), 'success')
     } catch (err) {
-      pushToast(`覆寫失敗：${String(err)}`, 'error')
+      pushToast(t('toast.overwriteFailed', { error: localizeBackendError(err, t) }), 'error')
     } finally {
       setIsExporting(false)
     }
@@ -429,10 +436,12 @@ export function CropEditor() {
       >
         <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5">
           <div className="min-w-0">
-            <div className="text-[13px] font-medium text-[var(--text-primary)] leading-tight">相片編輯</div>
-            <div className="text-[10px] text-[var(--text-muted)]">裁切 · 拉直 · 旋轉</div>
+            <div className="text-[13px] font-medium text-[var(--text-primary)] leading-tight">
+              {t('editor.panelTitle')}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">{t('editor.panelSubtitle')}</div>
           </div>
-          <Button variant="ghost" size="icon-sm" onClick={exitCropMode} aria-label="關閉編輯模式">
+          <Button variant="ghost" size="icon-sm" onClick={exitCropMode} aria-label={t('editor.closeAria')}>
             <X className="h-3.5 w-3.5" />
           </Button>
         </div>
@@ -442,7 +451,7 @@ export function CropEditor() {
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                比例預設
+                {t('editor.aspectPresets')}
               </span>
               <button
                 type="button"
@@ -454,10 +463,10 @@ export function CropEditor() {
                   }
                 }}
                 className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                title="切換橫向 / 直向"
+                title={t('editor.toggleOrientationTitle')}
               >
                 <ArrowLeftRight className="h-3 w-3" />
-                {portraitSwap ? '直向' : '橫向'}
+                {portraitSwap ? t('editor.orientationPortrait') : t('editor.orientationLandscape')}
               </button>
             </div>
             <div className="grid grid-cols-2 gap-1.5">
@@ -473,7 +482,11 @@ export function CropEditor() {
                       : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]',
                   )}
                 >
-                  {preset.label}
+                  {preset.key === 'free'
+                    ? t('editor.presetFree')
+                    : preset.key === 'original'
+                      ? t('editor.presetOriginal')
+                      : preset.key}
                 </button>
               ))}
             </div>
@@ -482,12 +495,12 @@ export function CropEditor() {
           {/* Straighten Slider */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between text-[12px]">
-              <span className="text-[var(--text-secondary)]">角度拉直</span>
+              <span className="text-[var(--text-secondary)]">{t('editor.straighten')}</span>
               <button
                 type="button"
                 onClick={() => setStraightenDeg(0)}
                 className="tabular-nums text-[12px] font-medium text-[var(--text-primary)] hover:text-[var(--accent-text)] cursor-pointer"
-                title="點此歸零"
+                title={t('editor.straightenResetTitle')}
               >
                 {straightenDeg > 0 ? `+${straightenDeg.toFixed(1)}°` : `${straightenDeg.toFixed(1)}°`}
               </button>
@@ -502,7 +515,7 @@ export function CropEditor() {
                   step={0.5}
                   value={[straightenDeg]}
                   onValueChange={([v]) => setStraightenDeg(v)}
-                  aria-label="角度拉直"
+                  aria-label={t('editor.straighten')}
                 />
               </div>
               {straightenDeg !== 0 && (
@@ -525,26 +538,26 @@ export function CropEditor() {
           {/* 90° Rotation */}
           <div className="space-y-2">
             <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              旋轉 90°
+              {t('editor.rotate90')}
             </span>
             <div className="flex gap-1.5">
               <Button
                 variant="default"
                 size="sm"
-                className="flex-1"
+                className="flex-1 whitespace-nowrap"
                 onClick={() => setRotate90((r) => (((r + 270) % 360) as 0 | 90 | 180 | 270))}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                向左 90°
+                {t('editor.rotateLeft')}
               </Button>
               <Button
                 variant="default"
                 size="sm"
-                className="flex-1"
+                className="flex-1 whitespace-nowrap"
                 onClick={() => setRotate90((r) => (((r + 90) % 360) as 0 | 90 | 180 | 270))}
               >
                 <RotateCw className="h-3.5 w-3.5" />
-                向右 90°
+                {t('editor.rotateRight')}
               </Button>
             </div>
           </div>
@@ -552,13 +565,13 @@ export function CropEditor() {
           {/* Estimated Output Dimensions */}
           <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-1.5">
             <div className="flex items-center justify-between text-[12px]">
-              <span className="text-[var(--text-secondary)]">預估輸出尺寸</span>
+              <span className="text-[var(--text-secondary)]">{t('editor.estimatedOutput')}</span>
               <span className="tabular-nums font-medium text-[var(--text-primary)]">
                 {outputWidth} × {outputHeight}
               </span>
             </div>
             <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-              <span>{rotated ? '旋轉後原圖尺寸' : '原圖尺寸'}</span>
+              <span>{rotated ? t('editor.rotatedOriginalSize') : t('editor.originalSize')}</span>
               <span className="tabular-nums">
                 {effW} × {effH}
               </span>
@@ -568,18 +581,18 @@ export function CropEditor() {
 
         {/* Sticky Actions */}
         <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3.5">
-          <Button variant="primary" className="w-full" onClick={() => void handleApply()} disabled={isSaving}>
+          <Button variant="primary" className="w-full whitespace-nowrap" onClick={() => void handleApply()} disabled={isSaving}>
             <Check className="h-4 w-4" />
-            {isSaving ? '儲存中…' : '套用（非破壞性儲存）'}
+            {isSaving ? t('editor.saving') : t('editor.applyNonDestructive')}
           </Button>
           <div className="flex gap-2">
-            <Button variant="default" size="sm" className="flex-1" onClick={() => void handleReset()} disabled={isSaving}>
+            <Button variant="default" size="sm" className="flex-1 whitespace-nowrap" onClick={() => void handleReset()} disabled={isSaving}>
               <RotateCcw className="h-3 w-3" />
-              重置回原圖
+              {t('editor.resetOriginal')}
             </Button>
-            <Button variant="outline" size="sm" className="flex-1" onClick={() => setExportOpen(true)}>
+            <Button variant="outline" size="sm" className="flex-1 whitespace-nowrap" onClick={() => setExportOpen(true)}>
               <Download className="h-3 w-3" />
-              另存新檔
+              {t('editor.saveAs')}
             </Button>
           </div>
         </div>
@@ -595,15 +608,15 @@ export function CropEditor() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>匯出編輯圖片</DialogTitle>
+            <DialogTitle>{t('editor.exportDialogTitle')}</DialogTitle>
             <DialogDescription>
-              為保護原始檔案，預設一律另存新檔副本；僅在下方明確勾選確認時才會覆寫原檔。
+              {t('editor.exportDialogDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
             {/* Format selector */}
             <div className="space-y-1.5">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">輸出格式</span>
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">{t('editor.outputFormat')}</span>
               <div className="grid grid-cols-3 gap-1.5">
                 {(['jpg', 'png', 'webp'] as const).map((fmt) => (
                   <button
@@ -627,7 +640,7 @@ export function CropEditor() {
             {exportFormat !== 'png' && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[12px]">
-                  <span className="text-[var(--text-secondary)]">壓縮品質</span>
+                  <span className="text-[var(--text-secondary)]">{t('editor.quality')}</span>
                   <span className="tabular-nums font-medium text-[var(--text-primary)]">
                     {exportQuality}%
                   </span>
@@ -644,11 +657,11 @@ export function CropEditor() {
 
             <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-1.5 text-[12px]">
               <div className="flex justify-between gap-2">
-                <span className="text-[var(--text-secondary)]">建議新檔名</span>
+                <span className="text-[var(--text-secondary)]">{t('editor.suggestedFilename')}</span>
                 <span className="truncate font-medium text-[var(--text-primary)]">{exportFilename}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[var(--text-secondary)]">輸出解析度</span>
+                <span className="text-[var(--text-secondary)]">{t('editor.outputResolution')}</span>
                 <span className="tabular-nums text-[var(--text-primary)]">
                   {outputWidth} × {outputHeight} px
                 </span>
@@ -657,11 +670,11 @@ export function CropEditor() {
 
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setExportOpen(false)} disabled={isExporting}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button variant="primary" onClick={() => void handleExportCopy()} disabled={isExporting}>
                 <Download className="h-3.5 w-3.5" />
-                {isExporting ? '匯出中…' : '選擇位置並匯出副本'}
+                {isExporting ? t('editor.exporting') : t('editor.chooseLocationExport')}
               </Button>
             </div>
 
@@ -671,10 +684,10 @@ export function CropEditor() {
                 <div className="rounded-[8px] border border-[rgba(239,68,68,0.28)] bg-[var(--danger-soft)] p-3 space-y-2.5">
                   <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--danger-text)]">
                     <AlertTriangle className="h-3.5 w-3.5" />
-                    覆寫原檔（進階・不可復原）
+                    {t('editor.overwriteSectionTitle')}
                   </div>
                   <p className="text-[11px] leading-relaxed text-[var(--danger-text)]">
-                    覆寫原檔會重新編碼影像，原始 EXIF（拍攝日期、相機、GPS）與 ICC 色彩設定檔將會永久移除且無法復原。
+                    {t('editor.overwriteWarning')}
                   </p>
                   <label className="flex items-start gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer">
                     <input
@@ -685,7 +698,7 @@ export function CropEditor() {
                       onChange={(e) => setOverwriteConfirm(e.target.checked)}
                       className="mt-0.5 accent-[#ef4444]"
                     />
-                    <span>我了解此操作將永久覆寫「{item.filename}」原始檔案且無法復原</span>
+                    <span>{t('editor.overwriteConfirmLabel', { filename: item.filename })}</span>
                   </label>
                   <Button
                     variant="danger"
@@ -694,12 +707,12 @@ export function CropEditor() {
                     onClick={() => void handleOverwriteOriginal()}
                     className="w-full"
                   >
-                    確認永久覆寫原檔
+                    {t('editor.overwriteButton')}
                   </Button>
                 </div>
               ) : (
                 <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                  此格式（{item.ext.toUpperCase()}）不支援直接覆寫原檔，僅支援 JPG / PNG / WebP 格式；請使用上方「選擇位置並匯出副本」另存新檔。
+                  {t('editor.overwriteUnsupported', { ext: item.ext.toUpperCase() })}
                 </div>
               ))}
           </div>

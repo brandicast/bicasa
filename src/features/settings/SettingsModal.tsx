@@ -5,8 +5,10 @@ import {
   Cpu,
   Database,
   Download,
+  FileCode2,
   FolderOpen,
   FolderPlus,
+  Globe,
   HardDrive,
   Keyboard,
   Palette,
@@ -20,12 +22,20 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react'
-import { BICASA_THEMES } from '@/lib/themes'
+import { useLocale, useT, type TranslateFn } from '@/i18n'
+import { localizeAiModel, localizeBackendError, localizePlugin } from '@/i18n/localizeBackend'
+import {
+  BICASA_THEMES,
+  getLocalizedThemeName,
+  getLocalizedThemeSubtitle,
+} from '@/lib/themes'
 import {
   backend,
   pickDirectoryDialog,
   pickExecutableDialog,
   pickFileDialog,
+  pickJsonFileDialog,
+  saveJsonFileDialog,
 } from '@/lib/backend'
 import {
   Dialog,
@@ -42,55 +52,28 @@ import { cn, formatFileSize } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { AiModelProfile, PluginCategory, SettingsTab } from '@/types/bicasa'
 
-const CATEGORY_META: Record<PluginCategory, { title: string; subtitle: string }> = {
-  decoder: {
-    title: '媒體解碼外掛 (MediaDecoderPlugin)',
-    subtitle: '讓核心保持輕量，按需支援 HEIC、RAW 與舊款 AVI/WMV 影音格式。',
-  },
-  editor: {
-    title: '影像編輯外掛 (EditPlugin)',
-    subtitle: '全數採用非破壞性 JSON Recipe 紀錄，不覆寫原始檔案。',
-  },
-  search: {
-    title: '搜尋與 AI 提供者 (SearchProvider)',
-    subtitle: '統一接入關鍵字 FTS5、人臉辨識與未來的 CLIP/LLM 語意搜圖。',
-  },
-}
-
-const SHORTCUTS = [
-  { key: '[', desc: '收合 / 展開左側邊欄（預設開）' },
-  { key: 'i / ]', desc: '收合 / 展開右側 Metadata 資訊面板（預設收）' },
-  { key: 'Enter / Space', desc: '從 Grid 開啟選中照片進入 Lightbox' },
-  { key: 'Esc', desc: '退出裁切 / 關閉 Lightbox 返回 Grid / 關閉搜尋' },
-  { key: '← / →', desc: 'Lightbox 切換上一張 / 下一張（Grid 移動焦點）' },
-  { key: 'F', desc: '切換收藏（Favorite）' },
-  { key: 'C', desc: '在 Lightbox 進入相片編輯模式' },
-  { key: 'O', desc: '切換顯示 / 隱藏人臉框 Overlay' },
-  { key: 'Ctrl+K', desc: '開啟統一搜尋 / 命令面板' },
-  { key: 'Ctrl + 滾輪', desc: '在縮圖牆快速放大 / 縮小縮圖（連動頂部滑桿）' },
-  { key: '0 / 1', desc: 'Lightbox 切換 Fit 適應視窗 / 100% 尺寸' },
-]
-
-function stageLabel(stage: string): string {
+function stageLabel(stage: string, translate: TranslateFn): string {
   switch (stage) {
     case 'downloading':
-      return '下載中…'
+      return translate('settings.stageDownloading')
     case 'extracting':
-      return '安全解壓模型檔…'
+      return translate('settings.stageExtracting')
     case 'verifying':
-      return '計算 SHA-256 驗證…'
+      return translate('settings.stageVerifying')
     case 'done':
-      return '完成'
+      return translate('settings.stageDone')
     case 'cancelled':
-      return '已取消'
+      return translate('settings.stageCancelled')
     case 'error':
-      return '失敗'
+      return translate('settings.stageError')
     default:
       return stage
   }
 }
 
 export function SettingsModal() {
+  const t = useT()
+  const { localePref, resolvedLocale, customLocales } = useLocale()
   const open = useBicasaStore((s) => s.settingsOpen)
   const tab = useBicasaStore((s) => s.settingsTab)
   const setSettingsOpen = useBicasaStore((s) => s.setSettingsOpen)
@@ -156,7 +139,49 @@ export function SettingsModal() {
   const setGridColumns = useBicasaStore((s) => s.setGridColumns)
   const themeId = useBicasaStore((s) => s.themeId)
   const setThemeId = useBicasaStore((s) => s.setThemeId)
+  const setLocalePref = useBicasaStore((s) => s.setLocalePref)
+  const refreshCustomLocales = useBicasaStore((s) => s.refreshCustomLocales)
+  const importCustomLocale = useBicasaStore((s) => s.importCustomLocale)
+  const deleteCustomLocale = useBicasaStore((s) => s.deleteCustomLocale)
+  const exportLocaleTemplate = useBicasaStore((s) => s.exportLocaleTemplate)
+  const openLocalesDir = useBicasaStore((s) => s.openLocalesDir)
   const pushToast = useBicasaStore((s) => s.pushToast)
+
+  const categoryMeta: Record<PluginCategory, { title: string; subtitle: string }> = {
+    decoder: {
+      title: t('settings.pluginCatDecoderTitle'),
+      subtitle: t('settings.pluginCatDecoderSubtitle'),
+    },
+    editor: {
+      title: t('settings.pluginCatEditorTitle'),
+      subtitle: t('settings.pluginCatEditorSubtitle'),
+    },
+    search: {
+      title: t('settings.pluginCatSearchTitle'),
+      subtitle: t('settings.pluginCatSearchSubtitle'),
+    },
+  }
+
+  const shortcuts = [
+    { key: '[', desc: t('settings.shortcutLeftSidebar') },
+    { key: 'i / ]', desc: t('settings.shortcutRightInspector') },
+    { key: 'Enter / Space', desc: t('settings.shortcutOpenLightbox') },
+    { key: 'Esc', desc: t('settings.shortcutEscape') },
+    { key: '← / →', desc: t('settings.shortcutArrows') },
+    { key: 'F', desc: t('settings.shortcutFavorite') },
+    { key: 'C', desc: t('settings.shortcutCrop') },
+    { key: 'O', desc: t('settings.shortcutFaceOverlay') },
+    { key: 'Ctrl+K', desc: t('settings.shortcutSearch') },
+    { key: 'Ctrl + Wheel', desc: t('settings.shortcutCtrlWheel') },
+    { key: '0 / 1', desc: t('settings.shortcutZoom') },
+  ]
+
+  const resolvedLocaleLabel = (() => {
+    if (resolvedLocale === 'zh-TW') return '繁體中文 (zh-TW)'
+    if (resolvedLocale === 'en') return 'English (en)'
+    const pack = customLocales.find((p) => p.meta.code.toLowerCase() === resolvedLocale.toLowerCase())
+    return pack ? `${pack.meta.nativeName} (${pack.meta.code})` : resolvedLocale
+  })()
 
   const [newRootPath, setNewRootPath] = useState('')
   const [cachePathDraft, setCachePathDraft] = useState(cacheDir)
@@ -242,7 +267,7 @@ export function SettingsModal() {
         await switchAiModel(model.id, false)
       }
     } catch (err) {
-      pushToast(`檢查既有模型資料失敗：${String(err)}`, 'error')
+      pushToast(t('toast.checkOtherModelFailed', { error: localizeBackendError(err, t) }), 'error')
     }
   }
 
@@ -260,25 +285,25 @@ export function SettingsModal() {
 
   const providerBadgeText = (() => {
     if (backendMode !== 'tauri') {
-      return hardwareMode === 'directml' ? 'DirectML（模擬）' : '純 CPU 模式（模擬）'
+      return hardwareMode === 'directml' ? t('settings.providerMockDml') : t('settings.providerMockCpu')
     }
-    if (!aiStatus) return '偵測中…'
+    if (!aiStatus) return t('settings.providerProbing')
     if (aiStatus.activeProvider === 'directml') {
       return `DirectML${aiStatus.deviceName ? ` · ${aiStatus.deviceName}` : ''}`
     }
     if (aiStatus.activeProvider === 'cpu') {
-      return '純 CPU 模式'
+      return t('settings.providerCpu')
     }
-    return '後端不可用'
+    return t('settings.providerUnavailable')
   })()
 
   return (
     <Dialog open={open} onOpenChange={setSettingsOpen}>
       <DialogContent className="top-[9vh] translate-y-0 animate-dialog-top-in flex h-[min(680px,82vh)] max-w-3xl flex-col overflow-hidden p-0">
         <DialogHeader className="border-b border-[var(--border-subtle)] px-6 py-4">
-          <DialogTitle>設定</DialogTitle>
+          <DialogTitle>{t('settings.title')}</DialogTitle>
           <DialogDescription>
-            管理圖庫根目錄、儲存與快取空間、外掛模組、AI 硬體加速與介面主題。
+            {t('settings.description')}
           </DialogDescription>
         </DialogHeader>
 
@@ -291,23 +316,23 @@ export function SettingsModal() {
             <TabsList>
               <TabsTrigger value="general" className="gap-1.5">
                 <FolderOpen className="h-3.5 w-3.5" />
-                圖庫
+                {t('settings.tabLibrary')}
               </TabsTrigger>
               <TabsTrigger value="storage" className="gap-1.5">
                 <HardDrive className="h-3.5 w-3.5" />
-                儲存與快取
+                {t('settings.tabStorage')}
               </TabsTrigger>
               <TabsTrigger value="plugins" className="gap-1.5">
                 <Puzzle className="h-3.5 w-3.5" />
-                外掛管理
+                {t('settings.tabPlugins')}
               </TabsTrigger>
               <TabsTrigger value="ai" className="gap-1.5">
                 <Cpu className="h-3.5 w-3.5" />
-                AI 與硬體
+                {t('settings.tabAi')}
               </TabsTrigger>
               <TabsTrigger value="appearance" className="gap-1.5">
                 <Keyboard className="h-3.5 w-3.5" />
-                外觀與快捷鍵
+                {t('settings.tabAppearance')}
               </TabsTrigger>
             </TabsList>
           </div>
@@ -316,7 +341,7 @@ export function SettingsModal() {
             {/* Tab 1: Library */}
             <TabsContent value="general" className="space-y-5">
               <section className="space-y-2.5">
-                <h3 className="text-[13px] font-medium text-[var(--text-primary)]">圖庫根目錄</h3>
+                <h3 className="text-[13px] font-medium text-[var(--text-primary)]">{t('settings.libraryRootsTitle')}</h3>
 
                 <div className="space-y-2">
                   {libraryRoots.map((root) => (
@@ -329,7 +354,7 @@ export function SettingsModal() {
                           {root.path}
                         </div>
                         <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                          {root.folderCount} 個已索引資料夾 · {root.mediaCount} 個媒體項目
+                          {t('settings.rootStats', { folders: root.folderCount, media: root.mediaCount })}
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
@@ -340,19 +365,19 @@ export function SettingsModal() {
                               size="sm"
                               onClick={() => {
                                 startIndexRoot(root.id)
-                                pushToast(`已開始背景掃描「${root.path}」`, 'info')
+                                pushToast(t('toast.scanStartBg', { path: root.path }), 'info')
                               }}
-                              title="遞迴掃描所有子目錄"
+                              title={t('settings.scanSubdirsTitle')}
                             >
                               <RefreshCw className="h-3 w-3" />
-                              掃描
+                              {t('settings.scanButton')}
                             </Button>
                             <Button
                               variant="ghost"
                               size="icon-sm"
                               onClick={() => void removeLibraryRoot(root.id)}
                               className="text-[var(--text-muted)] hover:text-[var(--danger-text)]"
-                              title="從圖庫移除（不會刪除硬碟原檔）"
+                              title={t('settings.removeRootTitle')}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </Button>
@@ -360,7 +385,7 @@ export function SettingsModal() {
                         )}
                         {backendMode !== 'tauri' && (
                           <span className="rounded bg-[var(--success-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--success-text)]">
-                            模擬
+                            {t('common.simulated')}
                           </span>
                         )}
                       </div>
@@ -368,7 +393,7 @@ export function SettingsModal() {
                   ))}
                   {libraryRoots.length === 0 && (
                     <div className="rounded-[10px] border border-dashed border-[var(--border-strong)] px-4 py-5 text-center text-[12px] text-[var(--text-muted)]">
-                      尚未加入任何圖庫根目錄，請點擊下方「瀏覽…」選擇資料夾，或直接輸入路徑後按「新增目錄」。
+                      {t('settings.noRoots')}
                     </div>
                   )}
                 </div>
@@ -386,7 +411,7 @@ export function SettingsModal() {
                     name="libraryRootPath"
                     value={newRootPath}
                     onChange={(e) => setNewRootPath(e.target.value)}
-                    placeholder="輸入新目錄路徑，例如 D:\Photos 或 Z:\"
+                    placeholder={t('settings.newRootPlaceholder')}
                     className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   />
                   {backendMode === 'tauri' && (
@@ -395,17 +420,17 @@ export function SettingsModal() {
                       variant="default"
                       size="md"
                       onClick={async () => {
-                        const picked = await pickDirectoryDialog('選擇照片圖庫資料夾')
+                        const picked = await pickDirectoryDialog(t('settings.pickRootTitle'))
                         if (picked) setNewRootPath(picked)
                       }}
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
-                      瀏覽…
+                      {t('common.browse')}
                     </Button>
                   )}
                   <Button type="submit" variant="primary" size="md" disabled={!newRootPath.trim()}>
                     <FolderPlus className="h-3.5 w-3.5" />
-                    新增目錄
+                    {t('settings.addRootButton')}
                   </Button>
                 </form>
 
@@ -413,16 +438,16 @@ export function SettingsModal() {
                   <div className="flex items-center justify-between gap-4 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
                     <div className="min-w-0">
                       <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                        背景索引
+                        {t('settings.gentleIndexTitle')}
                       </div>
                       <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                        以單執行緒搭配節流間隔（450ms）緩慢補齊未掃描子資料夾，避免拉高硬碟或 NAS 負載；關閉後僅在手動點開或按重新整理時才掃描。
+                        {t('settings.gentleIndexDesc')}
                       </div>
                     </div>
                     <Switch
                       checked={gentleBgIndex}
                       onCheckedChange={(checked) => void setGentleBgIndex(checked)}
-                      aria-label="背景索引"
+                      aria-label={t('settings.gentleIndexTitle')}
                     />
                   </div>
                 )}
@@ -437,7 +462,7 @@ export function SettingsModal() {
                   <div>
                     <div className="flex items-center gap-2">
                       <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                        縮圖與預覽快取
+                        {t('settings.thumbCacheTitle')}
                       </h3>
                       <span
                         className={cn(
@@ -447,13 +472,16 @@ export function SettingsModal() {
                             : 'bg-[var(--bg-chip)] text-[var(--text-muted)]',
                         )}
                       >
-                        {isCustomCacheDir ? '自訂路徑' : '預設路徑'}
+                        {isCustomCacheDir ? t('common.customPath') : t('common.defaultPath')}
                       </span>
                     </div>
                     <p className="mt-0.5 tabular-nums text-[11px] text-[var(--text-muted)]">
                       {backendMode === 'tauri'
-                        ? `目前已快取 ${cacheFileCount} 個檔案 · 佔用 ${formatFileSize(cacheTotalBytes)}`
-                        : '預設位於 %LOCALAPPDATA%\\Bicasa\\cache（支援自訂到其他 SSD 磁碟）'}
+                        ? t('settings.thumbCacheStats', {
+                            count: cacheFileCount,
+                            size: formatFileSize(cacheTotalBytes),
+                          })
+                        : t('settings.thumbCacheDefaultHint')}
                     </p>
                   </div>
                   <Button
@@ -462,7 +490,7 @@ export function SettingsModal() {
                     onClick={() => void clearCacheNow()}
                   >
                     <Trash2 className="h-3 w-3" />
-                    清理快取
+                    {t('settings.clearCache')}
                   </Button>
                 </div>
 
@@ -473,7 +501,7 @@ export function SettingsModal() {
                       name="cacheDir"
                       value={cachePathDraft}
                       onChange={(e) => setCachePathDraft(e.target.value)}
-                      placeholder="輸入縮圖快取資料夾路徑，例如 D:\BicasaCache"
+                      placeholder={t('settings.cacheDirPlaceholder')}
                       className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                     />
                     {backendMode === 'tauri' && (
@@ -482,12 +510,12 @@ export function SettingsModal() {
                         variant="default"
                         size="md"
                         onClick={async () => {
-                          const picked = await pickDirectoryDialog('選擇縮圖與預覽快取目錄', cacheDir)
+                          const picked = await pickDirectoryDialog(t('settings.pickCacheDirTitle'), cacheDir)
                           if (picked) setCachePathDraft(picked)
                         }}
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
-                        瀏覽…
+                        {t('common.browse')}
                       </Button>
                     )}
                     <Button
@@ -497,12 +525,12 @@ export function SettingsModal() {
                       disabled={isMigratingCache || !cachePathDraft.trim() || cachePathDraft.trim() === cacheDir}
                       onClick={() => requestCacheDirChange(cachePathDraft.trim(), cachePathDraft.trim())}
                     >
-                      套用
+                      {t('common.apply')}
                     </Button>
                   </div>
 
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                    <span className="truncate">預設位置：{defaultCacheDir}</span>
+                    <span className="truncate">{t('settings.defaultLocation', { path: defaultCacheDir })}</span>
                     {isCustomCacheDir && (
                       <button
                         type="button"
@@ -511,7 +539,7 @@ export function SettingsModal() {
                         className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        重設為預設
+                        {t('common.resetToDefault')}
                       </button>
                     )}
                   </div>
@@ -519,7 +547,7 @@ export function SettingsModal() {
 
                 <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between text-[12px]">
-                    <span className="text-[var(--text-secondary)]">縮圖快取 LRU 容量上限</span>
+                    <span className="text-[var(--text-secondary)]">{t('settings.cacheLimitLabel')}</span>
                     <span className="tabular-nums font-medium text-[var(--text-primary)]">
                       {cacheLimitGb} GB
                     </span>
@@ -541,13 +569,13 @@ export function SettingsModal() {
               <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <ScanFace className="h-4 w-4 text-[var(--accent-text)]" />
                       <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                        人臉頭像與掃描資料
+                        {t('settings.faceDataTitle')}
                       </h3>
                       <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                        不隨縮圖快取清除
+                        {t('settings.faceDataBadge')}
                       </span>
                     </div>
                     <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
@@ -559,7 +587,7 @@ export function SettingsModal() {
                       {formatFileSize(storageOverview?.faceThumbs.totalBytes ?? 0)}
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      {storageOverview?.faceThumbs.fileCount ?? 0} 個頭像檔
+                      {t('settings.faceThumbFiles', { count: storageOverview?.faceThumbs.fileCount ?? 0 })}
                     </div>
                   </div>
                 </div>
@@ -569,25 +597,25 @@ export function SettingsModal() {
                     <div className="tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
                       {storageOverview?.faceThumbs.scannedImages ?? 0}
                     </div>
-                    <div className="text-[10px] text-[var(--text-muted)]">已掃描</div>
+                    <div className="text-[10px] text-[var(--text-muted)]">{t('settings.statScanned')}</div>
                   </div>
                   <div className="rounded-[8px] bg-[var(--bg-canvas)] px-2 py-2">
                     <div className="tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
                       {storageOverview?.faceThumbs.pendingImages ?? 0}
                     </div>
-                    <div className="text-[10px] text-[var(--text-muted)]">待掃描</div>
+                    <div className="text-[10px] text-[var(--text-muted)]">{t('settings.statPending')}</div>
                   </div>
                   <div className="rounded-[8px] bg-[var(--bg-canvas)] px-2 py-2">
                     <div className="tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
                       {storageOverview?.faceThumbs.errorImages ?? 0}
                     </div>
-                    <div className="text-[10px] text-[var(--text-muted)]">失敗</div>
+                    <div className="text-[10px] text-[var(--text-muted)]">{t('settings.statErrors')}</div>
                   </div>
                   <div className="rounded-[8px] bg-[var(--bg-canvas)] px-2 py-2">
                     <div className="tabular-nums text-[13px] font-semibold text-[var(--accent-text)]">
                       {storageOverview?.faceThumbs.totalFaces ?? 0}
                     </div>
-                    <div className="text-[10px] text-[var(--text-muted)]">偵測臉數</div>
+                    <div className="text-[10px] text-[var(--text-muted)]">{t('settings.statFaces')}</div>
                   </div>
                 </div>
 
@@ -600,7 +628,7 @@ export function SettingsModal() {
                       onClick={() => void resetFaceData('errors_only')}
                     >
                       <RotateCcw className="h-3 w-3" />
-                      重試失敗項
+                      {t('settings.retryFailed')}
                     </Button>
                     <Button
                       variant="danger"
@@ -608,7 +636,7 @@ export function SettingsModal() {
                       onClick={() => setConfirmClearAllFaces(true)}
                     >
                       <Trash2 className="h-3 w-3" />
-                      清空人臉資料
+                      {t('settings.clearAllFaceData')}
                     </Button>
                   </div>
                 )}
@@ -618,10 +646,10 @@ export function SettingsModal() {
               <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Cpu className="h-4 w-4 text-[var(--accent-text)]" />
                       <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                        AI 模型檔案
+                        {t('settings.aiModelsStorageTitle')}
                       </h3>
                       <span
                         className={cn(
@@ -631,16 +659,16 @@ export function SettingsModal() {
                             : 'bg-[var(--bg-chip)] text-[var(--text-muted)]',
                         )}
                       >
-                        {storageOverview?.aiModels.isCustom ? '自訂路徑' : '預設路徑'}
+                        {storageOverview?.aiModels.isCustom ? t('common.customPath') : t('common.defaultPath')}
                       </span>
                       {storageOverview?.aiModels.activeProfile && (
                         <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
-                          使用中：{storageOverview.aiModels.activeProfile}
+                          {t('common.active')}: {storageOverview.aiModels.activeProfile}
                         </span>
                       )}
                     </div>
                     <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                      僅限本機磁碟或 SSD，不支援網路磁碟機或 UNC 路徑。
+                      {t('settings.aiModelsLocalOnly')}
                     </p>
                   </div>
                   <div className="text-right tabular-nums shrink-0">
@@ -648,7 +676,7 @@ export function SettingsModal() {
                       {formatFileSize(modelsTotalBytes)}
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      {installedModelCount} 組已安裝
+                      {t('settings.aiModelsInstalledCount', { count: installedModelCount })}
                     </div>
                   </div>
                 </div>
@@ -660,7 +688,7 @@ export function SettingsModal() {
                       name="aiModelsDir"
                       value={modelsPathDraft}
                       onChange={(e) => setModelsPathDraft(e.target.value)}
-                      placeholder="輸入 AI 模型存放路徑，例如 D:\BicasaModels"
+                      placeholder={t('settings.modelsDirPlaceholder')}
                       className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                     />
                     {backendMode === 'tauri' && (
@@ -671,14 +699,14 @@ export function SettingsModal() {
                         disabled={isMigratingModels || isAnyModelDownloading}
                         onClick={async () => {
                           const picked = await pickDirectoryDialog(
-                            '選擇 AI 模型存放資料夾',
+                            t('settings.pickModelsDirTitle'),
                             storageOverview?.aiModels.dir,
                           )
                           if (picked) setModelsPathDraft(picked)
                         }}
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
-                        瀏覽…
+                        {t('common.browse')}
                       </Button>
                     )}
                     <Button
@@ -695,12 +723,14 @@ export function SettingsModal() {
                         requestModelsDirChange(modelsPathDraft.trim(), modelsPathDraft.trim())
                       }
                     >
-                      套用
+                      {t('common.apply')}
                     </Button>
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
                     <span className="truncate">
-                      預設位置：{storageOverview?.aiModels.defaultDir ?? '%LOCALAPPDATA%\\Bicasa\\models'}
+                      {t('settings.defaultLocation', {
+                        path: storageOverview?.aiModels.defaultDir ?? '%LOCALAPPDATA%\\Bicasa\\models',
+                      })}
                     </span>
                     {storageOverview?.aiModels.isCustom && (
                       <button
@@ -715,7 +745,7 @@ export function SettingsModal() {
                         className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        重設為預設
+                        {t('common.resetToDefault')}
                       </button>
                     )}
                   </div>
@@ -744,7 +774,7 @@ export function SettingsModal() {
                               }
                             }}
                             className="text-[var(--text-muted)] hover:text-[var(--danger-text)] cursor-pointer"
-                            title={`移除 ${p.id}`}
+                            title={t('settings.removeModelTitle', { id: p.id })}
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -752,7 +782,7 @@ export function SettingsModal() {
                       ))}
                   </div>
                   <Button variant="default" size="sm" onClick={() => setSettingsTab('ai')}>
-                    前往 AI 設定
+                    {t('settings.goAiTab')}
                   </Button>
                 </div>
               </section>
@@ -763,10 +793,10 @@ export function SettingsModal() {
                   <div className="flex items-center gap-2">
                     <Database className="h-4 w-4 text-[var(--text-muted)]" />
                     <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                      主資料庫 (bicasa.db)
+                      {t('settings.databaseTitle')}
                     </h3>
                     <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                      唯讀
+                      {t('common.readOnly')}
                     </span>
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
@@ -781,13 +811,13 @@ export function SettingsModal() {
 
             {/* Tab 3: Plugins */}
             <TabsContent value="plugins" className="space-y-6">
-              <div className="flex items-center justify-between rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3.5 py-2.5">
                 <div className="text-[12px] text-[var(--text-secondary)]">
-                  系統會自動偵測 PATH 上的 FFmpeg / libheif / ImageMagick / dcraw，亦可為解碼外掛手動指定執行檔路徑。
+                  {t('settings.pluginsHint')}
                 </div>
-                <Button variant="default" size="sm" onClick={() => void recheckPlugins()} className="shrink-0 ml-3">
+                <Button variant="default" size="sm" onClick={() => void recheckPlugins()} className="shrink-0">
                   <RefreshCw className="h-3 w-3" />
-                  重新檢查
+                  {t('settings.recheckPlugins')}
                 </Button>
               </div>
 
@@ -797,14 +827,16 @@ export function SettingsModal() {
                   <section key={cat} className="space-y-2.5">
                     <div>
                       <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-                        {CATEGORY_META[cat].title}
+                        {categoryMeta[cat].title}
                       </h3>
                       <p className="text-[11px] text-[var(--text-muted)]">
-                        {CATEGORY_META[cat].subtitle}
+                        {categoryMeta[cat].subtitle}
                       </p>
                     </div>
                     <div className="space-y-2">
-                      {list.map((plugin) => (
+                      {list.map((plugin) => {
+                        const lp = localizePlugin(plugin, t)
+                        return (
                         <div
                           key={plugin.id}
                           className="flex flex-col gap-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
@@ -813,11 +845,11 @@ export function SettingsModal() {
                             <div className="min-w-0 flex-1 space-y-1.5">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                                  {plugin.name}
+                                  {lp.name}
                                 </span>
                                 {plugin.builtIn && (
                                   <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                                    核心內建
+                                    {t('settings.pluginBuiltIn')}
                                   </span>
                                 )}
                                 {plugin.healthStatus !== 'planned' && (
@@ -829,24 +861,20 @@ export function SettingsModal() {
                                       plugin.healthStatus === 'missing' && 'bg-[var(--danger-soft)] text-[var(--danger-text)]',
                                     )}
                                   >
-                                    {plugin.healthStatus === 'healthy'
-                                      ? '正常'
-                                      : plugin.healthStatus === 'disabled'
-                                        ? '已停用'
-                                        : '未安裝'}
+                                    {lp.healthStatusLabel}
                                   </span>
                                 )}
                               </div>
                               <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                                {plugin.description}
+                                {lp.description}
                               </p>
-                              {plugin.healthDetail && (
-                                <p className="truncate text-[11px] text-[var(--text-muted)]" title={plugin.healthDetail}>
-                                  {plugin.healthDetail}
+                              {lp.healthDetail && (
+                                <p className="truncate text-[11px] text-[var(--text-muted)]" title={lp.healthDetail}>
+                                  {lp.healthDetail}
                                 </p>
                               )}
                               <div className="flex flex-wrap gap-1 pt-0.5">
-                                {plugin.capabilities.map((cap) => (
+                                {lp.capabilities.map((cap) => (
                                   <span
                                     key={cap}
                                     className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
@@ -865,20 +893,24 @@ export function SettingsModal() {
                                   onClick={() => setSettingsTab('ai')}
                                 >
                                   <Cpu className="h-3 w-3" />
-                                  {plugin.healthStatus === 'healthy' ? '管理模型' : '前往 AI 下載'}
+                                  {plugin.healthStatus === 'healthy'
+                                    ? t('settings.pluginManageModels')
+                                    : t('settings.pluginGoDownloadAi')}
                                 </Button>
                               ) : plugin.installed ? (
                                 <Switch
                                   checked={plugin.enabled}
                                   onCheckedChange={() => togglePlugin(plugin.id)}
-                                  aria-label={`切換 ${plugin.name}`}
+                                  aria-label={t('settings.pluginToggleAria', { name: lp.name })}
                                 />
                               ) : plugin.healthStatus === 'planned' ? (
                                 <span className="inline-flex items-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)] select-none">
-                                  規劃中
+                                  {t('settings.pluginStatusPlanned')}
                                 </span>
                               ) : (
-                                <span className="text-[11px] text-[var(--text-muted)]">待指定工具</span>
+                                <span className="text-[11px] text-[var(--text-muted)]">
+                                  {t('settings.pluginAwaitingTool')}
+                                </span>
                               )}
                             </div>
                           </div>
@@ -889,13 +921,15 @@ export function SettingsModal() {
                                 variant="ghost"
                                 size="sm"
                                 onClick={async () => {
-                                  const exe = await pickExecutableDialog(`選擇 ${plugin.name} 執行檔`)
+                                  const exe = await pickExecutableDialog(
+                                    t('settings.pluginPickExeTitle', { name: lp.name }),
+                                  )
                                   if (exe) await setPluginExecutable(plugin.id, exe)
                                 }}
                                 className="text-[11px] text-[var(--text-secondary)]"
                               >
                                 <FolderOpen className="h-3 w-3" />
-                                指定執行檔路徑…
+                                {t('settings.pluginPickExe')}
                               </Button>
                               {plugin.executablePath && (
                                 <button
@@ -904,13 +938,14 @@ export function SettingsModal() {
                                   className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
                                 >
                                   <RotateCcw className="h-3 w-3" />
-                                  改回自動偵測
+                                  {t('settings.pluginResetAutoDetect')}
                                 </button>
                               )}
                             </div>
                           )}
                         </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   </section>
                 )
@@ -924,10 +959,10 @@ export function SettingsModal() {
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                      ONNX Runtime 推論後端
+                      {t('settings.aiRuntimeTitle')}
                     </h3>
                     <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      Windows 預設自動優先 DirectML（支援 AMD / NVIDIA / Intel 顯卡），無法啟用時無縫降級純 CPU。
+                      {t('settings.aiRuntimeDesc')}
                     </p>
                   </div>
                   <span
@@ -958,7 +993,9 @@ export function SettingsModal() {
                 {aiStatus?.fallbackReason && (
                   <div className="flex items-start gap-2 rounded-[8px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[11px] text-[var(--warning-text)]">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span className="leading-relaxed">{aiStatus.fallbackReason}</span>
+                    <span className="leading-relaxed">
+                      {localizeBackendError(aiStatus.fallbackReason, t)}
+                    </span>
                   </div>
                 )}
 
@@ -980,10 +1017,10 @@ export function SettingsModal() {
                     )}
                   >
                     <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                      自動偵測 · DirectML
+                      {t('settings.hwModeDmlTitle')}
                     </div>
                     <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                      推薦：支援 AMD / NVIDIA / Intel 顯卡
+                      {t('settings.hwModeDmlDesc')}
                     </div>
                   </button>
                   <button
@@ -1003,10 +1040,10 @@ export function SettingsModal() {
                     )}
                   >
                     <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                      強制純 CPU 模式
+                      {t('settings.hwModeCpuTitle')}
                     </div>
                     <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                      適合無獨顯筆電或排錯測試
+                      {t('settings.hwModeCpuDesc')}
                     </div>
                   </button>
                 </div>
@@ -1014,9 +1051,9 @@ export function SettingsModal() {
                 <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-[12px]">
-                      <span className="text-[var(--text-primary)]">CPU Worker 執行緒上限</span>
+                      <span className="text-[var(--text-primary)]">{t('settings.cpuThreadsLabel')}</span>
                       <span className="tabular-nums text-[var(--text-secondary)]">
-                        {cpuThreadsDraft} 執行緒
+                        {t('settings.cpuThreadsValue', { count: cpuThreadsDraft })}
                       </span>
                     </div>
                     <Slider
@@ -1035,13 +1072,13 @@ export function SettingsModal() {
                     />
                   </div>
 
-                  <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
+                  <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3">
                     <div>
                       <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                        捲動縮圖牆或播放影片時自動讓位
+                        {t('settings.pauseAiOnBrowseTitle')}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)]">
-                        偵測瀏覽操作時暫停背景掃描 1.5 秒，確保介面維持 60fps。
+                        {t('settings.pauseAiOnBrowseDesc')}
                       </div>
                     </div>
                     <Switch
@@ -1063,29 +1100,33 @@ export function SettingsModal() {
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                      人臉辨識模型（InsightFace ONNX）
+                      {t('settings.faceModelsTitle')}
                     </h3>
                     <p className="text-[11px] text-[var(--text-muted)]">
-                      同一時間僅使用一組模型；高精度與輕量模型的 512 維特徵空間互不相容。
+                      {t('settings.faceModelsDesc')}
                     </p>
                   </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2 text-[11px]">
                   <span className="truncate text-[var(--text-muted)]" title={storageOverview?.aiModels.dir}>
-                    模型目錄：<span className="text-[var(--text-secondary)]">{storageOverview?.aiModels.dir ?? '%LOCALAPPDATA%\\Bicasa\\models'}</span>
+                    {t('settings.modelsDirLabel')}
+                    <span className="text-[var(--text-secondary)]">
+                      {storageOverview?.aiModels.dir ?? '%LOCALAPPDATA%\\Bicasa\\models'}
+                    </span>
                   </span>
                   <button
                     type="button"
                     onClick={() => setSettingsTab('storage')}
                     className="shrink-0 text-[var(--accent-text)] hover:underline cursor-pointer"
                   >
-                    變更位置
+                    {t('settings.changeLocation')}
                   </button>
                 </div>
 
                 <div className="space-y-2.5">
                   {aiModels.map((model) => {
+                    const lm = localizeAiModel(model, t)
                     const isDownloadingThis =
                       modelDownload?.profileId === model.id &&
                       (modelDownload.stage === 'downloading' ||
@@ -1113,32 +1154,35 @@ export function SettingsModal() {
                           <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                                {model.name}
+                                {lm.name}
                               </span>
                               {model.recommended && (
                                 <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
-                                  推薦
+                                  {t('common.recommended')}
                                 </span>
                               )}
                               {model.active ? (
                                 <span className="rounded bg-[var(--success-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--success-text)]">
-                                  使用中
+                                  {t('common.active')}
                                 </span>
                               ) : model.installed ? (
                                 <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                                  已安裝
+                                  {t('common.installed')}
                                 </span>
                               ) : null}
                             </div>
                             <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-                              {model.description}
+                              {lm.description}
                             </p>
                             <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                              下載約 ~{model.downloadSizeMb} MB · 磁碟實佔約{' '}
-                              {model.installed
-                                ? formatFileSize(model.diskBytes)
-                                : `~${model.diskSizeMb} MB`}
-                              {' · '}僅保留 {model.detFilename} + {model.recFilename}
+                              {t('settings.modelMetaLine', {
+                                download: model.downloadSizeMb,
+                                disk: model.installed
+                                  ? formatFileSize(model.diskBytes)
+                                  : `~${model.diskSizeMb} MB`,
+                                det: model.detFilename,
+                                rec: model.recFilename,
+                              })}
                             </div>
                           </div>
                         </div>
@@ -1147,7 +1191,7 @@ export function SettingsModal() {
                           <div className="space-y-1.5 rounded-[8px] bg-[var(--bg-canvas)] p-2.5">
                             <div className="flex items-center justify-between text-[11px]">
                               <span className="text-[var(--text-secondary)]">
-                                {stageLabel(modelDownload.stage)}
+                                {stageLabel(modelDownload.stage, t)}
                               </span>
                               <span className="tabular-nums text-[var(--text-muted)]">
                                 {formatFileSize(modelDownload.downloadedBytes)} /{' '}
@@ -1171,7 +1215,7 @@ export function SettingsModal() {
                               onClick={() => void cancelAiModelDownload()}
                             >
                               <Square className="h-3 w-3 fill-current" />
-                              取消下載
+                              {t('settings.cancelDownload')}
                             </Button>
                           ) : !model.installed ? (
                             <>
@@ -1182,7 +1226,7 @@ export function SettingsModal() {
                                 onClick={() => setLicenseConfirmModel(model)}
                               >
                                 <Download className="h-3 w-3" />
-                                下載模型 (~{model.downloadSizeMb} MB)
+                                {t('settings.downloadModel', { size: model.downloadSizeMb })}
                               </Button>
                               <Button
                                 variant="default"
@@ -1195,7 +1239,7 @@ export function SettingsModal() {
                                 }}
                               >
                                 <Upload className="h-3 w-3" />
-                                手動匯入…
+                                {t('settings.manualImport')}
                               </Button>
                             </>
                           ) : (
@@ -1206,7 +1250,7 @@ export function SettingsModal() {
                                   size="sm"
                                   onClick={() => void handleRequestSwitchModel(model)}
                                 >
-                                  設為使用中
+                                  {t('settings.setActiveModel')}
                                 </Button>
                               )}
                               <Button
@@ -1219,7 +1263,7 @@ export function SettingsModal() {
                                 }}
                               >
                                 <Upload className="h-3 w-3" />
-                                重新匯入…
+                                {t('settings.reimportModel')}
                               </Button>
                               <Button
                                 variant="danger"
@@ -1230,7 +1274,7 @@ export function SettingsModal() {
                                 }}
                               >
                                 <Trash2 className="h-3 w-3" />
-                                移除模型
+                                {t('settings.removeModel')}
                               </Button>
                             </>
                           )}
@@ -1240,7 +1284,7 @@ export function SettingsModal() {
                   })}
                   {aiModels.length === 0 && backendMode !== 'tauri' && (
                     <div className="rounded-[10px] border border-dashed border-[var(--border-strong)] p-4 text-center text-[12px] text-[var(--text-muted)]">
-                      模擬模式未載入本機 AI 模型清單；於桌面視窗執行時可下載或匯入 `buffalo_l` / `buffalo_sc`。
+                      {t('settings.aiModelsMockHint')}
                     </div>
                   )}
                 </div>
@@ -1251,12 +1295,15 @@ export function SettingsModal() {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                      背景人臉掃描佇列
+                      {t('settings.faceQueueTitle')}
                     </h3>
                     <p className="mt-0.5 tabular-nums text-[11px] text-[var(--text-muted)]">
-                      已掃描 {faceScanCounts?.scannedImages ?? 0} · 待掃描{' '}
-                      {faceScanCounts?.pendingImages ?? 0} · 失敗 {faceScanCounts?.errorImages ?? 0} ·
-                      偵測臉數 {faceScanCounts?.totalFaces ?? 0}
+                      {t('settings.faceQueueStats', {
+                        scanned: faceScanCounts?.scannedImages ?? 0,
+                        pending: faceScanCounts?.pendingImages ?? 0,
+                        errors: faceScanCounts?.errorImages ?? 0,
+                        faces: faceScanCounts?.totalFaces ?? 0,
+                      })}
                     </p>
                   </div>
                 </div>
@@ -1266,14 +1313,16 @@ export function SettingsModal() {
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="text-[var(--text-secondary)]">
                         {faceScanProgress.paused
-                          ? '已暫停'
+                          ? t('sidebar.faceScanPaused')
                           : faceScanProgress.yielding
-                            ? '瀏覽讓位中…'
-                            : `掃描中（${faceScanProgress.activeProvider.toUpperCase()}）`}
+                            ? t('sidebar.faceScanYielding')
+                            : t('settings.faceQueueScanning', {
+                                provider: faceScanProgress.activeProvider.toUpperCase(),
+                              })}
                         {faceScanProgress.currentFilename ? ` · ${faceScanProgress.currentFilename}` : ''}
                       </span>
                       <span className="tabular-nums text-[var(--text-muted)]">
-                        {faceScanProgress.processed}/{faceScanProgress.total} · {faceScanProgress.facesFound} 臉
+                        {faceScanProgress.processed}/{faceScanProgress.total} · {faceScanProgress.facesFound}
                       </span>
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
@@ -1306,7 +1355,7 @@ export function SettingsModal() {
                         onClick={() => void startFaceScan('all')}
                       >
                         <ScanFace className="h-3.5 w-3.5" />
-                        掃描全部已索引圖片
+                        {t('people.scanAllIndexed')}
                       </Button>
                       {activeFolder && (
                         <Button
@@ -1315,7 +1364,7 @@ export function SettingsModal() {
                           disabled={!activeModel || backendMode !== 'tauri'}
                           onClick={() => void startFaceScan('folder', activeFolder.id)}
                         >
-                          掃描目前資料夾「{activeFolder.name}」
+                          {t('settings.scanCurrentFolder', { name: activeFolder.name })}
                         </Button>
                       )}
                     </>
@@ -1331,12 +1380,12 @@ export function SettingsModal() {
                         {faceScanProgress.paused ? (
                           <>
                             <Play className="h-3.5 w-3.5 fill-current" />
-                            繼續
+                            {t('common.resume')}
                           </>
                         ) : (
                           <>
                             <Pause className="h-3.5 w-3.5" />
-                            暫停
+                            {t('common.pause')}
                           </>
                         )}
                       </Button>
@@ -1346,7 +1395,7 @@ export function SettingsModal() {
                         onClick={() => void cancelFaceScan()}
                       >
                         <Square className="h-3 w-3 fill-current" />
-                        停止掃描
+                        {t('sidebar.stopScan')}
                       </Button>
                     </>
                   )}
@@ -1357,10 +1406,10 @@ export function SettingsModal() {
               <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
                 <div>
                   <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                    人物分群設定（純 Rust）
+                    {t('settings.clusterTitle')}
                   </h3>
                   <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                    調整餘弦相似度門檻。「重新分群」不會影響手動標記、已忽略人臉與已命名人物錨點，也無須重掃圖片。
+                    {t('settings.clusterDesc')}
                   </p>
                 </div>
 
@@ -1369,18 +1418,18 @@ export function SettingsModal() {
                     [
                       {
                         id: 'strict' as const,
-                        label: '嚴謹',
-                        sub: '門檻 0.56 · 減少誤併',
+                        label: t('settings.clusterStrict'),
+                        sub: t('settings.clusterStrictSub'),
                       },
                       {
                         id: 'balanced' as const,
-                        label: '標準（推薦）',
-                        sub: '門檻 0.50 · 平衡保守',
+                        label: t('settings.clusterBalanced'),
+                        sub: t('settings.clusterBalancedSub'),
                       },
                       {
                         id: 'loose' as const,
-                        label: '寬鬆',
-                        sub: '門檻 0.44 · 跨年齡強',
+                        label: t('settings.clusterLoose'),
+                        sub: t('settings.clusterLooseSub'),
                       },
                     ] as const
                   ).map((opt) => (
@@ -1407,7 +1456,7 @@ export function SettingsModal() {
 
                 <div className="flex items-center justify-between gap-3 pt-1">
                   <span className="text-[11px] text-[var(--text-muted)]">
-                    變更嚴謹度後，點擊右側按鈕套用至現有自動分群。
+                    {t('settings.clusterHint')}
                   </span>
                   <Button
                     variant="default"
@@ -1421,7 +1470,7 @@ export function SettingsModal() {
                     onClick={() => void reclusterFaces(clusterStrictness)}
                   >
                     <RefreshCw className={cn('h-3.5 w-3.5', isReclustering && 'animate-spin')} />
-                    {isReclustering ? '分群中…' : '重新分群'}
+                    {isReclustering ? t('settings.reclustering') : t('settings.recluster')}
                   </Button>
                 </div>
               </section>
@@ -1429,14 +1478,239 @@ export function SettingsModal() {
 
             {/* Tab 5: Appearance & Shortcuts */}
             <TabsContent value="appearance" className="space-y-5">
+              {/* Interface Language Section (topmost per Phase 3C spec) */}
+              <section className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Globe className="h-4 w-4 text-[var(--accent-text)]" />
+                    <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {t('settings.languageTitle')}
+                    </h3>
+                  </div>
+                  <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
+                    {t('settings.languageActiveBadge', { label: resolvedLocaleLabel })}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {/* Follow System */}
+                  <button
+                    type="button"
+                    onClick={() => setLocalePref('auto')}
+                    className={cn(
+                      'flex items-center justify-between gap-2.5 rounded-[8px] border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                      localePref === 'auto'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]',
+                    )}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                        {t('settings.languageAutoName')}
+                      </div>
+                      <div className="mt-0.5 text-[10px] leading-snug text-[var(--text-muted)]">
+                        {t('settings.languageAutoDesc')}
+                      </div>
+                    </div>
+                    {localePref === 'auto' && (
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+                        <Check className="h-2.5 w-2.5" />
+                      </span>
+                    )}
+                  </button>
+
+                  {/* Traditional Chinese */}
+                  <button
+                    type="button"
+                    onClick={() => setLocalePref('zh-TW')}
+                    className={cn(
+                      'flex items-center justify-between gap-2.5 rounded-[8px] border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                      localePref === 'zh-TW'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]',
+                    )}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                          繁體中文 (zh-TW)
+                        </span>
+                        <span className="shrink-0 rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[9px] text-[var(--text-muted)]">
+                          {t('settings.languageBuiltIn')}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                        Traditional Chinese · 100%
+                      </div>
+                    </div>
+                    {localePref === 'zh-TW' && (
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+                        <Check className="h-2.5 w-2.5" />
+                      </span>
+                    )}
+                  </button>
+
+                  {/* English */}
+                  <button
+                    type="button"
+                    onClick={() => setLocalePref('en')}
+                    className={cn(
+                      'flex items-center justify-between gap-2.5 rounded-[8px] border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                      localePref === 'en'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]',
+                    )}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                          English (en)
+                        </span>
+                        <span className="shrink-0 rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[9px] text-[var(--text-muted)]">
+                          {t('settings.languageBuiltIn')}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                        English · 100%
+                      </div>
+                    </div>
+                    {localePref === 'en' && (
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+                        <Check className="h-2.5 w-2.5" />
+                      </span>
+                    )}
+                  </button>
+
+                  {/* Imported Custom Locale Packs */}
+                  {customLocales.map((pack) => {
+                    const isSelected =
+                      localePref.toLowerCase() === pack.meta.code.toLowerCase()
+                    return (
+                      <div
+                        key={pack.meta.code}
+                        onClick={() => setLocalePref(pack.meta.code)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setLocalePref(pack.meta.code)
+                          }
+                        }}
+                        className={cn(
+                          'flex items-center justify-between gap-2 rounded-[8px] border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                          isSelected
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]',
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                              {pack.meta.nativeName} ({pack.meta.code})
+                            </span>
+                            <span className="shrink-0 rounded bg-[var(--bg-chip)] px-1.5 py-0.5 tabular-nums text-[9px] text-[var(--text-secondary)]">
+                              {t('settings.languageCoverage', { pct: pack.coverage })}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-[10px] text-[var(--text-muted)]">
+                            {pack.meta.name}
+                            {pack.meta.author ? ` · ${pack.meta.author}` : ''}
+                            {` · ${t('settings.languageCustom')}`}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {isSelected && (
+                            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--accent)] text-white">
+                              <Check className="h-2.5 w-2.5" />
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void deleteCustomLocale(pack.meta.code)
+                            }}
+                            title={t('settings.languageDeleteTitle', { code: pack.meta.code })}
+                            aria-label={t('settings.languageDeleteTitle', { code: pack.meta.code })}
+                            className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-text)] transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Language pack actions */}
+                <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-3">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={async () => {
+                      if (backendMode !== 'tauri') {
+                        await importCustomLocale('')
+                        return
+                      }
+                      const picked = await pickJsonFileDialog(t('settings.languageImportDialogTitle'))
+                      if (picked) {
+                        await importCustomLocale(picked)
+                      }
+                    }}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {t('settings.languageImport')}
+                  </Button>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={async () => {
+                      if (backendMode !== 'tauri') {
+                        await exportLocaleTemplate(null)
+                        return
+                      }
+                      const dest = await saveJsonFileDialog(
+                        'en.json',
+                        t('settings.languageExportDialogTitle'),
+                      )
+                      if (dest) {
+                        await exportLocaleTemplate(dest)
+                      }
+                    }}
+                  >
+                    <FileCode2 className="h-3.5 w-3.5" />
+                    {t('settings.languageExportTemplate')}
+                  </Button>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => void openLocalesDir()}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {t('settings.languageOpenDir')}
+                  </Button>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => void refreshCustomLocales(true)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    {t('settings.languageReload')}
+                  </Button>
+                </div>
+              </section>
+
               <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Palette className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                    <h3 className="text-[13px] font-medium text-[var(--text-primary)]">介面主題 (Theme)</h3>
+                    <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {t('settings.themeTitle')}
+                    </h3>
                   </div>
                   <span className="text-[11px] text-[var(--text-muted)]">
-                    CSS Tokens 架構，日後可無痛擴充
+                    {t('settings.themeHint')}
                   </span>
                 </div>
 
@@ -1484,14 +1758,16 @@ export function SettingsModal() {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                              {theme.name}
+                              {getLocalizedThemeName(theme.id, t)}
                             </span>
-                            <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                              {theme.appearance === 'light' ? '亮色' : '暗色'}
+                            <span className="shrink-0 rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                              {theme.appearance === 'light'
+                                ? t('settings.themeLight')
+                                : t('settings.themeDark')}
                             </span>
                           </div>
-                          <p className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
-                            {theme.subtitle}
+                          <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                            {getLocalizedThemeSubtitle(theme.id, t)}
                           </p>
                         </div>
 
@@ -1507,11 +1783,13 @@ export function SettingsModal() {
               </section>
 
               <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-[12px] font-medium text-[var(--text-primary)]">預設顯示檔名</div>
+                    <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                      {t('settings.showFilenamesTitle')}
+                    </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      關閉時縮圖牆最乾淨，亦可從頂部工具列隨時切換。
+                      {t('settings.showFilenamesDesc')}
                     </div>
                   </div>
                   <Switch checked={showFilenames} onCheckedChange={toggleShowFilenames} />
@@ -1519,11 +1797,13 @@ export function SettingsModal() {
 
                 <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
                   <div className="flex items-center justify-between text-[12px]">
-                    <span className="text-[var(--text-primary)]">縮圖牆預設大小</span>
-                    <span className="tabular-nums text-[var(--text-secondary)]">每列 {gridColumns} 張</span>
+                    <span className="text-[var(--text-primary)]">{t('settings.defaultGridColsTitle')}</span>
+                    <span className="tabular-nums text-[var(--text-secondary)]">
+                      {t('settings.defaultGridColsValue', { cols: gridColumns })}
+                    </span>
                   </div>
                   <div className="flex items-center gap-2.5">
-                    <span className="text-[10px] text-[var(--text-muted)]">小</span>
+                    <span className="text-[10px] text-[var(--text-muted)]">{t('common.small')}</span>
                     <Slider
                       min={3}
                       max={10}
@@ -1531,18 +1811,20 @@ export function SettingsModal() {
                       value={[13 - gridColumns]}
                       onValueChange={([v]) => setGridColumns(13 - v)}
                     />
-                    <span className="text-[10px] text-[var(--text-muted)]">大</span>
+                    <span className="text-[10px] text-[var(--text-muted)]">{t('common.large')}</span>
                   </div>
                 </div>
               </div>
 
               <div className="space-y-2">
-                <h3 className="text-[13px] font-medium text-[var(--text-primary)]">鍵盤快捷鍵</h3>
+                <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                  {t('settings.shortcutsTitle')}
+                </h3>
                 <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-                  {SHORTCUTS.map((sc) => (
-                    <div key={sc.key} className="flex items-center justify-between px-3.5 py-2 text-[12px]">
+                  {shortcuts.map((sc) => (
+                    <div key={sc.key} className="flex items-center justify-between gap-4 px-3.5 py-2 text-[12px]">
                       <span className="text-[var(--text-secondary)]">{sc.desc}</span>
-                      <kbd className="rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 font-sans text-[11px] font-medium text-[var(--text-primary)]">
+                      <kbd className="shrink-0 whitespace-nowrap rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 font-sans text-[11px] font-medium text-[var(--text-primary)]">
                         {sc.key}
                       </kbd>
                     </div>
@@ -1563,14 +1845,17 @@ export function SettingsModal() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>變更 AI 模型存放目錄</DialogTitle>
+            <DialogTitle>{t('settings.migrateModelsTitle')}</DialogTitle>
             <DialogDescription>
-              目標路徑：{pendingModelsTarget?.label}
+              {t('settings.migrateModelsDesc', { path: pendingModelsTarget?.label ?? '' })}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              目前模型目錄內有 <span className="tabular-nums font-medium text-[var(--text-primary)]">{installedModelCount}</span> 組已安裝模型（{formatFileSize(modelsTotalBytes)}）。請選擇切換方式：
+              {t('settings.migrateModelsBody', {
+                count: installedModelCount,
+                size: formatFileSize(modelsTotalBytes),
+              })}
             </p>
             <div className="flex flex-col gap-2">
               <Button
@@ -1580,8 +1865,8 @@ export function SettingsModal() {
                 className="w-full"
               >
                 {isMigratingModels
-                  ? '搬移模型中…'
-                  : `搬移現有模型（${formatFileSize(modelsTotalBytes)}）`}
+                  ? t('settings.migratingModels')
+                  : t('settings.migrateModelsButton', { size: formatFileSize(modelsTotalBytes) })}
               </Button>
               <Button
                 variant="default"
@@ -1589,7 +1874,7 @@ export function SettingsModal() {
                 onClick={() => void confirmModelsDirChange(false)}
                 className="w-full"
               >
-                僅切換路徑（保留舊檔）
+                {t('settings.switchPathOnly')}
               </Button>
               <Button
                 variant="ghost"
@@ -1597,7 +1882,7 @@ export function SettingsModal() {
                 onClick={() => setPendingModelsTarget(null)}
                 className="w-full"
               >
-                取消
+                {t('common.cancel')}
               </Button>
             </div>
           </div>
@@ -1613,14 +1898,17 @@ export function SettingsModal() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>變更縮圖與預覽快取目錄</DialogTitle>
+            <DialogTitle>{t('settings.migrateCacheTitle')}</DialogTitle>
             <DialogDescription>
-              目標路徑：{pendingCacheTarget?.label}
+              {t('settings.migrateModelsDesc', { path: pendingCacheTarget?.label ?? '' })}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              目前快取目錄內有 <span className="tabular-nums font-medium text-[var(--text-primary)]">{cacheFileCount}</span> 個檔案（{formatFileSize(cacheTotalBytes)}）。請選擇切換方式：
+              {t('settings.migrateCacheBody', {
+                count: cacheFileCount,
+                size: formatFileSize(cacheTotalBytes),
+              })}
             </p>
             <div className="flex flex-col gap-2">
               <Button
@@ -1630,8 +1918,8 @@ export function SettingsModal() {
                 className="w-full"
               >
                 {isMigratingCache
-                  ? '搬移快取中…'
-                  : `搬移現有快取（${formatFileSize(cacheTotalBytes)}）`}
+                  ? t('settings.migratingCache')
+                  : t('settings.migrateCacheButton', { size: formatFileSize(cacheTotalBytes) })}
               </Button>
               <Button
                 variant="default"
@@ -1639,7 +1927,7 @@ export function SettingsModal() {
                 onClick={() => void confirmCacheDirChange(false)}
                 className="w-full"
               >
-                僅切換路徑（保留舊檔）
+                {t('settings.switchPathOnly')}
               </Button>
               <Button
                 variant="ghost"
@@ -1647,7 +1935,7 @@ export function SettingsModal() {
                 onClick={() => setPendingCacheTarget(null)}
                 className="w-full"
               >
-                取消
+                {t('common.cancel')}
               </Button>
             </div>
           </div>
@@ -1661,18 +1949,21 @@ export function SettingsModal() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>InsightFace 模型授權提醒</DialogTitle>
+            <DialogTitle>{t('settings.licenseTitle')}</DialogTitle>
             <DialogDescription>
-              即將下載 {licenseConfirmModel?.name}（約 ~{licenseConfirmModel?.downloadSizeMb} MB）
+              {t('settings.licenseDesc', {
+                name: licenseConfirmModel ? localizeAiModel(licenseConfirmModel, t).name : '',
+                size: licenseConfirmModel?.downloadSizeMb ?? 0,
+              })}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              InsightFace 官方預訓練模型（`buffalo_l` / `buffalo_sc`）授權條款為<strong className="text-[var(--text-primary)]">僅限非商業研究與個人使用</strong>。解壓時僅會擷取必要的偵測與辨識 ONNX 檔並自動刪除壓縮暫存檔。
+              {t('settings.licenseBody')}
             </p>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setLicenseConfirmModel(null)}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="primary"
@@ -1682,7 +1973,7 @@ export function SettingsModal() {
                   if (target) void downloadAiModel(target.id)
                 }}
               >
-                我已了解，開始下載
+                {t('settings.licenseConfirm')}
               </Button>
             </div>
           </div>
@@ -1696,9 +1987,9 @@ export function SettingsModal() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>手動匯入 {importTargetModel?.id}</DialogTitle>
+            <DialogTitle>{t('settings.importModelTitle', { id: importTargetModel?.id ?? '' })}</DialogTitle>
             <DialogDescription>
-              可選擇官方 ZIP 壓縮檔，或一對本機 .onnx 模型檔。
+              {t('settings.importModelDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
@@ -1707,21 +1998,22 @@ export function SettingsModal() {
               className="w-full"
               onClick={async () => {
                 if (!importTargetModel) return
-                const zp = await pickFileDialog(`選擇 ${importTargetModel.id}.zip`, [
-                  { name: 'ZIP 壓縮檔 (*.zip)', extensions: ['zip'] },
-                ])
+                const zp = await pickFileDialog(
+                  t('settings.importPickZipTitle', { id: importTargetModel.id }),
+                  [{ name: t('common.zipFilterName'), extensions: ['zip'] }],
+                )
                 if (!zp) return
                 const ok = await importAiModel({ profileId: importTargetModel.id, zipPath: zp })
                 if (ok) setImportTargetModel(null)
               }}
             >
               <Upload className="h-3.5 w-3.5" />
-              選擇本機 {importTargetModel?.id}.zip…
+              {t('settings.importPickZipBtn', { id: importTargetModel?.id ?? '' })}
             </Button>
 
             <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
               <div className="h-px flex-1 bg-[var(--border-subtle)]" />
-              <span>或分別選擇 ONNX 檔案</span>
+              <span>{t('settings.importOrOnnx')}</span>
               <div className="h-px flex-1 bg-[var(--border-subtle)]" />
             </div>
 
@@ -1733,20 +2025,20 @@ export function SettingsModal() {
                 <input
                   readOnly
                   value={importDetPath}
-                  placeholder="尚未選擇"
+                  placeholder={t('settings.importNotSelected')}
                   className="h-7 min-w-0 flex-1 rounded bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--text-primary)] border border-[var(--border-subtle)]"
                 />
                 <Button
                   variant="default"
                   size="sm"
                   onClick={async () => {
-                    const fp = await pickFileDialog('選擇偵測模型 .onnx', [
-                      { name: 'ONNX 模型 (*.onnx)', extensions: ['onnx'] },
+                    const fp = await pickFileDialog(t('settings.importPickDetTitle'), [
+                      { name: t('common.onnxFilterName'), extensions: ['onnx'] },
                     ])
                     if (fp) setImportDetPath(fp)
                   }}
                 >
-                  選擇
+                  {t('common.select')}
                 </Button>
               </div>
               <div className="flex items-center gap-2">
@@ -1756,27 +2048,27 @@ export function SettingsModal() {
                 <input
                   readOnly
                   value={importRecPath}
-                  placeholder="尚未選擇"
+                  placeholder={t('settings.importNotSelected')}
                   className="h-7 min-w-0 flex-1 rounded bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--text-primary)] border border-[var(--border-subtle)]"
                 />
                 <Button
                   variant="default"
                   size="sm"
                   onClick={async () => {
-                    const fp = await pickFileDialog('選擇辨識模型 .onnx', [
-                      { name: 'ONNX 模型 (*.onnx)', extensions: ['onnx'] },
+                    const fp = await pickFileDialog(t('settings.importPickRecTitle'), [
+                      { name: t('common.onnxFilterName'), extensions: ['onnx'] },
                     ])
                     if (fp) setImportRecPath(fp)
                   }}
                 >
-                  選擇
+                  {t('common.select')}
                 </Button>
               </div>
             </div>
 
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setImportTargetModel(null)}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="primary"
@@ -1791,7 +2083,7 @@ export function SettingsModal() {
                   if (ok) setImportTargetModel(null)
                 }}
               >
-                匯入這組模型
+                {t('settings.importPairBtn')}
               </Button>
             </div>
           </div>
@@ -1805,9 +2097,9 @@ export function SettingsModal() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>移除模型「{removeTargetModel?.id}」</DialogTitle>
+            <DialogTitle>{t('settings.removeModelDialogTitle', { id: removeTargetModel?.id ?? '' })}</DialogTitle>
             <DialogDescription>
-              刪除本機模型檔案以釋放磁碟空間（會先停止進行中的人臉掃描）。
+              {t('settings.removeModelDialogDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
@@ -1819,12 +2111,12 @@ export function SettingsModal() {
                 className="mt-0.5 accent-[var(--danger)]"
               />
               <span className="leading-relaxed text-[var(--text-secondary)]">
-                同時清空資料庫內既有人臉紀錄、人物分群與 `face_thumbs/` 頭像檔（預設不勾選，保留資料）
+                {t('settings.removeModelClearFaces')}
               </span>
             </label>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setRemoveTargetModel(null)}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="danger"
@@ -1835,7 +2127,7 @@ export function SettingsModal() {
                   if (target) void removeAiModel(target.id, clear)
                 }}
               >
-                確認移除
+                {t('settings.removeModelConfirm')}
               </Button>
             </div>
           </div>
@@ -1849,21 +2141,23 @@ export function SettingsModal() {
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>切換作用中模型確認</DialogTitle>
+            <DialogTitle>{t('settings.switchModelTitle')}</DialogTitle>
             <DialogDescription>
-              即將切換至 {switchConfirmModel?.name}
+              {t('settings.switchModelDesc', {
+                name: switchConfirmModel ? localizeAiModel(switchConfirmModel, t).name : '',
+              })}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
             <div className="flex items-start gap-2.5 rounded-[8px] border border-[var(--warning-border)] bg-[var(--warning-soft)] p-3 text-[12px] text-[var(--warning-text)] leading-relaxed">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>
-                高精度與輕量模型特徵不相容，切換將清除既有掃描結果、頭像與人物分群並需重新掃描。
+                {t('settings.switchModelWarning')}
               </span>
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setSwitchConfirmModel(null)}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="danger"
@@ -1873,7 +2167,7 @@ export function SettingsModal() {
                   if (target) void switchAiModel(target.id, true)
                 }}
               >
-                確認清除並切換
+                {t('settings.switchModelConfirm')}
               </Button>
             </div>
           </div>
@@ -1884,18 +2178,18 @@ export function SettingsModal() {
       <Dialog open={confirmClearAllFaces} onOpenChange={setConfirmClearAllFaces}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>清空所有人臉資料</DialogTitle>
+            <DialogTitle>{t('settings.clearFacesTitle')}</DialogTitle>
             <DialogDescription>
-              此操作不會刪除任何原始照片或已下載的 AI 模型。
+              {t('settings.clearFacesDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              將清除資料庫中的所有 `faces`、`persons` 紀錄、重置照片掃描狀態為待掃描，並清空 `face_thumbs/` 內所有裁切頭像檔。
+              {t('settings.clearFacesBody')}
             </p>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setConfirmClearAllFaces(false)}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="danger"
@@ -1904,7 +2198,7 @@ export function SettingsModal() {
                   void resetFaceData('all')
                 }}
               >
-                確認清空
+                {t('settings.clearFacesConfirm')}
               </Button>
             </div>
           </div>

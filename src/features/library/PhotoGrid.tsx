@@ -10,6 +10,8 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
+import { useT } from '@/i18n'
+import { localizePersonName } from '@/i18n/localizeBackend'
 import { backend, bicasaFaceUrl } from '@/lib/backend'
 import { cn, formatDuration, getExtensionLabel, hasCropChanges, isSpecialMediaExt } from '@/lib/utils'
 import { MAX_MEDIA_LOAD_LIMIT, useBicasaStore } from '@/stores/useBicasaStore'
@@ -81,6 +83,7 @@ function ThumbnailImage({
 }
 
 export function PhotoGrid({ items }: PhotoGridProps) {
+  const t = useT()
   const scrollRef = useRef<HTMLDivElement>(null)
   const headerContainerRef = useRef<HTMLDivElement>(null)
   const dragPendingRef = useRef<{ id: string; startX: number; startY: number } | null>(null)
@@ -330,18 +333,20 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
       {/* Optional Person Album mini-header */}
-      {activePerson && (
+      {activePerson && (() => {
+        const activePersonDisplayName = localizePersonName(activePerson.name, activePerson.isUnnamed, t)
+        return (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/55 px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-3">
             {activePerson.coverAvatarUrl ? (
               <img
                 src={activePerson.coverAvatarUrl}
-                alt={activePerson.name}
+                alt={activePersonDisplayName}
                 className="h-10 w-10 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
               />
             ) : (
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface)] text-[11px] text-[var(--text-muted)]">
-                人
+                {t('grid.personShort')}
               </div>
             )}
             <div className="min-w-0">
@@ -367,13 +372,13 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                         setIsRenamingPerson(false)
                       }
                     }}
-                    placeholder="輸入姓名（留空恢復未命名）"
+                    placeholder={t('grid.personNamePlaceholder')}
                     className="h-7 w-48 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-[13px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--accent)] outline-none"
                   />
                   <button
                     type="submit"
                     className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
-                    title="儲存名稱"
+                    title={t('grid.saveNameTitle')}
                   >
                     <Check className="h-3.5 w-3.5" />
                   </button>
@@ -385,7 +390,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                     setPersonNameDraft(activePerson.isUnnamed ? '' : activePerson.name)
                     setIsRenamingPerson(true)
                   }}
-                  title={activePerson.isUnnamed ? '點擊直接命名' : '點擊重新命名'}
+                  title={activePerson.isUnnamed ? t('grid.clickToName') : t('grid.clickToRename')}
                   className={cn(
                     'group/title inline-flex max-w-full items-center gap-1.5 text-[14px] font-semibold cursor-text',
                     activePerson.isUnnamed
@@ -393,12 +398,12 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                       : 'text-[var(--text-primary)] hover:text-[var(--accent-text)]',
                   )}
                 >
-                  <span className="truncate">{activePerson.name}</span>
+                  <span className="truncate">{activePersonDisplayName}</span>
                   <Pencil className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-60 transition-opacity group-hover/title:opacity-100" />
                 </button>
               )}
               <div className="tabular-nums text-[11px] text-[var(--text-secondary)]">
-                共找到 {items.length.toLocaleString()} 個包含此人物的項目
+                {t('grid.personMediaCount', { count: items.length.toLocaleString() })}
               </div>
             </div>
           </div>
@@ -407,41 +412,45 @@ export function PhotoGrid({ items }: PhotoGridProps) {
               <button
                 type="button"
                 onClick={openCoverPicker}
-                className="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
                 <ImageIcon className="h-3 w-3" />
-                更換封面頭像
+                {t('grid.changeCover')}
               </button>
             )}
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {/* Optional Multi-Person AND/OR Filter Header */}
       {activeView === 'people-filter' && filterPersons.length > 0 && (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/55 px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex -space-x-2 shrink-0">
-              {filterPersons.slice(0, 5).map((p) =>
-                p.coverAvatarUrl ? (
+              {filterPersons.slice(0, 5).map((p) => {
+                const label = localizePersonName(p.name, p.isUnnamed, t)
+                return p.coverAvatarUrl ? (
                   <img
                     key={p.id}
                     src={p.coverAvatarUrl}
-                    alt={p.name}
+                    alt={label}
                     className="h-8 w-8 rounded-full object-cover ring-2 ring-[var(--bg-sidebar)]"
                   />
-                ) : null,
-              )}
+                ) : null
+              })}
             </div>
             <div className="min-w-0">
               <div className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
                 {filterPersons
-                  .map((p) => p.name)
+                  .map((p) => localizePersonName(p.name, p.isUnnamed, t))
                   .join(personFilterMode === 'and' ? ' ∩ ' : ' ∪ ')}
               </div>
               <div className="tabular-nums text-[11px] text-[var(--text-secondary)]">
-                {personFilterMode === 'and' ? '交集（合照）' : '聯集（任一人）'} · 共{' '}
-                {items.length.toLocaleString()} 個項目
+                {t('grid.filterTotalItems', {
+                  mode: personFilterMode === 'and' ? t('grid.filterModeAnd') : t('grid.filterModeOr'),
+                  count: items.length.toLocaleString(),
+                })}
               </div>
             </div>
           </div>
@@ -452,25 +461,25 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                 type="button"
                 onClick={() => setPersonFilterMode('and')}
                 className={cn(
-                  'rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                  'whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
                   personFilterMode === 'and'
                     ? 'bg-[var(--accent)] text-white'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                 )}
               >
-                AND · 合照
+                {t('grid.filterBtnAnd')}
               </button>
               <button
                 type="button"
                 onClick={() => setPersonFilterMode('or')}
                 className={cn(
-                  'rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                  'whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
                   personFilterMode === 'or'
                     ? 'bg-[var(--accent)] text-white'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                 )}
               >
-                OR · 任一人
+                {t('grid.filterBtnOr')}
               </button>
             </div>
           </div>
@@ -503,8 +512,15 @@ export function PhotoGrid({ items }: PhotoGridProps) {
               <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2 text-[12px]">
                 <span className="text-[var(--text-secondary)]">
                   {scanProgress
-                    ? `背景建立索引中：已掃描 ${scanProgress.scannedFolders} / ${scanProgress.totalKnownFolders} 個資料夾（已索引 ${scanProgress.indexedMedia} 筆）…`
-                    : `目前顯示已索引的 ${items.length} 個項目（尚有 ${unscannedFolderCount} 個資料夾未掃描）`}
+                    ? t('grid.allPartialScanning', {
+                        scanned: scanProgress.scannedFolders,
+                        total: scanProgress.totalKnownFolders,
+                        indexed: scanProgress.indexedMedia,
+                      })
+                    : t('grid.allPartialHint', {
+                        count: items.length,
+                        unscanned: unscannedFolderCount,
+                      })}
                 </span>
                 {!scanProgress && libraryRoots.length > 0 && (
                   <Button
@@ -513,7 +529,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                     onClick={() => startIndexRoot(libraryRoots[0].id)}
                   >
                     <RefreshCw className="h-3 w-3" />
-                    背景建立完整索引
+                    {t('grid.startFullIndex')}
                   </Button>
                 )}
               </div>
@@ -528,7 +544,10 @@ export function PhotoGrid({ items }: PhotoGridProps) {
             !scanProgress && (
               <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2 text-[12px]">
                 <span className="text-[var(--text-secondary)]">
-                  {`目前僅顯示已掃描的部分項目（尚有 ${folderUnscannedCount} 個子資料夾未掃描${gentleBgIndex ? ' · 背景索引中' : ''}）`}
+                  {t('grid.folderPartialHint', {
+                    unscanned: folderUnscannedCount,
+                    gentleSuffix: gentleBgIndex ? t('grid.gentleIndexSuffix') : '',
+                  })}
                 </span>
                 <Button
                   variant="default"
@@ -540,7 +559,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                   }
                 >
                   <RefreshCw className="h-3 w-3" />
-                  立即完整掃描
+                  {t('grid.scanNow')}
                 </Button>
               </div>
             )}
@@ -550,13 +569,13 @@ export function PhotoGrid({ items }: PhotoGridProps) {
             <div className="px-4 pt-4 pb-2 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  子資料夾 ({childFolders.length})
+                  {t('grid.subfolders', { count: childFolders.length })}
                 </span>
                 <div className="flex items-center gap-2">
                   {isAutoScanningHere && (
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      正在自動載入子資料夾照片…
+                      {t('grid.autoLoadingSubfolders')}
                     </span>
                   )}
                   {childFolders.length > SUBFOLDER_COLLAPSE_THRESHOLD && (
@@ -568,12 +587,12 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                       {subfoldersExpanded ? (
                         <>
                           <ChevronUp className="h-3 w-3" />
-                          收合子資料夾
+                          {t('grid.collapseSubfolders')}
                         </>
                       ) : (
                         <>
                           <ChevronDown className="h-3 w-3" />
-                          展開全部 ({childFolders.length})
+                          {t('grid.expandAllSubfolders', { count: childFolders.length })}
                         </>
                       )}
                     </button>
@@ -595,7 +614,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                     </span>
                     {backendMode === 'tauri' && !child.lastScannedAt ? (
                       <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                        未掃描
+                        {t('grid.unscanned')}
                       </span>
                     ) : (child.subtreeMediaCount ?? child.directMediaCount ?? 0) > 0 ? (
                       <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
@@ -615,13 +634,13 @@ export function PhotoGrid({ items }: PhotoGridProps) {
             <div className="flex flex-col items-center justify-center gap-2 py-20 text-center text-[var(--text-muted)]">
               <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
               <p className="text-[13px] font-medium text-[var(--text-secondary)]">
-                正在掃描子資料夾中的照片…
+                {t('grid.scanningSubfolders')}
               </p>
             </div>
           ) : childFolders.length > 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 px-6 py-16 text-center text-[var(--text-muted)]">
               <p className="text-[13px] text-[var(--text-secondary)]">
-                此目錄本身沒有直接存放照片。請點選上方子資料夾瀏覽，或一次建立全部索引。
+                {t('grid.emptyFolderWithSubfolders')}
               </p>
               {backendMode === 'tauri' && activeFolder && (
                 activeFolder.parentId === null ? (
@@ -631,7 +650,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                     onClick={() => startIndexRoot(activeFolder.rootId)}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    掃描「{activeFolder.name}」全部子目錄
+                    {t('sidebar.scanRootAllButton', { label: activeFolder.name })}
                   </Button>
                 ) : (
                   <Button
@@ -640,7 +659,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                     onClick={() => scanFolderSubtreeNow(activeFolder.id)}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    掃描「{activeFolder.name}」所有子資料夾
+                    {t('grid.scanAllSubfolders', { name: activeFolder.name })}
                   </Button>
                 )
               )}
@@ -648,10 +667,12 @@ export function PhotoGrid({ items }: PhotoGridProps) {
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-[var(--text-muted)]">
               <p className="text-[14px] font-medium text-[var(--text-secondary)]">
-                此檢視目前沒有媒體項目
+                {t('grid.emptyTitle')}
               </p>
               <p className="text-[12px]">
-                切換資料夾，或按 <kbd className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5">Ctrl+K</kbd> 搜尋其他照片。
+                {t('grid.emptyHintPrefix')}{' '}
+                <kbd className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5">Ctrl+K</kbd>{' '}
+                {t('grid.emptyHintSuffix')}
               </p>
             </div>
           )
@@ -747,7 +768,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                           {isEdited && (
                             <div
                               className="absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white/90 backdrop-blur-sm"
-                              title="已套用非破壞性裁切"
+                              title={t('grid.editedBadgeTitle')}
                             >
                               <Crop className="h-2.5 w-2.5" />
                             </div>
@@ -766,7 +787,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                                 ? 'opacity-100 text-[var(--danger)]'
                                 : 'opacity-0 text-white/80 hover:text-white group-hover:opacity-100',
                             )}
-                            aria-label="切換收藏"
+                            aria-label={t('grid.toggleFavorite')}
                           >
                             <Heart className={cn('h-3 w-3', item.isFavorite && 'fill-current')} />
                           </button>
@@ -813,35 +834,43 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       <footer className="chrome-select-none flex h-7 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 px-3.5 text-[11px] text-[var(--text-muted)]">
         <div className="flex items-center gap-3 tabular-nums">
           <span>
-            {items.length}
-            {hasUnscannedInView ? '+' : ''} 個項目
+            {t('grid.statusItems', {
+              count: `${items.length}${hasUnscannedInView ? '+' : ''}`,
+            })}
           </span>
           {knownIndexedTotal > items.length && (
             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
               {items.length >= MAX_MEDIA_LOAD_LIMIT || mediaLoadLimit >= MAX_MEDIA_LOAD_LIMIT ? (
                 <span>
-                  （共 {knownIndexedTotal} 個已索引 · 已達單次顯示上限 {MAX_MEDIA_LOAD_LIMIT.toLocaleString()}）
+                  {t('grid.statusIndexedLimit', {
+                    total: knownIndexedTotal,
+                    limit: MAX_MEDIA_LOAD_LIMIT.toLocaleString(),
+                  })}
                 </span>
               ) : (
                 <>
-                  （共 {knownIndexedTotal} 個已索引）
+                  {t('grid.statusIndexedTotal', { total: knownIndexedTotal })}
                   <button
                     type="button"
                     onClick={() => void loadAllMediaInView(knownIndexedTotal)}
                     className="inline-flex h-5 items-center rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
                   >
-                    載入全部
+                    {t('grid.loadAll')}
                   </button>
                 </>
               )}
             </span>
           )}
-          {videoCount > 0 && <span>{videoCount} 部影片</span>}
-          {favCount > 0 && <span>{favCount} 個收藏</span>}
+          {videoCount > 0 && <span>{t('grid.statusVideos', { count: videoCount })}</span>}
+          {favCount > 0 && <span>{t('grid.statusFavorites', { count: favCount })}</span>}
         </div>
         <div className="hidden items-center gap-3 sm:flex">
-          <span>雙擊或按 Enter 開啟檢視</span>
-          <span>按 <kbd className="rounded bg-[var(--bg-chip)] px-1 py-0.5 font-sans text-[10px]">i</kbd> 開啟資訊面板</span>
+          <span>{t('grid.statusHintOpen')}</span>
+          <span>
+            {t('grid.statusHintInfoPrefix')}{' '}
+            <kbd className="rounded bg-[var(--bg-chip)] px-1 py-0.5 font-sans text-[10px]">i</kbd>{' '}
+            {t('grid.statusHintInfoSuffix')}
+          </span>
         </div>
       </footer>
 
@@ -858,20 +887,26 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       <Dialog open={coverPickerOpen} onOpenChange={setCoverPickerOpen}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>更換「{activePerson?.name}」封面頭像</DialogTitle>
+            <DialogTitle>
+              {t('grid.coverPickerTitle', {
+                name: activePerson
+                  ? localizePersonName(activePerson.name, activePerson.isUnnamed, t)
+                  : '',
+              })}
+            </DialogTitle>
             <DialogDescription>
-              選擇一張清晰的人臉作為人物牆代表頭像。
+              {t('grid.coverPickerDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5">
             {coverLoading ? (
               <div className="flex items-center justify-center py-10 text-[12px] text-[var(--text-muted)]">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--accent)]" />
-                載入人臉頭像中…
+                {t('grid.loadingFaces')}
               </div>
             ) : coverCandidates.length === 0 ? (
               <div className="py-10 text-center text-[12px] text-[var(--text-muted)]">
-                目前沒有可用的頭像。
+                {t('grid.noCandidateAvatars')}
               </div>
             ) : (
               <div className="grid max-h-72 grid-cols-4 gap-3 overflow-y-auto p-1 sm:grid-cols-5">
@@ -891,11 +926,11 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                         'relative aspect-square overflow-hidden rounded-full bg-[var(--bg-canvas)] ring-2 transition-transform hover:scale-105 cursor-pointer',
                         isCurrent ? 'ring-[var(--accent)]' : 'ring-[var(--border-subtle)] hover:ring-[var(--accent)]/60',
                       )}
-                      title={`信心度 ${Math.round(cand.confidence * 100)}%`}
+                      title={t('grid.candidateAvatarTitle', { pct: Math.round(cand.confidence * 100) })}
                     >
                       <img
                         src={cand.thumbUrl}
-                        alt="候選頭像"
+                        alt={t('grid.candidateAvatarAlt')}
                         className="h-full w-full object-cover"
                       />
                     </button>

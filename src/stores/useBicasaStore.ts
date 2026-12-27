@@ -7,6 +7,7 @@ import type {
   BatchExportProgress,
   ClusterStrictness,
   CropRecipe,
+  CustomLocalePack,
   FaceScanCounts,
   FaceScanProgress,
   FolderNode,
@@ -23,7 +24,22 @@ import type {
   StorageOverview,
   ToastMessage,
 } from '@/types/bicasa'
-import { applyTheme, getThemeDefinition, type ThemeId } from '@/lib/themes'
+import { applyTheme, getLocalizedThemeName, type ThemeId } from '@/lib/themes'
+import {
+  ENGLISH_TEMPLATE_JSON,
+  computeLocaleCoverage,
+  getHtmlLang,
+  getLocaleDisplayName,
+  isBuiltInLocale,
+  setI18nCustomLocales,
+  setI18nLocalePref,
+  t,
+} from '@/i18n'
+import {
+  localizeBackendError,
+  localizePersonName,
+  localizePlugin,
+} from '@/i18n/localizeBackend'
 import {
   backend,
   bicasaFaceUrl,
@@ -91,6 +107,8 @@ interface BicasaState {
   showFilenames: boolean
   sortBy: SortOption
   themeId: ThemeId
+  localePref: string
+  customLocales: CustomLocalePack[]
   hardwareMode: HardwareMode
   cpuThreadLimit: number
   pauseAiOnBrowse: boolean
@@ -203,6 +221,12 @@ interface BicasaState {
   toggleShowFilenames: () => void
   setSortBy: (sort: SortOption) => void
   setThemeId: (themeId: ThemeId) => void
+  setLocalePref: (pref: string) => void
+  refreshCustomLocales: (showToast?: boolean) => Promise<void>
+  importCustomLocale: (sourcePath: string) => Promise<boolean>
+  deleteCustomLocale: (code: string) => Promise<void>
+  exportLocaleTemplate: (destPath?: string | null) => Promise<void>
+  openLocalesDir: () => Promise<void>
 
   // Navigation actions
   navigateToAll: () => void
@@ -331,6 +355,15 @@ function mergeBackendFolders(
   return next
 }
 
+function compareFilenames(a: string, b: string): number {
+  const lang = getHtmlLang()
+  try {
+    return a.localeCompare(b, lang)
+  } catch {
+    return a.localeCompare(b)
+  }
+}
+
 export function sortMediaItems(list: MediaItem[], sortBy: SortOption): MediaItem[] {
   const sorted = [...list]
   switch (sortBy) {
@@ -338,24 +371,24 @@ export function sortMediaItems(list: MediaItem[], sortBy: SortOption): MediaItem
       sorted.sort(
         (a, b) =>
           b.takenAt.localeCompare(a.takenAt) ||
-          a.filename.localeCompare(b.filename, 'zh-Hant'),
+          compareFilenames(a.filename, b.filename),
       )
       break
     case 'date-asc':
       sorted.sort(
         (a, b) =>
           a.takenAt.localeCompare(b.takenAt) ||
-          a.filename.localeCompare(b.filename, 'zh-Hant'),
+          compareFilenames(a.filename, b.filename),
       )
       break
     case 'name-asc':
-      sorted.sort((a, b) => a.filename.localeCompare(b.filename, 'zh-Hant'))
+      sorted.sort((a, b) => compareFilenames(a.filename, b.filename))
       break
     case 'size-desc':
       sorted.sort(
         (a, b) =>
           b.sizeBytes - a.sizeBytes ||
-          a.filename.localeCompare(b.filename, 'zh-Hant'),
+          compareFilenames(a.filename, b.filename),
       )
       break
   }
@@ -428,6 +461,8 @@ export const useBicasaStore = create<BicasaState>()(
       showFilenames: false,
       sortBy: 'date-desc',
       themeId: 'darkroom',
+      localePref: 'auto',
+      customLocales: [],
       hardwareMode: 'directml',
       cpuThreadLimit: 4,
       pauseAiOnBrowse: true,
@@ -529,7 +564,7 @@ export const useBicasaStore = create<BicasaState>()(
               backend.onModelDownloadProgress(async (payload) => {
                 if (payload.stage === 'done') {
                   set({ modelDownload: payload })
-                  get().pushToast(`模型「${payload.profileId}」下載與驗證完成`, 'success')
+                  get().pushToast(t('toast.modelDownloadDone', { id: payload.profileId }), 'success')
                   await Promise.all([
                     get().refreshAiState(),
                     get().refreshStorageOverview(),
@@ -538,10 +573,15 @@ export const useBicasaStore = create<BicasaState>()(
                   set((s) => (s.modelDownload?.stage === 'done' ? { modelDownload: null } : s))
                 } else if (payload.stage === 'error') {
                   set({ modelDownload: null })
-                  get().pushToast(`模型下載失敗：${payload.error ?? '未知錯誤'}`, 'error')
+                  get().pushToast(
+                    t('toast.modelDownloadFailed', {
+                      error: payload.error ? localizeBackendError(payload.error) : t('common.unknownError'),
+                    }),
+                    'error',
+                  )
                 } else if (payload.stage === 'cancelled') {
                   set({ modelDownload: null })
-                  get().pushToast(`已取消下載模型「${payload.profileId}」`, 'info')
+                  get().pushToast(t('toast.modelDownloadCancelled', { id: payload.profileId }), 'info')
                 } else {
                   set({ modelDownload: payload })
                 }
@@ -557,17 +597,29 @@ export const useBicasaStore = create<BicasaState>()(
                 if (payload.done) {
                   if (payload.cancelled) {
                     get().pushToast(
-                      `已取消批次匯出（已複製 ${payload.exported} 張、略過 ${payload.skipped} 張）`,
+                      t('toast.batchExportCancelled', {
+                        exported: payload.exported,
+                        skipped: payload.skipped,
+                      }),
                       'info',
                     )
                   } else if (payload.failed > 0) {
                     get().pushToast(
-                      `批次匯出完成：成功 ${payload.exported}、略過 ${payload.skipped}、失敗 ${payload.failed}`,
+                      t('toast.batchExportPartial', {
+                        exported: payload.exported,
+                        skipped: payload.skipped,
+                        failed: payload.failed,
+                      }),
                       'error',
                     )
                   } else {
                     get().pushToast(
-                      `批次匯出完成：成功 ${payload.exported} 張${payload.skipped > 0 ? `（略過 ${payload.skipped} 張已存在檔）` : ''}`,
+                      payload.skipped > 0
+                        ? t('toast.batchExportDoneWithSkip', {
+                            exported: payload.exported,
+                            skipped: payload.skipped,
+                          })
+                        : t('toast.batchExportDone', { exported: payload.exported }),
                       'success',
                     )
                   }
@@ -583,10 +635,17 @@ export const useBicasaStore = create<BicasaState>()(
                 if (!payload.running) {
                   set({ faceScanProgress: null })
                   if (payload.error) {
-                    get().pushToast(`人臉掃描中止：${payload.error}`, 'error')
+                    get().pushToast(
+                      t('toast.faceScanAborted', { error: localizeBackendError(payload.error) }),
+                      'error',
+                    )
                   } else if (payload.total > 0) {
                     get().pushToast(
-                      `人臉掃描結束：已處理 ${payload.processed}/${payload.total} 張、偵測到 ${payload.facesFound} 張人臉`,
+                      t('toast.faceScanDone', {
+                        processed: payload.processed,
+                        total: payload.total,
+                        faces: payload.facesFound,
+                      }),
                       'success',
                     )
                   }
@@ -686,8 +745,11 @@ export const useBicasaStore = create<BicasaState>()(
                   ])
                   get().pushToast(
                     payload.cancelled
-                      ? `已停止背景掃描（已索引 ${payload.scannedFolders} 個資料夾）`
-                      : `背景掃描完成：共掃描 ${payload.scannedFolders} 個資料夾、更新 ${payload.indexedMedia} 筆媒體`,
+                      ? t('toast.scanCancelled', { count: payload.scannedFolders })
+                      : t('toast.scanDone', {
+                          folders: payload.scannedFolders,
+                          media: payload.indexedMedia,
+                        }),
                     'success',
                   )
                   await get().reloadMediaForCurrentView()
@@ -702,6 +764,9 @@ export const useBicasaStore = create<BicasaState>()(
             )
 
             if (seq !== initAppSeq) return
+
+            // Load custom external locales early so persisted custom language applies right on boot
+            await get().refreshCustomLocales(false)
 
             const [rootsRaw, rootFoldersRaw, cache, realPlugins, gentleEnabled] = await Promise.all([
               backend.getLibraryRoots(),
@@ -759,7 +824,7 @@ export const useBicasaStore = create<BicasaState>()(
               get().ensurePersonsClustered(),
             ])
           } catch (err) {
-            get().pushToast(`初始化本機圖庫失敗：${String(err)}`, 'error')
+            get().pushToast(t('toast.initFailed', { error: localizeBackendError(err) }), 'error')
           } finally {
             set({ isInitializing: false })
             if (seq === initAppSeq) {
@@ -836,23 +901,50 @@ export const useBicasaStore = create<BicasaState>()(
           }
 
           const sortedItems = sortMediaItems(nextItems, latest.sortBy)
+          const prevLightboxIdx = latest.lightboxMediaId
+            ? latest.mediaItems.findIndex((m) => m.id === latest.lightboxMediaId)
+            : -1
+          let nextLightboxMediaId: string | null = null
+          if (latest.lightboxMediaId !== null) {
+            if (sortedItems.some((m) => m.id === latest.lightboxMediaId)) {
+              nextLightboxMediaId = latest.lightboxMediaId
+            } else if (sortedItems.length > 0 && prevLightboxIdx >= 0) {
+              nextLightboxMediaId =
+                sortedItems[Math.min(prevLightboxIdx, sortedItems.length - 1)].id
+            }
+          }
+
           const keepSelection =
             latest.userSelectedInView &&
             latest.selectedMediaId &&
             sortedItems.some((m) => m.id === latest.selectedMediaId)
+          const nextSelectedMediaId =
+            nextLightboxMediaId ??
+            (keepSelection ? latest.selectedMediaId : sortedItems[0]?.id ?? null)
 
           set({
             mediaItems: sortedItems,
             editRecipes: nextRecipes,
             personFilterTotalCount:
               totalOverride !== null ? totalOverride : latest.personFilterTotalCount,
-            selectedMediaId: keepSelection
-              ? latest.selectedMediaId
-              : sortedItems[0]?.id ?? null,
+            lightboxMediaId: nextLightboxMediaId,
+            isCropMode: nextLightboxMediaId ? latest.isCropMode : false,
+            selectedMediaId: nextSelectedMediaId,
           })
+
+          if (latest.lightboxMediaId !== null && nextLightboxMediaId !== latest.lightboxMediaId) {
+            get().syncSelectedPhotoFolderTrail(nextLightboxMediaId)
+          }
+
+          const targetFaceMediaId =
+            nextLightboxMediaId ??
+            ((latest.rightInspectorOpen || latest.showFaceOverlay) ? nextSelectedMediaId : null)
+          if (targetFaceMediaId && sortedItems.some((m) => m.id === targetFaceMediaId)) {
+            void get().loadFacesForMedia(targetFaceMediaId)
+          }
         } catch (err) {
           if (seq === mediaLoadSeq) {
-            get().pushToast(`讀取媒體清單失敗：${String(err)}`, 'error')
+            get().pushToast(t('toast.loadMediaFailed', { error: localizeBackendError(err) }), 'error')
           }
         } finally {
           if (seq === mediaLoadSeq) {
@@ -1014,19 +1106,23 @@ export const useBicasaStore = create<BicasaState>()(
                   }
                 : m,
             ),
+            showFaceOverlay:
+              mapped.length > 0 && s.lightboxMediaId === mediaId && !s.isCropMode
+                ? true
+                : s.showFaceOverlay,
           }))
           if (res.newlyScanned) {
             if (res.faces.length === 0 && !silentIfNoFaces) {
-              get().pushToast('此照片未偵測到人臉', 'info')
+              get().pushToast(t('toast.singleFaceNone'), 'info')
             } else if (res.faces.length > 0) {
-              get().pushToast(`已偵測到 ${res.faces.length} 張人臉`, 'success')
+              get().pushToast(t('toast.singleFaceFound', { count: res.faces.length }), 'success')
               void get().refreshPersons()
             }
           }
           return true
         } catch (err) {
           const msg = String(err)
-          get().pushToast(msg, 'error')
+          get().pushToast(localizeBackendError(err), 'error')
           if (msg.includes('尚未安裝作用中') || msg.includes('下載模型')) {
             get().openSettings('ai')
           }
@@ -1078,20 +1174,20 @@ export const useBicasaStore = create<BicasaState>()(
       setClusterStrictness: async (strictness) => {
         set({ clusterStrictness: strictness })
         if (get().backendMode !== 'tauri') {
-          get().pushToast(`已更新分群嚴謹度為「${strictness}」（模擬）`, 'info')
+          get().pushToast(t('toast.clusterStrictnessMock', { strictness }), 'info')
           return
         }
         try {
           const saved = await backend.setClusterStrictness(strictness)
           set({ clusterStrictness: saved })
         } catch (err) {
-          get().pushToast(`更新分群嚴謹度失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.clusterStrictnessFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
       reclusterFaces: async (strictness) => {
         if (get().backendMode !== 'tauri') {
-          get().pushToast('模擬模式不支援重新分群', 'info')
+          get().pushToast(t('toast.reclusterMock'), 'info')
           return
         }
         const target = strictness ?? get().clusterStrictness
@@ -1100,19 +1196,23 @@ export const useBicasaStore = create<BicasaState>()(
           const stats = await backend.reclusterFaces(target)
           set({ clusterStrictness: stats.strictness })
           await get().refreshPersons()
-          const activeId = get().lightboxMediaId ?? get().selectedMediaId
-          if (activeId) {
-            void get().loadFacesForMedia(activeId)
-          }
           if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
-            void get().reloadMediaForCurrentView()
+            await get().reloadMediaForCurrentView()
+          }
+          const activeId = get().lightboxMediaId ?? get().selectedMediaId
+          if (activeId && get().mediaItems.some((m) => m.id === activeId)) {
+            await get().loadFacesForMedia(activeId)
           }
           get().pushToast(
-            `重新分群完成：${stats.totalFaces} 張人臉歸為 ${stats.personCount} 位人物（${stats.elapsedMs} ms）`,
+            t('toast.reclusterDone', {
+              faces: stats.totalFaces,
+              persons: stats.personCount,
+              ms: stats.elapsedMs,
+            }),
             'success',
           )
         } catch (err) {
-          get().pushToast(`重新分群失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.reclusterFailed', { error: localizeBackendError(err) }), 'error')
         } finally {
           set({ isReclustering: false })
         }
@@ -1127,8 +1227,8 @@ export const useBicasaStore = create<BicasaState>()(
         if (get().backendMode !== 'tauri') {
           get().pushToast(
             params.hardwareMode === 'directml'
-              ? '推論後端已切換為 DirectML（模擬）'
-              : '推論後端已強制切換為純 CPU 模式（模擬）',
+              ? t('toast.aiModeMockDml')
+              : t('toast.aiModeMockCpu'),
             'info',
           )
           return
@@ -1142,30 +1242,32 @@ export const useBicasaStore = create<BicasaState>()(
             pauseAiOnBrowse: status.pauseOnBrowse,
           })
           if (status.fallbackReason) {
-            get().pushToast(status.fallbackReason, 'error')
+            get().pushToast(localizeBackendError(status.fallbackReason), 'error')
           } else {
             get().pushToast(
               status.activeProvider === 'directml'
-                ? `推論後端已啟用 DirectML${status.deviceName ? `（${status.deviceName}）` : ''}`
-                : `推論後端已切換為純 CPU（上限 ${status.cpuThreadLimit} 執行緒）`,
+                ? status.deviceName
+                  ? t('toast.aiModeDmlEnabledDevice', { device: status.deviceName })
+                  : t('toast.aiModeDmlEnabled')
+                : t('toast.aiModeCpuEnabled', { threads: status.cpuThreadLimit }),
               'success',
             )
           }
         } catch (err) {
-          get().pushToast(`儲存 AI 設定失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.aiSettingsFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
       downloadAiModel: async (profileId) => {
         if (get().backendMode !== 'tauri') {
-          get().pushToast('模擬模式不支援下載模型', 'info')
+          get().pushToast(t('toast.modelDownloadMock'), 'info')
           return
         }
         try {
           await backend.downloadAiModel(profileId)
         } catch (err) {
           set({ modelDownload: null })
-          get().pushToast(`啟動模型下載失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.modelDownloadStartFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
@@ -1183,7 +1285,7 @@ export const useBicasaStore = create<BicasaState>()(
         try {
           const models = await backend.importAiModel(params)
           set({ aiModels: models })
-          get().pushToast(`已成功匯入模型「${params.profileId}」`, 'success')
+          get().pushToast(t('toast.modelImportDone', { id: params.profileId }), 'success')
           await Promise.all([
             get().refreshAiState(),
             get().refreshStorageOverview(),
@@ -1191,7 +1293,7 @@ export const useBicasaStore = create<BicasaState>()(
           ])
           return true
         } catch (err) {
-          get().pushToast(`匯入模型失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.modelImportFailed', { error: localizeBackendError(err) }), 'error')
           return false
         }
       },
@@ -1208,8 +1310,8 @@ export const useBicasaStore = create<BicasaState>()(
           })
           get().pushToast(
             clearFaceData
-              ? `已移除模型「${profileId}」並清空既有人臉資料`
-              : `已移除模型「${profileId}」（保留既有人臉資料）`,
+              ? t('toast.modelRemoveCleared', { id: profileId })
+              : t('toast.modelRemoveKept', { id: profileId }),
             'success',
           )
           await Promise.all([
@@ -1218,7 +1320,7 @@ export const useBicasaStore = create<BicasaState>()(
             backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
           ])
         } catch (err) {
-          get().pushToast(`移除模型失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.modelRemoveFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
@@ -1234,8 +1336,8 @@ export const useBicasaStore = create<BicasaState>()(
           })
           get().pushToast(
             confirmClearData
-              ? `已切換至「${targetProfileId}」並清除舊模型掃描結果`
-              : `已將「${targetProfileId}」設為使用中模型`,
+              ? t('toast.modelSwitchCleared', { id: targetProfileId })
+              : t('toast.modelSwitchDone', { id: targetProfileId }),
             'success',
           )
           await Promise.all([
@@ -1244,18 +1346,18 @@ export const useBicasaStore = create<BicasaState>()(
             backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
           ])
         } catch (err) {
-          get().pushToast(`切換模型失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.modelSwitchFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
       startFaceScan: async (scope, folderId) => {
         if (get().backendMode !== 'tauri') {
-          get().pushToast('模擬模式不支援背景人臉掃描', 'info')
+          get().pushToast(t('toast.faceScanMock'), 'info')
           return
         }
         const activeModel = get().aiModels.find((m) => m.active)
         if (!activeModel) {
-          get().pushToast('請先在「設定 → AI 與硬體」下載並啟用人臉辨識模型', 'info')
+          get().pushToast(t('toast.faceScanNeedModel'), 'info')
           get().openSettings('ai')
           return
         }
@@ -1263,11 +1365,11 @@ export const useBicasaStore = create<BicasaState>()(
           const fidNum = folderId != null && folderId !== '' ? Number(folderId) : null
           await backend.startFaceScan(scope, fidNum)
           get().pushToast(
-            scope === 'folder' ? '已啟動資料夾人臉掃描佇列' : '已啟動全圖庫人臉掃描佇列',
+            scope === 'folder' ? t('toast.faceScanStartedFolder') : t('toast.faceScanStartedAll'),
             'info',
           )
         } catch (err) {
-          get().pushToast(`無法啟動人臉掃描：${String(err)}`, 'error')
+          get().pushToast(t('toast.faceScanStartFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
@@ -1291,20 +1393,20 @@ export const useBicasaStore = create<BicasaState>()(
         try {
           const result = await backend.resetFaceData(scope)
           if (scope === 'errors_only') {
-            get().pushToast(`已將 ${result} 個失敗項目重設為待掃描`, 'success')
+            get().pushToast(t('toast.resetFacesErrors', { count: result }), 'success')
           } else {
             const mb = (result / (1024 * 1024)).toFixed(1)
             set((s) => ({
               mediaItems: s.mediaItems.map((m) => ({ ...m, faces: [] })),
             }))
-            get().pushToast(`已清空全部人臉資料與頭像（釋放 ${mb} MB）`, 'success')
+            get().pushToast(t('toast.resetFacesAll', { mb }), 'success')
           }
           await Promise.all([
             get().refreshAiState(),
             get().refreshStorageOverview(),
           ])
         } catch (err) {
-          get().pushToast(`重設人臉資料失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.resetFacesFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
@@ -1337,7 +1439,144 @@ export const useBicasaStore = create<BicasaState>()(
       setThemeId: (themeId) => {
         applyTheme(themeId)
         set({ themeId })
-        get().pushToast(`已切換主題為「${getThemeDefinition(themeId).name}」`, 'info')
+        get().pushToast(t('toast.themeSwitched', { name: getLocalizedThemeName(themeId) }), 'info')
+      },
+      setLocalePref: (pref) => {
+        const next = pref?.trim() || 'auto'
+        set({ localePref: next })
+        setI18nLocalePref(next)
+        const displayName = getLocaleDisplayName(next, get().customLocales)
+        get().pushToast(t('toast.localeSwitched', { name: displayName }), 'info')
+      },
+      refreshCustomLocales: async (showToast = false) => {
+        if (get().backendMode !== 'tauri') {
+          set({ customLocales: [] })
+          setI18nCustomLocales([])
+          if (showToast) {
+            get().pushToast(t('toast.localeReloaded', { count: 0 }), 'info')
+          }
+          return
+        }
+        try {
+          const raw = await backend.listCustomLocales()
+          const packs: CustomLocalePack[] = raw.map((item) => ({
+            meta: item.meta,
+            strings: item.strings,
+            coverage: computeLocaleCoverage(item.strings),
+          }))
+          set({ customLocales: packs })
+          setI18nCustomLocales(packs)
+
+          const curPref = get().localePref
+          if (
+            curPref !== 'auto' &&
+            !isBuiltInLocale(curPref) &&
+            !packs.some((p) => p.meta.code.toLowerCase() === curPref.toLowerCase())
+          ) {
+            set({ localePref: 'auto' })
+            setI18nLocalePref('auto')
+            get().pushToast(t('toast.localeMissingFallback', { code: curPref }), 'info')
+          } else if (showToast) {
+            get().pushToast(t('toast.localeReloaded', { count: packs.length }), 'success')
+          }
+        } catch {
+          // Keep existing state on transient error
+        }
+      },
+      importCustomLocale: async (sourcePath) => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast(t('toast.localeImportMock'), 'info')
+          return false
+        }
+        try {
+          const imported = await backend.importCustomLocale(sourcePath)
+          const coverage = computeLocaleCoverage(imported.strings)
+          await get().refreshCustomLocales(false)
+          set({ localePref: imported.meta.code })
+          setI18nLocalePref(imported.meta.code)
+          get().pushToast(
+            t('toast.localeImported', {
+              name: imported.meta.nativeName,
+              code: imported.meta.code,
+              coverage,
+            }),
+            'success',
+          )
+          return true
+        } catch (err) {
+          get().pushToast(
+            t('toast.localeImportFailed', { error: localizeBackendError(err) }),
+            'error',
+          )
+          return false
+        }
+      },
+      deleteCustomLocale: async (code) => {
+        if (get().backendMode !== 'tauri') return
+        const wasActive = get().localePref.toLowerCase() === code.toLowerCase()
+        try {
+          await backend.deleteCustomLocale(code)
+          if (wasActive) {
+            set({ localePref: 'auto' })
+            setI18nLocalePref('auto')
+          }
+          await get().refreshCustomLocales(false)
+          get().pushToast(
+            wasActive
+              ? t('toast.localeDeletedFallback', { code })
+              : t('toast.localeDeleted', { code }),
+            'info',
+          )
+        } catch (err) {
+          get().pushToast(
+            t('toast.localeDeleteFailed', { error: localizeBackendError(err) }),
+            'error',
+          )
+        }
+      },
+      exportLocaleTemplate: async (destPath) => {
+        if (get().backendMode !== 'tauri') {
+          try {
+            const blob = new Blob([ENGLISH_TEMPLATE_JSON], { type: 'application/json;charset=utf-8' })
+            const url = URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = url
+            a.download = 'en.json'
+            a.click()
+            URL.revokeObjectURL(url)
+            get().pushToast(t('toast.localeTemplateExportedMock'), 'success')
+          } catch (err) {
+            get().pushToast(
+              t('toast.localeTemplateExportFailed', { error: localizeBackendError(err) }),
+              'error',
+            )
+          }
+          return
+        }
+        if (!destPath) return
+        try {
+          await backend.exportLocaleTemplate(destPath, ENGLISH_TEMPLATE_JSON)
+          get().pushToast(t('toast.localeTemplateExported', { path: destPath }), 'success')
+        } catch (err) {
+          get().pushToast(
+            t('toast.localeTemplateExportFailed', { error: localizeBackendError(err) }),
+            'error',
+          )
+        }
+      },
+      openLocalesDir: async () => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast(t('toast.localeOpenDirMock'), 'info')
+          return
+        }
+        try {
+          await backend.openLocalesDir()
+        } catch (err) {
+          get().pushToast(
+            t('toast.localeOpenDirFailed', { error: localizeBackendError(err) }),
+            'error',
+          )
+        }
       },
 
       navigateToAll: () => {
@@ -1444,7 +1683,7 @@ export const useBicasaStore = create<BicasaState>()(
                 }
               })
               .catch((err) => {
-                get().pushToast(`讀取資料夾失敗：${String(err)}`, 'error')
+                get().pushToast(t('toast.folderLoadFailed', { error: localizeBackendError(err) }), 'error')
               })
               .finally(() => {
                 set((s) => ({
@@ -1558,7 +1797,7 @@ export const useBicasaStore = create<BicasaState>()(
                 }))
               })
               .catch((err) => {
-                get().pushToast(`展開資料夾失敗：${String(err)}`, 'error')
+                get().pushToast(t('toast.folderExpandFailed', { error: localizeBackendError(err) }), 'error')
               })
               .finally(() => {
                 set((s) => ({
@@ -1593,7 +1832,7 @@ export const useBicasaStore = create<BicasaState>()(
             set({ refreshingFolderId: null })
             get().startIndexRoot(node.rootId)
             get().pushToast(
-              `已開始背景遞迴重新整理「${folderName}」（未異動檔案會自動跳過）`,
+              t('toast.rootRefreshStarted', { name: folderName }),
               'info',
             )
             return
@@ -1621,13 +1860,13 @@ export const useBicasaStore = create<BicasaState>()(
               void get().refreshLibraryStats()
               get().pushToast(
                 res.children.length > 0
-                  ? `已重新整理「${folderName}」（並背景同步子資料夾）`
-                  : `已重新整理「${folderName}」（更新 ${res.updatedCount} 筆檔案）`,
+                  ? t('toast.folderRefreshedSub', { name: folderName })
+                  : t('toast.folderRefreshed', { name: folderName, count: res.updatedCount }),
                 'success',
               )
             })
             .catch((err) => {
-              get().pushToast(`重新整理失敗：${String(err)}`, 'error')
+              get().pushToast(t('toast.refreshFailed', { error: localizeBackendError(err) }), 'error')
             })
             .finally(() => {
               set((s) => ({
@@ -1648,7 +1887,7 @@ export const useBicasaStore = create<BicasaState>()(
               },
             },
           }))
-          get().pushToast(`已重新整理「${folderName}」（模擬懶掃描）`, 'success')
+          get().pushToast(t('toast.folderRefreshedMock', { name: folderName }), 'success')
         }, 420)
       },
       startIndexRoot: (rootId) => {
@@ -1656,7 +1895,7 @@ export const useBicasaStore = create<BicasaState>()(
         const idNum = Number(rootId)
         if (Number.isNaN(idNum)) return
         void backend.startIndexRoot(idNum).catch((err) => {
-          get().pushToast(`無法啟動背景掃描：${String(err)}`, 'error')
+          get().pushToast(t('toast.startScanFailed', { error: localizeBackendError(err) }), 'error')
         })
       },
       cancelIndexRoot: () => {
@@ -1673,7 +1912,7 @@ export const useBicasaStore = create<BicasaState>()(
             autoScanningFolderId:
               s.autoScanningFolderId === folderId ? null : s.autoScanningFolderId,
           }))
-          get().pushToast(`無法啟動子資料夾掃描：${String(err)}`, 'error')
+          get().pushToast(t('toast.startSubtreeFailed', { error: localizeBackendError(err) }), 'error')
         })
       },
       setGentleBgIndex: async (enabled) => {
@@ -1682,11 +1921,11 @@ export const useBicasaStore = create<BicasaState>()(
         try {
           await backend.setGentleBgIndex(enabled)
           get().pushToast(
-            enabled ? '已開啟背景索引' : '已暫停背景索引',
+            enabled ? t('toast.gentleIndexOn') : t('toast.gentleIndexOff'),
             'info',
           )
         } catch (err) {
-          get().pushToast(`更新背景索引設定失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.gentleIndexFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       loadAllMediaInView: async (knownTotal?: number) => {
@@ -1778,7 +2017,7 @@ export const useBicasaStore = create<BicasaState>()(
               fullPath: a.fullPath,
             }))
           } catch (err) {
-            get().pushToast(`無法定位目錄：${String(err)}`, 'error')
+            get().pushToast(t('toast.revealDirFailed', { error: localizeBackendError(err) }), 'error')
             return
           }
         } else {
@@ -1835,7 +2074,7 @@ export const useBicasaStore = create<BicasaState>()(
 
         const target = trail[trail.length - 1]
         set((s) => ({ treeRevealNonce: s.treeRevealNonce + 1 }))
-        get().pushToast(`已在目錄樹定位：「${target.name}」`, 'info')
+        get().pushToast(t('toast.revealedInTree', { name: target.name }), 'info')
       },
       openLightbox: (mediaId) => {
         if (get().backendMode === 'tauri' && get().lightboxMediaId !== mediaId) {
@@ -1881,7 +2120,7 @@ export const useBicasaStore = create<BicasaState>()(
       enterCropMode: () => {
         const cropEnabled = get().plugins.find((p) => p.id === 'editor-crop')?.enabled
         if (!cropEnabled) {
-          get().pushToast('請先在「設定 → 外掛管理」啟用 Crop 編輯外掛', 'info')
+          get().pushToast(t('toast.enableCropPluginFirst'), 'info')
           return
         }
         const { lightboxMediaId, selectedMediaId, rightInspectorOpen } = get()
@@ -1889,7 +2128,7 @@ export const useBicasaStore = create<BicasaState>()(
         if (!target) return
         const item = get().mediaItems.find((m) => m.id === target)
         if (!item || item.mediaType === 'video') {
-          get().pushToast('Crop 裁切外掛目前僅支援靜態照片', 'info')
+          get().pushToast(t('toast.cropImagesOnly'), 'info')
           return
         }
         set({
@@ -1914,7 +2153,7 @@ export const useBicasaStore = create<BicasaState>()(
             if (item.faceScanStatus === 0 || item.faceScanStatus === 3) {
               const activeModel = s.aiModels.find((m) => m.active)
               if (!activeModel) {
-                s.pushToast('尚未安裝人臉辨識模型，請前往「設定 → AI 與硬體」下載', 'info')
+                s.pushToast(t('toast.faceScanNeedModel'), 'info')
                 s.openSettings('ai')
                 return
               }
@@ -1974,21 +2213,21 @@ export const useBicasaStore = create<BicasaState>()(
             .toggleFavorite(Number(mediaId))
             .then((confirmed) => {
               void get().refreshLibraryStats()
-              get().pushToast(confirmed ? '已加入收藏' : '已取消收藏', 'info')
+              get().pushToast(confirmed ? t('toast.favAdded') : t('toast.favRemoved'), 'info')
             })
             .catch((err) => {
-              get().pushToast(`更新收藏失敗：${String(err)}`, 'error')
+              get().pushToast(t('toast.favUpdateFailed', { error: localizeBackendError(err) }), 'error')
             })
           return
         }
-        get().pushToast(nextFav ? '已加入收藏' : '已取消收藏', 'info')
+        get().pushToast(nextFav ? t('toast.favAdded') : t('toast.favRemoved'), 'info')
       },
       saveCropRecipe: async (mediaId, recipe) => {
         if (get().backendMode === 'tauri') {
           try {
             await backend.saveEditRecipe(Number(mediaId), JSON.stringify(recipe))
           } catch (err) {
-            get().pushToast(`儲存編輯設定失敗：${String(err)}`, 'error')
+            get().pushToast(t('toast.cropSaveFailed', { error: localizeBackendError(err) }), 'error')
             return
           }
         }
@@ -2008,7 +2247,7 @@ export const useBicasaStore = create<BicasaState>()(
                 )
               : s.mediaItems,
         }))
-        get().pushToast('已非破壞性儲存裁切設定（原檔未變更）', 'success')
+        get().pushToast(t('toast.cropSaved'), 'success')
       },
       resetCropRecipe: async (mediaId) => {
         if (get().backendMode === 'tauri') {
@@ -2038,7 +2277,7 @@ export const useBicasaStore = create<BicasaState>()(
                 : s.mediaItems,
           }
         })
-        get().pushToast('已還原為原始照片比例', 'info')
+        get().pushToast(t('toast.cropReset'), 'info')
       },
 
       renamePerson: (personId, newName, options) => {
@@ -2080,12 +2319,14 @@ export const useBicasaStore = create<BicasaState>()(
                 })),
               }))
               get().pushToast(
-                mapped.isUnnamed ? '已恢復為未命名人物' : `已將人物重新命名為「${mapped.name}」`,
+                mapped.isUnnamed
+                  ? t('toast.personRestoredUnnamed')
+                  : t('toast.personRenamed', { name: mapped.name }),
                 'success',
               )
             })
             .catch((err) => {
-              get().pushToast(`重新命名失敗：${String(err)}`, 'error')
+              get().pushToast(t('toast.personRenameFailed', { error: localizeBackendError(err) }), 'error')
             })
           return
         }
@@ -2095,7 +2336,7 @@ export const useBicasaStore = create<BicasaState>()(
             p.id === personId ? { ...p, name: trimmed, isUnnamed: false } : p,
           ),
         }))
-        get().pushToast(`已將人物重新命名為「${trimmed}」`, 'success')
+        get().pushToast(t('toast.personRenamed', { name: trimmed }), 'success')
       },
       clearPendingRenameMerge: () => set({ pendingRenameMerge: null }),
       confirmPendingRenameMerge: () => {
@@ -2135,15 +2376,23 @@ export const useBicasaStore = create<BicasaState>()(
                 ),
                 activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
               }))
-              const activeId = get().lightboxMediaId ?? get().selectedMediaId
-              if (activeId) void get().loadFacesForMedia(activeId)
               if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
                 await get().reloadMediaForCurrentView()
               }
-              get().pushToast(`已將「${src.name}」合併至「${dst.name}」`, 'success')
+              const activeId = get().lightboxMediaId ?? get().selectedMediaId
+              if (activeId && get().mediaItems.some((m) => m.id === activeId)) {
+                await get().loadFacesForMedia(activeId)
+              }
+              get().pushToast(
+                t('toast.personMerged', {
+                  source: localizePersonName(src.name, src.isUnnamed),
+                  target: localizePersonName(dst.name, dst.isUnnamed),
+                }),
+                'success',
+              )
             })
             .catch((err) => {
-              get().pushToast(`合併人物失敗：${String(err)}`, 'error')
+              get().pushToast(t('toast.personMergeFailed', { error: localizeBackendError(err) }), 'error')
             })
           return
         }
@@ -2163,7 +2412,13 @@ export const useBicasaStore = create<BicasaState>()(
           ),
           activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
         }))
-        get().pushToast(`已將「${src.name}」合併至「${dst.name}」`, 'success')
+        get().pushToast(
+          t('toast.personMerged', {
+            source: localizePersonName(src.name, src.isUnnamed),
+            target: localizePersonName(dst.name, dst.isUnnamed),
+          }),
+          'success',
+        )
       },
       toggleHidePerson: (personId) => {
         const person = get().persons.find((p) => p.id === personId)
@@ -2179,7 +2434,9 @@ export const useBicasaStore = create<BicasaState>()(
             .toggleHidePerson(Number(personId), nextHidden)
             .then(() => {
               get().pushToast(
-                nextHidden ? `已隱藏「${person.name}」` : `已顯示「${person.name}」`,
+                nextHidden
+                  ? t('toast.personHidden', { name: localizePersonName(person.name, person.isUnnamed) })
+                  : t('toast.personShown', { name: localizePersonName(person.name, person.isUnnamed) }),
                 'info',
               )
             })
@@ -2189,12 +2446,14 @@ export const useBicasaStore = create<BicasaState>()(
                   p.id === personId ? { ...p, isHidden: person.isHidden } : p,
                 ),
               }))
-              get().pushToast(`更新隱藏狀態失敗：${String(err)}`, 'error')
+              get().pushToast(t('toast.personHideFailed', { error: localizeBackendError(err) }), 'error')
             })
           return
         }
         get().pushToast(
-          person.isHidden ? `已顯示「${person.name}」` : `已隱藏「${person.name}」`,
+          person.isHidden
+            ? t('toast.personShown', { name: localizePersonName(person.name, person.isUnnamed) })
+            : t('toast.personHidden', { name: localizePersonName(person.name, person.isUnnamed) }),
           'info',
         )
       },
@@ -2204,9 +2463,9 @@ export const useBicasaStore = create<BicasaState>()(
         try {
           await backend.setPersonCoverFace(Number(personId), Number(faceId))
           await get().refreshPersons()
-          get().pushToast('已更新人物封面頭像', 'success')
+          get().pushToast(t('toast.coverUpdated'), 'success')
         } catch (err) {
-          get().pushToast(`更新封面頭像失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.coverUpdateFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       assignFaceToPerson: async (mediaId, faceId, target) => {
@@ -2218,17 +2477,21 @@ export const useBicasaStore = create<BicasaState>()(
               targetPersonId: personId ? Number(personId) : null,
               newName: newName?.trim() || null,
             })
-            await Promise.all([
-              get().refreshPersons(),
-              get().loadFacesForMedia(mediaId),
-            ])
-            const label =
-              get().persons.find((p) => p.id === String(resolvedId))?.name ??
-              newName?.trim() ??
-              '人物'
-            get().pushToast(`已將此人臉指派給「${label}」`, 'success')
+            await get().refreshPersons()
+            if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
+              await get().reloadMediaForCurrentView()
+            }
+            const activeId = get().lightboxMediaId ?? mediaId
+            if (activeId && get().mediaItems.some((m) => m.id === activeId)) {
+              await get().loadFacesForMedia(activeId)
+            }
+            const hit = get().persons.find((p) => p.id === String(resolvedId))
+            const label = hit
+              ? localizePersonName(hit.name, hit.isUnnamed)
+              : (newName?.trim() ?? t('toolbar.peopleShort'))
+            get().pushToast(t('toast.faceAssigned', { name: label }), 'success')
           } catch (err) {
-            get().pushToast(`指派人臉失敗：${String(err)}`, 'error')
+            get().pushToast(t('toast.faceAssignFailed', { error: localizeBackendError(err) }), 'error')
           }
           return
         }
@@ -2269,26 +2532,30 @@ export const useBicasaStore = create<BicasaState>()(
               : m,
           ),
         }))
-        const label = get().persons.find((p) => p.id === resolvedPersonId)?.name ?? '人物'
-        get().pushToast(`已將此人臉指派給「${label}」`, 'success')
+        const hit = get().persons.find((p) => p.id === resolvedPersonId)
+        const label = hit
+          ? localizePersonName(hit.name, hit.isUnnamed)
+          : t('toolbar.peopleShort')
+        get().pushToast(t('toast.faceAssigned', { name: label }), 'success')
       },
       unassignFace: async (mediaId, faceId) => {
         if (get().backendMode !== 'tauri') {
-          get().pushToast('模擬模式已示意移出群組', 'info')
+          get().pushToast(t('toast.faceUnassignMock'), 'info')
           return
         }
         try {
           await backend.unassignFace(Number(faceId))
-          await Promise.all([
-            get().refreshPersons(),
-            get().loadFacesForMedia(mediaId),
-          ])
+          await get().refreshPersons()
           if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
-            void get().reloadMediaForCurrentView()
+            await get().reloadMediaForCurrentView()
           }
-          get().pushToast('已將此人臉移出原群組並獨立為未命名人物', 'success')
+          const activeId = get().lightboxMediaId ?? mediaId
+          if (activeId && get().mediaItems.some((m) => m.id === activeId)) {
+            await get().loadFacesForMedia(activeId)
+          }
+          get().pushToast(t('toast.faceUnassigned'), 'success')
         } catch (err) {
-          get().pushToast(`移出群組失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.faceUnassignFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       ignoreFace: async (mediaId, faceId) => {
@@ -2300,27 +2567,29 @@ export const useBicasaStore = create<BicasaState>()(
                 : m,
             ),
           }))
-          get().pushToast('已忽略此誤偵測人臉', 'info')
+          get().pushToast(t('toast.faceIgnored'), 'info')
           return
         }
         try {
           await backend.ignoreFace(Number(faceId), true)
-          await Promise.all([
-            get().refreshPersons(),
-            get().loadFacesForMedia(mediaId),
-          ])
+          await get().refreshPersons()
           if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
-            void get().reloadMediaForCurrentView()
+            await get().reloadMediaForCurrentView()
           }
-          get().pushToast('已忽略此誤偵測人臉', 'info')
+          const activeId = get().lightboxMediaId ?? mediaId
+          if (activeId && get().mediaItems.some((m) => m.id === activeId)) {
+            await get().loadFacesForMedia(activeId)
+          }
+          get().pushToast(t('toast.faceIgnored'), 'info')
         } catch (err) {
-          get().pushToast(`忽略人臉失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.faceIgnoreFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
 
       togglePlugin: (pluginId) => {
         const plugin = get().plugins.find((p) => p.id === pluginId)
         if (!plugin || !plugin.installed) return
+        const pluginLabel = localizePlugin(plugin).name
 
         if (get().backendMode === 'tauri') {
           void backend
@@ -2341,12 +2610,14 @@ export const useBicasaStore = create<BicasaState>()(
                 ),
               }))
               get().pushToast(
-                `${refreshed?.enabled ? '已啟用' : '已停用'}外掛「${plugin.name}」`,
+                refreshed?.enabled
+                  ? t('toast.pluginEnabled', { name: pluginLabel })
+                  : t('toast.pluginDisabled', { name: pluginLabel }),
                 'success',
               )
             })
             .catch((err) => {
-              get().pushToast(`切換外掛失敗：${String(err)}`, 'error')
+              get().pushToast(t('toast.pluginToggleFailed', { error: localizeBackendError(err) }), 'error')
             })
           return
         }
@@ -2363,19 +2634,24 @@ export const useBicasaStore = create<BicasaState>()(
               : p,
           ),
         }))
-        get().pushToast(`${nextEnabled ? '已啟用' : '已停用'}外掛「${plugin.name}」`, 'success')
+        get().pushToast(
+          nextEnabled
+            ? t('toast.pluginEnabled', { name: pluginLabel })
+            : t('toast.pluginDisabled', { name: pluginLabel }),
+          'success',
+        )
       },
       recheckPlugins: async () => {
         if (get().backendMode !== 'tauri') {
-          get().pushToast('已重新檢查模擬外掛狀態', 'info')
+          get().pushToast(t('toast.pluginsRecheckedMock'), 'info')
           return
         }
         try {
           const updated = await backend.getPlugins()
           set({ plugins: updated })
-          get().pushToast('已完成外掛狀態與健康檢查', 'success')
+          get().pushToast(t('toast.pluginsRechecked'), 'success')
         } catch (err) {
-          get().pushToast(`檢查外掛失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.pluginsRecheckFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       setPluginExecutable: async (pluginId, executablePath) => {
@@ -2392,17 +2668,17 @@ export const useBicasaStore = create<BicasaState>()(
             })),
           }))
           get().pushToast(
-            executablePath ? '已更新外掛執行檔路徑並完成偵測' : '已重設為自動偵測 PATH',
+            executablePath ? t('toast.pluginExeUpdated') : t('toast.pluginExeReset'),
             'success',
           )
         } catch (err) {
-          get().pushToast(`設定執行檔失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.pluginExeFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       installPluginMock: (pluginId) => {
         const plugin = get().plugins.find((p) => p.id === pluginId)
         if (!plugin) return
-        get().pushToast(`「${plugin.name}」將於 ${plugin.phaseLabel ?? '後續階段'} 正式推出`, 'info')
+        get().pushToast(t('toast.pluginPlanned', { name: localizePlugin(plugin).name }), 'info')
       },
       setHardwareMode: (hardwareMode) => {
         void get().updateAiSettings({
@@ -2447,7 +2723,7 @@ export const useBicasaStore = create<BicasaState>()(
         if (get().backendMode !== 'tauri') {
           const nextDir = path?.trim() || get().defaultCacheDir
           set({ cacheDir: nextDir, isCustomCacheDir: Boolean(path?.trim()) })
-          get().pushToast(`已模擬變更快取路徑：${nextDir}`, 'success')
+          get().pushToast(t('toast.cacheDirMock', { dir: nextDir }), 'success')
           return true
         }
         try {
@@ -2462,21 +2738,21 @@ export const useBicasaStore = create<BicasaState>()(
           })
           get().pushToast(
             migrateExisting
-              ? `已搬移快取並更新路徑為「${stats.cacheDir}」`
+              ? t('toast.cacheDirMigrated', { dir: stats.cacheDir })
               : path
-                ? `已切換快取路徑為「${stats.cacheDir}」（原快取保留未刪）`
-                : '已重設為預設快取目錄',
+                ? t('toast.cacheDirSwitched', { dir: stats.cacheDir })
+                : t('toast.cacheDirReset'),
             'success',
           )
           return true
         } catch (err) {
-          get().pushToast(`變更快取路徑失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.cacheDirFailed', { error: localizeBackendError(err) }), 'error')
           return false
         }
       },
       setAiModelsDirPath: async (path, migrateExisting = false) => {
         if (get().backendMode !== 'tauri') {
-          get().pushToast('模擬模式不支援變更模型目錄', 'info')
+          get().pushToast(t('toast.modelsDirMock'), 'info')
           return false
         }
         try {
@@ -2488,30 +2764,30 @@ export const useBicasaStore = create<BicasaState>()(
           ])
           get().pushToast(
             migrateExisting
-              ? `已搬移模型並更新目錄為「${overview.aiModels.dir}」`
+              ? t('toast.modelsDirMigrated', { dir: overview.aiModels.dir })
               : path
-                ? `已切換模型目錄為「${overview.aiModels.dir}」（原檔案保留未刪）`
-                : '已重設為預設模型目錄',
+                ? t('toast.modelsDirSwitched', { dir: overview.aiModels.dir })
+                : t('toast.modelsDirReset'),
             'success',
           )
           return true
         } catch (err) {
-          get().pushToast(`變更 AI 模型目錄失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.modelsDirFailed', { error: localizeBackendError(err) }), 'error')
           return false
         }
       },
       clearCacheNow: async () => {
         if (get().backendMode !== 'tauri') {
-          get().pushToast('已清理模擬縮圖快取（釋放 1.42 GB）', 'success')
+          get().pushToast(t('toast.cacheClearedMock'), 'success')
           return
         }
         try {
           const freed = await backend.clearCache()
           await get().refreshCacheStats()
           const mb = (freed / (1024 * 1024)).toFixed(1)
-          get().pushToast(`已清理縮圖快取（釋放 ${mb} MB）`, 'success')
+          get().pushToast(t('toast.cacheCleared', { mb }), 'success')
         } catch (err) {
-          get().pushToast(`清理快取失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.cacheClearFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       addLibraryRoot: async (path) => {
@@ -2531,7 +2807,7 @@ export const useBicasaStore = create<BicasaState>()(
               },
             ],
           }))
-          get().pushToast(`已新增圖庫根目錄「${trimmed}」（模擬）`, 'success')
+          get().pushToast(t('toast.rootAddedMock', { path: trimmed }), 'success')
           return
         }
         try {
@@ -2548,12 +2824,12 @@ export const useBicasaStore = create<BicasaState>()(
             }
           }
           set({ libraryRoots: roots.map(mapRootToUi), folders: folderMap })
-          get().pushToast(`已新增圖庫根目錄「${added.path}」`, 'success')
+          get().pushToast(t('toast.rootAdded', { path: added.path }), 'success')
           if (added.rootFolderId != null) {
             get().navigateToFolder(String(added.rootFolderId))
           }
         } catch (err) {
-          get().pushToast(`新增根目錄失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.rootAddFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       removeLibraryRoot: async (rootId) => {
@@ -2575,57 +2851,60 @@ export const useBicasaStore = create<BicasaState>()(
             activeFolderId: '',
           })
           await get().reloadMediaForCurrentView()
-          get().pushToast('已移除圖庫根目錄（未刪除硬碟原檔）', 'info')
+          get().pushToast(t('toast.rootRemoved'), 'info')
         } catch (err) {
-          get().pushToast(`移除根目錄失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.rootRemoveFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       saveOriginalCopy: async (mediaId) => {
         const item = get().mediaItems.find((m) => m.id === mediaId)
         if (!item) return
         if (get().backendMode !== 'tauri') {
-          get().pushToast(`模擬：另存原檔副本「${item.filename}」`, 'success')
+          get().pushToast(t('toast.saveCopyMock', { filename: item.filename }), 'success')
           return
         }
         const dest = await saveFileDialog(item.filename)
         if (!dest) return
         try {
           await backend.saveOriginalCopy(Number(mediaId), dest)
-          get().pushToast(`已另存原檔副本（${item.ext.toUpperCase().replace('.', '')}）`, 'success')
+          get().pushToast(
+            t('toast.saveCopyDone', { ext: item.ext.toUpperCase().replace('.', '') }),
+            'success',
+          )
         } catch (err) {
-          get().pushToast(`另存原檔失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.saveCopyFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       copyImageToClipboard: async (mediaId) => {
         const item = get().mediaItems.find((m) => m.id === mediaId)
         if (!item) return
         if (get().backendMode !== 'tauri') {
-          get().pushToast(`模擬：已複製「${item.filename}」至剪貼簿`, 'success')
+          get().pushToast(t('toast.copyImageMock', { filename: item.filename }), 'success')
           return
         }
         try {
           await backend.copyImageToClipboard(Number(mediaId))
-          get().pushToast(`已複製影像至剪貼簿：${item.filename}`, 'success')
+          get().pushToast(t('toast.copyImageDone', { filename: item.filename }), 'success')
         } catch (err) {
-          get().pushToast(`複製影像失敗：${String(err)}`, 'error')
+          get().pushToast(t('toast.copyImageFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
       openWithExternalApp: (path) => {
         if (get().backendMode === 'tauri') {
           void backend.openWithExternalApp(path).catch((err) => {
-            get().pushToast(`無法以外部程式開啟：${String(err)}`, 'error')
+            get().pushToast(t('toast.openExternalFailed', { error: localizeBackendError(err) }), 'error')
           })
         } else {
-          get().pushToast(`模擬：以外部系統程式開啟 ${path}`, 'info')
+          get().pushToast(t('toast.openExternalMock', { path }), 'info')
         }
       },
       revealInExplorer: (path) => {
         if (get().backendMode === 'tauri') {
           void backend.revealInExplorer(path).catch((err) => {
-            get().pushToast(`開啟檔案總管失敗：${String(err)}`, 'error')
+            get().pushToast(t('toast.revealExplorerFailed', { error: localizeBackendError(err) }), 'error')
           })
         } else {
-          get().pushToast(`模擬：在檔案總管中顯示 ${path}`, 'info')
+          get().pushToast(t('toast.revealExplorerMock', { path }), 'info')
         }
       },
 
@@ -2671,11 +2950,17 @@ export const useBicasaStore = create<BicasaState>()(
         showFilenames: s.showFilenames,
         sortBy: s.sortBy,
         themeId: s.themeId,
+        localePref: s.localePref,
         hardwareMode: s.hardwareMode,
         cpuThreadLimit: s.cpuThreadLimit,
         pauseAiOnBrowse: s.pauseAiOnBrowse,
         cacheLimitGb: s.cacheLimitGb,
       }),
+      onRehydrateStorage: () => (state) => {
+        if (state?.localePref) {
+          setI18nLocalePref(state.localePref)
+        }
+      },
     },
   ),
 )

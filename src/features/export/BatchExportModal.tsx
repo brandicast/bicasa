@@ -17,12 +17,15 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { useT } from '@/i18n'
+import { localizeBackendError } from '@/i18n/localizeBackend'
 import { backend, pickDirectoryDialog } from '@/lib/backend'
 import { cn, formatFileSize } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { BatchExportPreview } from '@/types/bicasa'
 
 export function BatchExportModal() {
+  const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
   const open = useBicasaStore((s) => s.batchExportOpen)
   const title = useBicasaStore((s) => s.batchExportTitle)
@@ -65,7 +68,7 @@ export function BatchExportModal() {
         sampleOutputPaths: ['2026\\京都旅行\\IMG_001.jpg'],
         targetValid: targetDir.trim().length > 0 && !targetDir.trim().startsWith('\\\\'),
         targetError: targetDir.trim().startsWith('\\\\')
-          ? '禁止匯出至 UNC 網路路徑（模擬）'
+          ? t('batchExport.mockUncBlocked')
           : null,
         targetFreeBytes: 120 * 1024 * 1024 * 1024,
         hasEnoughSpace: true,
@@ -84,7 +87,7 @@ export function BatchExportModal() {
           if (!cancelled) setPreview(res)
         })
         .catch((err) => {
-          if (!cancelled) setPreviewError(String(err))
+          if (!cancelled) setPreviewError(localizeBackendError(err, t))
         })
         .finally(() => {
           if (!cancelled) setPreviewLoading(false)
@@ -95,10 +98,10 @@ export function BatchExportModal() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [open, backendMode, mediaIds, targetDir, isRunning, isDone])
+  }, [open, backendMode, mediaIds, targetDir, isRunning, isDone, t])
 
   const handleBrowse = async () => {
-    const picked = await pickDirectoryDialog('選擇匯出目標資料夾（僅限本機或 USB 隨身碟）', targetDir || undefined)
+    const picked = await pickDirectoryDialog(t('batchExport.pickTargetTitle'), targetDir || undefined)
     if (picked) {
       setTargetDir(picked)
     }
@@ -107,7 +110,7 @@ export function BatchExportModal() {
   const handleStart = async () => {
     if (!targetDir.trim() || !preview?.targetValid || !preview.hasEnoughSpace) return
     if (backendMode !== 'tauri') {
-      pushToast(`模擬：已開始匯出 ${mediaIds.length} 個項目至 ${targetDir}`, 'success')
+      pushToast(t('toast.batchExportMockStarted', { count: mediaIds.length, dir: targetDir }), 'success')
       closeBatchExport()
       return
     }
@@ -121,7 +124,7 @@ export function BatchExportModal() {
         conflictMode,
       })
     } catch (err) {
-      pushToast(`無法啟動批次匯出：${String(err)}`, 'error')
+      pushToast(t('toast.batchExportStartFailed', { error: localizeBackendError(err, t) }), 'error')
     } finally {
       setIsStarting(false)
     }
@@ -131,7 +134,7 @@ export function BatchExportModal() {
     const dir = progress?.targetDir || targetDir.trim()
     if (!dir) return
     void backend.openExportFolder(dir).catch((err) => {
-      pushToast(`無法開啟資料夾：${String(err)}`, 'error')
+      pushToast(t('toast.openFolderFailed', { error: localizeBackendError(err, t) }), 'error')
     })
   }
 
@@ -161,10 +164,10 @@ export function BatchExportModal() {
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FolderOutput className="h-4 w-4 text-[var(--accent-text)]" />
-            <span>批次結構化匯出</span>
+            <span>{t('batchExport.title')}</span>
           </DialogTitle>
           <DialogDescription>
-            {title ? `匯出範圍：${title}` : '依原始相對目錄結構安全複製至本機或外接隨身碟'}
+            {title ? t('batchExport.descScope', { title }) : t('batchExport.descDefault')}
           </DialogDescription>
         </DialogHeader>
 
@@ -176,7 +179,7 @@ export function BatchExportModal() {
                 <div className="flex items-center justify-between text-[12px]">
                   <span className="inline-flex items-center gap-2 font-medium text-[var(--text-primary)]">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                    正在匯出…
+                    {t('batchExport.running')}
                   </span>
                   <span className="tabular-nums text-[var(--text-secondary)]">
                     {progress.processed} / {progress.total} ({pct}%)
@@ -191,7 +194,7 @@ export function BatchExportModal() {
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                  <span className="truncate">{progress.currentFilename || '準備中…'}</span>
+                  <span className="truncate">{progress.currentFilename || t('batchExport.preparing')}</span>
                   <span className="shrink-0 tabular-nums">
                     {formatFileSize(progress.bytesWritten)} / {formatFileSize(progress.totalBytes)}
                   </span>
@@ -200,15 +203,15 @@ export function BatchExportModal() {
                 <div className="grid grid-cols-3 gap-2 pt-1 text-center text-[11px] tabular-nums">
                   <div className="rounded-[6px] bg-[var(--bg-canvas)] py-1.5">
                     <span className="text-[var(--success-text)] font-semibold">{progress.exported}</span>
-                    <span className="ml-1 text-[var(--text-muted)]">成功</span>
+                    <span className="ml-1 text-[var(--text-muted)]">{t('batchExport.statSuccess')}</span>
                   </div>
                   <div className="rounded-[6px] bg-[var(--bg-canvas)] py-1.5">
                     <span className="text-[var(--warning-text)] font-semibold">{progress.skipped}</span>
-                    <span className="ml-1 text-[var(--text-muted)]">略過</span>
+                    <span className="ml-1 text-[var(--text-muted)]">{t('batchExport.statSkipped')}</span>
                   </div>
                   <div className="rounded-[6px] bg-[var(--bg-canvas)] py-1.5">
                     <span className="text-[var(--danger-text)] font-semibold">{progress.failed}</span>
-                    <span className="ml-1 text-[var(--text-muted)]">失敗</span>
+                    <span className="ml-1 text-[var(--text-muted)]">{t('batchExport.statFailed')}</span>
                   </div>
                 </div>
               </div>
@@ -216,7 +219,7 @@ export function BatchExportModal() {
               <div className="flex justify-end">
                 <Button variant="danger" size="sm" onClick={() => void cancelBatchExport()}>
                   <Square className="h-3 w-3 fill-current" />
-                  取消匯出
+                  {t('batchExport.cancelExport')}
                 </Button>
               </div>
             </div>
@@ -243,19 +246,21 @@ export function BatchExportModal() {
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="text-[13px] font-semibold text-[var(--text-primary)]">
                     {progress.cancelled
-                      ? '匯出已取消（已清理暫存檔）'
+                      ? t('batchExport.doneCancelled')
                       : progress.failed > 0
-                        ? '匯出完成（部分檔案失敗）'
-                        : '匯出完成'}
+                        ? t('batchExport.donePartial')
+                        : t('batchExport.doneOk')}
                   </div>
                   <div className="tabular-nums text-[12px] text-[var(--text-secondary)]">
-                    成功 <strong className="text-[var(--success-text)]">{progress.exported}</strong> 張 · 略過{' '}
-                    <strong className="text-[var(--warning-text)]">{progress.skipped}</strong> 張 · 失敗{' '}
-                    <strong className="text-[var(--danger-text)]">{progress.failed}</strong> 張（共寫入{' '}
-                    {formatFileSize(progress.bytesWritten)}）
+                    {t('batchExport.summaryLine', {
+                      exported: progress.exported,
+                      skipped: progress.skipped,
+                      failed: progress.failed,
+                      bytes: formatFileSize(progress.bytesWritten),
+                    })}
                   </div>
                   <div className="truncate text-[11px] text-[var(--text-muted)]" title={progress.targetDir}>
-                    目標位置：{progress.targetDir}
+                    {t('batchExport.targetLocation', { dir: progress.targetDir })}
                   </div>
                 </div>
               </div>
@@ -264,7 +269,7 @@ export function BatchExportModal() {
                 <div className="max-h-28 overflow-y-auto rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 text-[11px] text-[var(--danger-text)] space-y-1">
                   {progress.errors.map((err, i) => (
                     <div key={i} className="break-all">
-                      • {err}
+                      • {localizeBackendError(err, t)}
                     </div>
                   ))}
                 </div>
@@ -274,7 +279,7 @@ export function BatchExportModal() {
                 {backendMode === 'tauri' && (
                   <Button variant="default" size="sm" onClick={handleOpenFolder}>
                     <FolderOpen className="h-3.5 w-3.5" />
-                    開啟目標資料夾
+                    {t('batchExport.openTargetFolder')}
                   </Button>
                 )}
                 <Button
@@ -284,7 +289,7 @@ export function BatchExportModal() {
                     useBicasaStore.setState({ batchExportOpen: false, batchExportProgress: null })
                   }
                 >
-                  完成
+                  {t('common.done')}
                 </Button>
               </div>
             </div>
@@ -297,7 +302,7 @@ export function BatchExportModal() {
                   htmlFor="batch-export-target-dir"
                   className="block text-[12px] font-medium text-[var(--text-primary)]"
                 >
-                  目標資料夾（僅限本機磁碟或外接 USB／隨身碟）
+                  {t('batchExport.targetLabel')}
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -305,13 +310,13 @@ export function BatchExportModal() {
                     name="exportTargetDir"
                     value={targetDir}
                     onChange={(e) => setTargetDir(e.target.value)}
-                    placeholder="例如 D:\BicasaExport 或 E:\家庭精選"
+                    placeholder={t('batchExport.targetPlaceholder')}
                     className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   />
                   {backendMode === 'tauri' && (
                     <Button type="button" variant="default" size="md" onClick={() => void handleBrowse()}>
                       <FolderOpen className="h-3.5 w-3.5" />
-                      瀏覽…
+                      {t('common.browse')}
                     </Button>
                   )}
                 </div>
@@ -323,7 +328,7 @@ export function BatchExportModal() {
                 {targetDir.trim() && preview?.targetError && (
                   <div className="flex items-start gap-1.5 rounded-[7px] border border-[var(--danger)]/30 bg-[var(--danger-soft)] px-2.5 py-2 text-[11px] text-[var(--danger-text)]">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span className="leading-relaxed">{preview.targetError}</span>
+                    <span className="leading-relaxed">{localizeBackendError(preview.targetError, t)}</span>
                   </div>
                 )}
 
@@ -331,8 +336,13 @@ export function BatchExportModal() {
                   <div className="flex items-start gap-1.5 rounded-[7px] border border-[var(--danger)]/30 bg-[var(--danger-soft)] px-2.5 py-2 text-[11px] text-[var(--danger-text)]">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span className="tabular-nums leading-relaxed">
-                      目標磁碟剩餘空間不足（需要 {formatFileSize(preview.totalBytes)}，僅剩{' '}
-                      {preview.targetFreeBytes != null ? formatFileSize(preview.targetFreeBytes) : '未知'}）。
+                      {t('batchExport.spaceInsufficient', {
+                        needed: formatFileSize(preview.totalBytes),
+                        free:
+                          preview.targetFreeBytes != null
+                            ? formatFileSize(preview.targetFreeBytes)
+                            : t('common.unknown'),
+                      })}
                     </span>
                   </div>
                 )}
@@ -346,20 +356,20 @@ export function BatchExportModal() {
                       <div className="tabular-nums text-[14px] font-semibold text-[var(--text-primary)]">
                         {preview.totalFiles.toLocaleString()}
                       </div>
-                      <div className="text-[10px] text-[var(--text-muted)]">符合張數</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{t('batchExport.metricFiles')}</div>
                     </div>
                     <div className="rounded-[6px] bg-[var(--bg-canvas)] px-2 py-2">
                       <div className="tabular-nums text-[14px] font-semibold text-[var(--text-primary)]">
                         {formatFileSize(preview.totalBytes)}
                       </div>
-                      <div className="text-[10px] text-[var(--text-muted)]">預估總大小</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{t('batchExport.metricTotalSize')}</div>
                     </div>
                     <div className="rounded-[6px] bg-[var(--bg-canvas)] px-2 py-2">
                       <div className="inline-flex items-center justify-center gap-1 tabular-nums text-[14px] font-semibold text-[var(--text-primary)]">
                         <HardDrive className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                         {preview.targetFreeBytes != null ? formatFileSize(preview.targetFreeBytes) : '—'}
                       </div>
-                      <div className="text-[10px] text-[var(--text-muted)]">目標剩餘空間</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{t('batchExport.metricFreeSpace')}</div>
                     </div>
                   </div>
 
@@ -367,18 +377,20 @@ export function BatchExportModal() {
                     <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
                       <div className="flex items-center justify-between text-[11px]">
                         <span className="text-[var(--text-secondary)]">
-                          輸出目錄結構範例
+                          {t('batchExport.sampleStructure')}
                         </span>
                         {preview.spansMultipleRoots && (
                           <span className="rounded bg-[var(--warning-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warning-text)]">
-                            橫跨多圖庫根目錄 · 已自動加一層標籤防撞名
+                            {t('batchExport.multiRootTag')}
                           </span>
                         )}
                       </div>
                       <div className="rounded-[6px] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[10px] text-[var(--text-muted)] space-y-0.5 overflow-hidden">
                         {preview.sampleOutputPaths.map((p, i) => (
                           <div key={i} className="truncate">
-                            {targetDir.trim() ? `${targetDir.trim().replace(/[\\/]$/, '')}\\` : '{目標資料夾}\\'}
+                            {targetDir.trim()
+                              ? `${targetDir.trim().replace(/[\\/]$/, '')}\\`
+                              : t('batchExport.targetFolderPlaceholderToken')}
                             <span className="text-[var(--text-secondary)]">{p}</span>
                           </div>
                         ))}
@@ -400,21 +412,21 @@ export function BatchExportModal() {
                   />
                   <div className="min-w-0 flex-1">
                     <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                      若有非破壞性裁切紀錄則套用裁切
+                      {t('batchExport.applyCropLabel')}
                       {preview && preview.editedCount > 0 && (
                         <span className="ml-1.5 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 tabular-nums text-[10px] text-[var(--accent-text)]">
-                          {preview.editedCount} 張已裁切
+                          {t('batchExport.editedBadge', { count: preview.editedCount })}
                         </span>
                       )}
                     </div>
                     <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      預設關閉：直接串流複製原始檔案（保留完整 EXIF 與原畫質）。
+                      {t('batchExport.applyCropDesc')}
                     </div>
                   </div>
                 </label>
 
                 <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
-                  <div className="text-[12px] font-medium text-[var(--text-primary)]">同名檔案處理</div>
+                  <div className="text-[12px] font-medium text-[var(--text-primary)]">{t('batchExport.conflictTitle')}</div>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
@@ -426,9 +438,9 @@ export function BatchExportModal() {
                           : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]',
                       )}
                     >
-                      <div className="font-medium">跳過已存在（預設）</div>
+                      <div className="font-medium">{t('batchExport.conflictSkipTitle')}</div>
                       <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                        不覆寫，支援中斷後續傳
+                        {t('batchExport.conflictSkipDesc')}
                       </div>
                     </button>
                     <button
@@ -441,9 +453,9 @@ export function BatchExportModal() {
                           : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]',
                       )}
                     >
-                      <div className="font-medium">自動改名 (_1)</div>
+                      <div className="font-medium">{t('batchExport.conflictRenameTitle')}</div>
                       <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                        保留兩份，檔尾加 _1、_2
+                        {t('batchExport.conflictRenameDesc')}
                       </div>
                     </button>
                   </div>
@@ -457,7 +469,7 @@ export function BatchExportModal() {
                     useBicasaStore.setState({ batchExportOpen: false, batchExportProgress: null })
                   }
                 >
-                  取消
+                  {t('common.cancel')}
                 </Button>
                 <Button
                   variant="primary"
@@ -465,7 +477,7 @@ export function BatchExportModal() {
                   onClick={() => void handleStart()}
                 >
                   {isStarting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  開始匯出
+                  {t('batchExport.startExport')}
                 </Button>
               </div>
             </>

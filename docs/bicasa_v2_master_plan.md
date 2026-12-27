@@ -31,7 +31,7 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
 2. **從第一天就是獨立桌面視窗，不綁死 Python**：v1 選 Python 僅因當時人臉辨識套件易用；v2 以**效能與視覺效果**為最高優先，重新評估並捨棄核心對 Python 的依賴。
 3. **跨顯卡與無顯卡相容性**：使用者配備 **AMD 顯卡**，但應用程式架構必須同時考慮 NVIDIA / AMD / Intel 各家顯卡，甚至**完全沒有獨立顯卡（純 CPU）**的環境，自動選用最佳硬體加速並平滑退回。
 4. **內建 Crop 與簡易調圖，採 Plugin 架構擴充**：架構須保留影像編輯外掛彈性，方便未來逐步增加更多修圖與濾鏡工具；**裁切（Crop）作為第一個標準外掛優先實作**。
-5. **架構預留未來 LLM／語意搜圖**：初期不急著實作，但資料表與搜尋介面必須從一開始就預留擴充點，日後能無痛加入自然語言搜尋照片。
+5. **架構預留本機語意搜圖（CLIP / SigLIP 2 ONNX，免外部 LLM 服務）**：資料表與搜尋介面保留擴充點，透過內建 ONNX Runtime 離線執行多語語意搜圖，不要求使用者額外安裝 Ollama / LM Studio 等外部 LLM 服務。
 6. **分階段執行與逐步確認**：拆分成清楚階段，先讓獨立視窗 UI 有完整雛形並經過使用者確認，再依序往後開發。
 
 **既有資料環境背景**：
@@ -53,7 +53,7 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
 | **AI 人臉辨識與 AMD 顯卡支援** | **優秀**（`ort` 直接呼叫 ONNX Runtime + **DirectML**，無須裝數 GB 的 PyTorch/TF） | 套件最豐富，但 Windows AMD 加速設定常踩雷且環境肥大 | 需額外掛原生模組或 Sidecar |
 | **長期維護與打包單純度** | **單一執行檔、零 Python venv 地獄** | 使用者環境管理複雜 | 較肥大 |
 
-> **坦誠取捨紀錄**：選擇 Rust 核心的唯一門檻是 Windows 上需一次性安裝 **Rustup + MSVC Build Tools**，且 Rust 編譯時間比 Python 稍長。但 **UI 開發階段走 Vite HMR（毫秒級熱更新）**，完全不會拖慢我們反覆打磨介面的速度；而未來若有極度實驗性的 Python LLM/AI 工具，也能透過第 4.3 節的 **外部 Provider / 本機 HTTP API（如 Ollama / LM Studio）** 接進來，不影響核心純淨度。
+> **坦誠取捨紀錄**：選擇 Rust 核心的唯一門檻是 Windows 上需一次性安裝 **Rustup + MSVC Build Tools**，且 Rust 編譯時間比 Python 稍長。但 **UI 開發階段走 Vite HMR（毫秒級熱更新）**，完全不會拖慢我們反覆打磨介面的速度；AI 功能則全面採用按需下載的本機 ONNX 模型（搭配 `ort` + DirectML），避免要求一般使用者安裝 Python 環境或外部 LLM 服務。
 
 ### 3.2 正式技術棧總表
 
@@ -65,7 +65,7 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
 | **虛擬化與狀態** | **`@tanstack/react-virtual` + Zustand** | 單一資料夾 5,000+ 張縮圖維持 60fps；輕量集中狀態管理 |
 | **後端核心** | **Rust (`tokio` + `rayon`)** | 非同步 IPC 指令、NAS 懶掃描、多核並行縮圖與 EXIF 解析 |
 | **影像基礎處理** | **`image` + `fast_image_resize` + `kamadak-exif`** | 原生解碼 JPG/PNG/WebP/GIF/BMP、高品質高速縮圖、自動 EXIF 旋轉與內嵌縮圖抽取 |
-| **資料庫與搜尋** | **`rusqlite` (SQLite WAL) + `FTS5` + `sqlite-vec`** | 全文搜尋檔名／路徑／EXIF；`sqlite-vec` 儲存人臉與未來 CLIP 向量 |
+| **資料庫與搜尋** | **`rusqlite` (SQLite WAL) + `FTS5` + 純 Rust 向量檢索** | 全文搜尋檔名／路徑／EXIF；以 SQLite `BLOB` 儲存 L2 正規化向量，搭配純 Rust 記憶體點積（避免 `sqlite-vec` C 擴充編譯與跨平台打包複雜度） |
 | **AI 推論引擎** | **`ort`（ONNX Runtime Rust 綁定）** | 執行 SCRFD（人臉偵測）+ ArcFace（人臉特徵），未來可擴充 Real-ESRGAN / CLIP ONNX |
 
 ### 3.3 跨顯卡與無顯卡加速矩陣（Execution Provider 偵測鏈）
@@ -112,14 +112,13 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
   1. **第一個標準外掛：`crop`（裁切、自由/固定長寬比、微調旋轉拉直 Straighten）** — Phase 2 實作。
   2. 後續可無痛掛載：亮度／對比／曝光／色溫調整、翻轉旋轉、濾鏡、浮水印、以及 ONNX **AI Image Upscaling（Real-ESRGAN）**。
 
-### 4.3 C. 搜尋與 AI 提供者外掛 (`SearchProvider`) — 預留 LLM 搜圖
+### 4.3 C. 搜尋與 AI 提供者外掛 (`SearchProvider`)
 
-- 頂部搜尋列／命令面板（`Ctrl+K`）面向統一的 `SearchProvider` 介面，支援多提供者結果融合與篩選條件標籤（Chip）：
+- 頂部工具列直接搜尋框（`Ctrl+K` 聚焦輸入，結果直呈於主畫布縮圖牆）面向統一的 `SearchProvider` 介面，支援模式切換與範圍過濾：
   - **Phase 1 內建**：`KeywordSearchProvider`（SQLite FTS5：檔名、資料夾路徑、副檔名、拍攝日期、相機型號）。
-  - **Phase 3 新增**：`FaceSearchProvider`（以人物／人臉 ID 篩選、跨資料夾找同一個人，並支援**多選人物「交集 AND（合照）」與「聯集 OR（任一人）」**條件查詢）。
-  - **Phase 4+ 預留掛載**：
-    - `SemanticSearchProvider`（本機 ONNX CLIP / SigLIP 圖像與文字向量，搭配 `sqlite-vec` 搜「海邊夕陽」、「狗狗跑動」）。
-    - `LlmQueryProvider`（接本機 **Ollama / LM Studio** 或自訂 OpenAI-compatible API，將「去年夏天在京都晚上拍的照片」解析成結構化日期＋地點＋語意查詢，或結合 VLM 自動產生描述與標籤）。
+  - **Phase 3 新增**：`FaceSearchProvider`（AI 人臉辨識與搜尋：以人物／人臉 ID 篩選、跨資料夾找同一個人，並支援**多選人物「交集 AND（合照）」與「聯集 OR（任一人）」**條件查詢）。
+  - **Phase 4A 規劃**：`SemanticSearchProvider`（本機多語 ONNX **SigLIP 2**，支援繁體中文與英文、雙模型檔位按需下載、純 Rust 向量檢索、搭配頂部工具列即時搜尋與目前範圍過濾）。
+- *設計取捨紀錄*：已移除原規劃之 `LlmQueryProvider`（Ollama / LM Studio），避免增加一般使用者的外部服務安裝與維運門檻。
 
 ---
 
@@ -127,14 +126,17 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
 
 ### 5.1 執行期資料路徑（嚴禁進 Git）
 
-所有可變資料統一存放於作業系統標準應用程式資料夾：
-- Windows：`%LOCALAPPDATA%\Bicasa\`
-  - `bicasa.db`（主資料庫，含 WAL）
+所有可變資料統一採用「**核心固定個人目錄 + 單一可自訂快取與 AI 資料目錄**」雙層架構（Phase 3D 完成整合）：
+- **核心使用者資料**（固定於 Windows `%LOCALAPPDATA%\Bicasa\`，避開 `Program Files` 唯讀權限與 OneDrive 同步鎖死 SQLite WAL）：
+  - `bicasa.db`（主資料庫，含 WAL；維持輕量，僅存索引、收藏、編輯紀錄與人物歸屬）
+  - `locales/`（使用者匯入的自訂外部語系檔 `.json`）
+  - `plugins/`（已安裝外掛設定與二進位工具）
+- **單一可自訂「快取與 AI 資料目錄」**（`storage_dir`，預設 `%LOCALAPPDATA%\Bicasa\`，可於「設定 → 儲存與快取」一鍵切換至其他本機磁碟並免重啟搬移）：
   - `cache/thumbs/{hash_prefix}/{hash}_{size}.webp`（本地 SSD 縮圖快取）
   - `cache/previews/`（HEIC/RAW 轉出的檢視快取）
+  - `face_thumbs/`（獨立 160×160 人臉頭像，與一般縮圖快取及 LRU 清理完全隔離）
   - `models/`（按需下載的 ONNX 模型）
-  - `plugins/`（已安裝外掛設定與二進位工具）
-- 支援在設定中**自訂縮圖與預覽快取目錄**（透過原生資料夾選擇器即時切換並持久化、可一鍵重設回預設位置）與清理快取。
+  - `semantic/`（Phase 4A 獨立的語意向量索引檔，不膨脹 `bicasa.db`）
 
 ### 5.2 SQLite Schema 藍圖（WAL + 完整索引 + `user_version` Migration）
 
@@ -145,15 +147,15 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
   - 索引：`idx_folders_parent_id(parent_id)`
 - `media_items`：`id`, `folder_id`, `full_path` (UNIQUE), `filename`, `ext`, `media_type` (`image|video`), `size`, `mtime`, `width`, `height`, `duration_ms`, `taken_at`, `exif_json`, `is_favorite`, `rating`, `face_scan_status` (`0=pending, 1=done_with_faces, 2=done_no_faces, 3=error`), `semantic_scan_status` (`0..3`, **預留**), `updated_at`
   - 索引：`idx_media_folder(folder_id, taken_at)`, `idx_media_taken_at(taken_at)`, `idx_media_face_status(face_scan_status)`
-- `media_fts`（FTS5 虛擬表）：索引 `filename`, `folder_path`, `camera_model`, `tags_text`, `ai_caption`（**預留**）
-- `persons`：`id`, `name`, `cover_face_id`, `is_hidden`, `created_at`
-- `faces`：`id`, `media_id`, `person_id`, `bbox_json` (TEXT), `confidence`, `embedding` (BLOB / 對應 `sqlite-vec` 虛擬表), `thumb_path`
-  - 索引：`idx_faces_media(media_id)`, `idx_faces_person(person_id)`
+- `media_fts`（FTS5 虛擬表）：索引 `filename`, `folder_path`, `camera_model`, `tags_text`, `ai_caption`（保留選用欄位）
+- `persons`：`id`, `name`, `cover_face_id`, `is_hidden`, `is_unnamed`, `centroid` (BLOB), `created_at`
+- `faces`：`id`, `media_id`, `person_id`, `bbox_json` (TEXT), `confidence`, `embedding` (BLOB，512 維 L2 正規化 `f32` LE，純 Rust 記憶體點積檢索), `thumb_path`, `is_manual`, `is_ignored`, `model_profile`
+  - 索引：`idx_faces_media(media_id)`, `idx_faces_person(person_id)`, `idx_faces_ignored(is_ignored)`
 - `edit_recipes`：`id`, `media_id` (UNIQUE), `steps_json` (TEXT，有序外掛操作陣列), `updated_at`
 - `plugin_configs`：`plugin_id` (PK), `enabled`, `config_json`, `updated_at`
-- **預留擴充表（Phase 4 啟用）**：
-  - `media_embeddings`（`sqlite-vec` 向量表，存 CLIP/SigLIP 向量）
-  - `media_annotations`（`media_id`, `source` (`manual|vlm|llm`), `tags_json`, `caption`, `updated_at`）
+- **預留擴充（Phase 4A 啟用）**：
+  - `<storage_dir>/semantic/`（Phase 4A 語意向量獨立儲存於此目錄的向量索引檔，**不膨脹 `bicasa.db`**；主資料庫僅透過 `media_items.semantic_scan_status` 記錄掃描狀態，搭配純 Rust 記憶體點積檢索）
+  - `media_annotations`（選用，僅保留人工標籤／備註，如 `media_id`, `source` (`manual`), `tags_json`, `caption`, `updated_at`）
 
 ### 5.3 針對 `z:\` NAS（2,300+ 目錄）的效能策略
 
@@ -238,22 +240,50 @@ bicasa/
   - **可選格式解碼外掛**：`HEIC`、`RAW`（內嵌預覽優先）、`FFmpeg`（舊影片縮圖與不支援格式即時轉串流／外部開啟）。
 - **🚪 Gate 2（使用者確認）**：驗證 Crop 裁切與匯出畫質、驗證缺少/啟用外掛時對 HEIC/RAW/AVI 的表現。
 
-### Phase 3 — Faces-book AI 人臉系統（AMD DirectML + 跨硬體自動降級）
-- **目標**：以輕量 ONNX Runtime 取代舊版 DeepFace/TensorFlow。
+### Phase 3 — AI 人臉辨識與搜尋系統（已完成 · `v0.3.0-phase3`）
+- **狀態**：Phase 3A（`v0.3.0-phase3a`）與 Phase 3B（`v0.3.0-phase3`）皆已驗收並提交。
 - **交付內容**：
   - `ort` 自動偵測 `DirectML`（AMD / NVIDIA / Intel）→ `CPU` 並於設定頁顯示狀態與手動覆寫開關。
-  - 按需下載／管理 InsightFace 模型（SCRFD + ArcFace）於 `%LOCALAPPDATA%\Bicasa\models\`。
+  - 按需下載／管理 InsightFace 模型（SCRFD + ArcFace）於 `%LOCALAPPDATA%\Bicasa\models\`（支援自訂本機磁碟路徑與搬移）。
   - 背景掃描佇列（含進度條、暫停／恢復、瀏覽時自動讓位、記錄 `done_no_faces` 絕不重跑）。
-  - `sqlite-vec` 儲存與人臉分群；Lightbox 顯示可點擊人臉框 Overlay；People 頁面支援命名、合併、隱藏，以及**多選多張人臉的「交集 (AND · 合照)」與「聯集 (OR · 任一人)」篩選**（透過 `faces` 雙索引 SQL 查詢）。
-  - **篩選結果批次結構化匯出（Phase 3B）**：針對人物相簿與多人臉 `AND / OR` 篩選結果提供「匯出篩選結果」功能（底層共用，可延伸至收藏與搜尋結果）：
-    - **目標路徑禁區**：僅允許本機磁碟（`DRIVE_FIXED`）與外接 USB／隨身碟（`DRIVE_REMOVABLE`）；**禁止**匯出至 NAS／網路磁碟機（`DRIVE_REMOTE`）、UNC 路徑（`\\...`）、任何與現有 `library_roots` 重疊之路徑及系統目錄。
+  - 純 Rust 記憶體向量點積（SQLite `BLOB`）與保守質心分群；Lightbox 顯示可點擊人臉框 Overlay（預設關閉，開啟時可對單張未掃描照片即時偵測）；人物頁面支援命名、同名合併確認、隱藏、捲動位置保留，以及**多選多張人物的「交集 (AND · 合照)」與「聯集 (OR · 任一人)」篩選**（透過 `faces` 雙索引 SQL 查詢）。
+  - **篩選結果批次結構化匯出（Phase 3B）**：針對人物相簿、多人臉 `AND / OR` 篩選與收藏提供「匯出結果…」功能：
+    - **目標路徑禁區**：僅允許本機磁碟（`DRIVE_FIXED`）與外接 USB／隨身碟（`DRIVE_REMOVABLE`）；**禁止**匯出至 NAS／網路磁碟機（`DRIVE_REMOTE`）、UNC 路徑（`\\...`）、任何與現有 `library_roots` 重疊之路徑及系統目錄（含 `canonicalize` 後複查防 symlink/junction 繞過）。
     - **保留目錄結構**：依照片相對於所屬 `library_root` 之相對路徑重建目錄結構輸出；若該批結果橫跨多個圖庫根目錄，自動於最上層加上根目錄名稱防撞名。
     - **安全與 NAS 友善**：預設直接複製原始檔（保留完整 EXIF 與原畫質），可選勾選「套用非破壞性裁切紀錄」；預設「跳過已存在同名檔」（不靜默覆寫、支援中斷續傳，可選自動改名 `_1`）；開始前檢查目標剩餘磁碟空間，採低併發（1–2 條）背景複製＋ `.tmp` 原子寫入＋即時進度條與隨時取消。
-- **🚪 Gate 3（使用者確認）**：實測 AMD 顯卡加速與純 CPU 模式流暢度、人臉偵測與分群準確率。
+  - **設定 5 頁籤與 UI 清理**：重構為「圖庫／儲存與快取／外掛管理／AI 與硬體／外觀與快捷鍵」，移除未實作之舊 Ollama 預留卡片與階段標籤，並移除 `Faces-book` 舊稱。
+- **🚪 Gate 3（已通過）**：QA Round 10 `PASS`（0 OPEN），已標記 `v0.3.0-phase3`。
 
-### Phase 4 — 按需擴充（進階修圖與 LLM 語意搜圖）
-- 依實際使用痛點擇優推進：
-  - 更多 `EditPlugin`：亮度／對比／飽和度／色溫／旋轉／一鍵 AI 放大（Real-ESRGAN ONNX）。
-  - `SemanticSearchProvider`：本機 CLIP / SigLIP 自然語言搜圖。
-  - `LlmQueryProvider`：串接本機 Ollama / LM Studio 或 OpenAI-compatible API 實現 LLM 智慧搜圖與自動標籤。
-  - `Faces-book 進階整理體驗（待辦）`：在單人相簿縮圖牆右鍵選單新增「將此照片移出『XXX』」（並可延伸支援縮圖牆多選批次移出誤判照片），減少逐張進入 Lightbox 修正的成本。
+### Phase 3C — 全站多語系（i18n）與外部語言包擴充
+- **目標**：在進入 Phase 4 新功能開發前，建立輕量強型別多語系基礎架構，避免後續持續累積寫死文案，並開放社群與使用者透過標準 JSON 語言包擴充翻譯。
+- **交付內容**：
+  - 內建 `zh-TW`（繁體中文）與 `en`（English），支援「跟隨系統」（自動偵測作業系統／瀏覽器語系；若無對應語系，預設退回英文 `en`）。
+  - 採平面 JSON 語言包格式（`src/i18n/locales/*.json`，含 `_meta` 與 `strings`），搭配 TypeScript 編譯期鍵值檢查與 `pnpm run check:i18n` 驗證腳本（檢查缺鍵、空值、`{placeholder}` 一致性）。
+  - 支援使用者執行期匯入自訂 `.json` 語言包至 `%LOCALAPPDATA%\Bicasa\locales\`（缺鍵自動退回英文、具備代碼白名單與大小限制安全檢查），並提供一鍵匯出英文範本、開啟語言包目錄與刪除自訂語言包。
+  - 提供中英雙語翻譯與貢獻指南 `docs/TRANSLATING.md`（含 AI 翻譯提示詞範本，供使用者或 AI 翻譯後直接本地匯入或提交 GitHub PR）。
+  - 完成前端全元件文案、日期格式與後端外掛／模型／未命名人物／常見錯誤訊息本地化。
+
+### Phase 3D — 統一快取與 AI 儲存目錄重構
+- **目標**：將原本分散的縮圖快取目錄、AI 模型目錄與固定人臉頭像目錄，收斂為單一可自訂「快取與 AI 資料目錄（`storage_dir`）」，同時維持 `bicasa.db` 輕量固定於 `%LOCALAPPDATA%\Bicasa\`，並為 Phase 4A 語意向量預留獨立 `semantic/` 子目錄。
+- **交付內容**：
+  - 後端 `AppState` 整合為單一 `storage_dir`（自動建立並管理 `cache/`、`face_thumbs/`、`models/`），將 `set_cache_dir` + `set_ai_models_dir` 合併為單一 `set_storage_dir(path, migrate_existing)`（免重啟熱切換、禁止 NAS/UNC 與路徑重疊），並保持既有舊設定（`cache_dir` / `ai_models_dir`）向下相容。
+  - 前端「設定 → 儲存與快取」改為頂部單一「快取與 AI 資料目錄」選擇器＋下方各子項目（縮圖與預覽、人臉頭像、AI 模型、主資料庫唯讀卡片含「開啟所在資料夾」按鈕）容量總覽與各自獨立的清理／管理按鈕。
+
+### Phase 4A — 頂部即時搜尋、本機語意搜圖（SigLIP 2）與誤判臉批次移出
+- **目標**：提升日常找圖效率，純本機免外部服務實現繁中／英文畫面搜尋，並補齊人臉誤判整理體驗。
+- **交付內容**：
+  - **頂部工具列直接輸入搜尋**：取代原遮蔽式 `Ctrl+K` 彈窗，`Ctrl+K` 改為直接聚焦並全選頂部輸入框；支援切換「關鍵字／語意 (AI)」與「目前範圍（含所有子資料夾）／全部圖庫」；結果直接呈現在主畫布縮圖牆並支援批次結構化匯出（下拉僅保留輕量人物捷徑建議）。
+  - **本機多語語意搜圖（SigLIP 2 ONNX · Apache-2.0）**：
+    - 提供「標準 FP16 推薦版」與「輕量量化版」雙模型檔位按需下載與移除，與人臉模型及人臉資料庫完全獨立。
+    - 語意向量獨立儲存於 `<storage_dir>/semantic/`（不膨脹 `bicasa.db`，更換模型或清空語意索引皆不影響主資料庫）；圖片編碼走 DirectML（GPU）→ CPU 降級，單次文字查詢走 CPU（毫秒級不搶顯存）；手動觸發掃描、僅掃圖片、瀏覽時自動讓位、純 Rust 記憶體向量點積。
+  - **單人相簿右鍵／多選批次移出誤判照片**：在單人相簿縮圖牆支援單張右鍵或 `Ctrl` / `Shift` 多選後「移出『人物名稱』」，將歸屬該人物的人臉解除歸屬（`person_id = NULL`）並標記 `is_manual = 1`（重新分群不會吸回，之後仍可於 Lightbox 改派），同步更新人物封面與質心。
+
+### Phase 4B — 進階調圖與濾鏡（EditPlugin 套件）
+- **目標**：將基礎調色與濾鏡整合為一致的非破壞性編輯體驗，不拆散成多套工具面板。
+- **交付內容**：
+  - 進階調圖（曝光、對比、高光／陰影、飽和度、色溫／色調、旋轉）與預設濾鏡套件，沿用既有 `edit_recipes` 非破壞性管線與另存匯出。
+  - 選用擴充：ONNX **AI 影像放大（Real-ESRGAN）** 2× / 4× 超解析度重建。
+
+### Phase 5 — 公開發布強化（延後執行）
+- **目標**：於核心功能穩定後，收尾 `docs/RELEASE_READINESS_AUDIT.md` 中其餘公開發布項目。
+- **範圍**：嚴格 CSP 與 CORS 收斂（`H-05`）、補齊 `LICENSE` / `THIRD_PARTY_NOTICES.md` / `README.md` / `PRIVACY.md` / `SECURITY.md`（`H-06`）、Tree-shake `src/mocks/*`（`M-02`）、完整多尺寸 `icon.ico` 與 NSIS 安裝包設定（`M-03`）、圖示原創性確認與 `dirs` 版本統一（`L-03` / `L-04`）。

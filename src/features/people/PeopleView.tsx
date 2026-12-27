@@ -18,11 +18,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useT } from '@/i18n'
+import { localizePersonName } from '@/i18n/localizeBackend'
 import { backend } from '@/lib/backend'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
 export function PeopleView() {
+  const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
   const persons = useBicasaStore((s) => s.persons)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
@@ -185,12 +188,12 @@ export function PeopleView() {
         <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-              人物
+              {t('people.title')}
             </h1>
             <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
               {backendMode === 'tauri'
-                ? '本機純 Rust 人臉分群。點擊頭像瀏覽個人相簿，勾選多位人物即可篩選合照 (AND) 或聯集 (OR)。'
-                : '點擊頭像查看跨資料夾照片，亦可勾選多位人物體驗 AND / OR 篩選。'}
+                ? t('people.subtitleTauri')
+                : t('people.subtitleMock')}
             </p>
           </div>
 
@@ -209,7 +212,7 @@ export function PeopleView() {
                 }}
               >
                 <Users className="h-3.5 w-3.5" />
-                {isSelecting ? '結束多選' : '多選合照篩選'}
+                {isSelecting ? t('people.exitMultiSelect') : t('people.enterMultiSelect')}
               </Button>
             )}
             {hiddenCount > 0 && (
@@ -219,7 +222,9 @@ export function PeopleView() {
                 onClick={() => setShowHiddenPersons(!showHiddenPersons)}
               >
                 {showHiddenPersons ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                {showHiddenPersons ? '隱藏已封存人物' : `顯示已隱藏人物 (${hiddenCount})`}
+                {showHiddenPersons
+                  ? t('people.hideHidden')
+                  : t('people.showHidden', { count: hiddenCount })}
               </Button>
             )}
           </div>
@@ -229,7 +234,9 @@ export function PeopleView() {
         {selectedPersons.length > 0 && (
           <div className="mb-5 flex flex-wrap items-center gap-3 rounded-[12px] border border-[var(--accent)]/40 bg-[var(--bg-sidebar)]/95 px-4 py-2.5 shadow-lg backdrop-blur-md">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              {selectedPersons.map((p) => (
+              {selectedPersons.map((p) => {
+                const label = localizePersonName(p.name, p.isUnnamed, t)
+                return (
                 <span
                   key={p.id}
                   className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] py-0.5 pl-1 pr-2 text-[12px] font-medium text-[var(--text-primary)]"
@@ -237,25 +244,26 @@ export function PeopleView() {
                   {p.coverAvatarUrl ? (
                     <img
                       src={p.coverAvatarUrl}
-                      alt={p.name}
+                      alt={label}
                       className="h-5 w-5 rounded-full object-cover"
                     />
                   ) : (
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)]">
-                      人
+                      {t('grid.personShort')}
                     </span>
                   )}
-                  <span className="max-w-[110px] truncate">{p.name}</span>
+                  <span className="max-w-[110px] truncate">{label}</span>
                   <button
                     type="button"
                     onClick={() => toggleSelectPersonId(p.id)}
                     className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                    aria-label={`移除 ${p.name}`}
+                    aria-label={t('people.removeFromSelection', { name: label })}
                   >
                     <X className="h-3 w-3" />
                   </button>
                 </span>
-              ))}
+                )
+              })}
             </div>
 
             {selectedPersons.length >= 2 && (
@@ -264,39 +272,41 @@ export function PeopleView() {
                   type="button"
                   onClick={() => setPersonFilterMode('and')}
                   className={cn(
-                    'rounded-[5px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                    'whitespace-nowrap rounded-[5px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
                     personFilterMode === 'and'
                       ? 'bg-[var(--accent)] text-white'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                   )}
                 >
-                  交集 (AND · 合照)
+                  {t('people.filterAnd')}
                 </button>
                 <button
                   type="button"
                   onClick={() => setPersonFilterMode('or')}
                   className={cn(
-                    'rounded-[5px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                    'whitespace-nowrap rounded-[5px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
                     personFilterMode === 'or'
                       ? 'bg-[var(--accent)] text-white'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                   )}
                 >
-                  聯集 (OR · 任一人)
+                  {t('people.filterOr')}
                 </button>
               </div>
             )}
 
             <div className="flex shrink-0 items-center gap-2">
               <span className="tabular-nums text-[12px] font-medium text-[var(--text-secondary)]">
-                {isCounting ? '計算中…' : `符合 ${matchCount.toLocaleString()} 張`}
+                {isCounting
+                  ? t('people.calculating')
+                  : t('people.matchCount', { count: matchCount.toLocaleString() })}
               </span>
               <Button
                 variant="primary"
                 size="sm"
                 onClick={openPeopleFilter}
               >
-                檢視照片
+                {t('people.viewPhotos')}
               </Button>
               <Button
                 variant="ghost"
@@ -306,7 +316,7 @@ export function PeopleView() {
                   setMultiSelectMode(false)
                 }}
               >
-                清除選取
+                {t('people.clearSelection')}
               </Button>
             </div>
           </div>
@@ -317,10 +327,10 @@ export function PeopleView() {
             {!activeModel ? (
               <>
                 <div className="text-[14px] font-medium text-[var(--text-primary)]">
-                  尚未下載人臉辨識模型
+                  {t('people.emptyNoModelTitle')}
                 </div>
                 <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
-                  請先下載並啟用人臉辨識模型（提供高精度與輕量兩種選擇），即可開始偵測並自動分群照片中的人物。
+                  {t('people.emptyNoModelDesc')}
                 </p>
                 {backendMode === 'tauri' && (
                   <Button
@@ -330,21 +340,21 @@ export function PeopleView() {
                     onClick={() => openSettings('ai')}
                   >
                     <Settings className="h-3.5 w-3.5" />
-                    前往下載人臉模型
+                    {t('people.goDownloadModel')}
                   </Button>
                 )}
               </>
             ) : scannedImages === 0 ? (
               <>
                 <div className="text-[14px] font-medium text-[var(--text-primary)]">
-                  模型已就緒，尚未執行人臉掃描
+                  {t('people.emptyNotScannedTitle')}
                 </div>
                 <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
-                  你可以點擊下方按鈕掃描全部已索引圖片、前往「設定 → AI 與硬體」，或在
+                  {t('people.emptyNotScannedDescBefore')}
                   <strong className="font-medium text-[var(--text-secondary)]">
-                    左側資料夾樹對任意資料夾按右鍵 → 掃描此資料夾人臉
+                    {t('people.emptyNotScannedDescStrong')}
                   </strong>
-                  開始掃描。
+                  {t('people.emptyNotScannedDescAfter')}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   <Button
@@ -355,27 +365,33 @@ export function PeopleView() {
                   >
                     <ScanFace className="h-3.5 w-3.5" />
                     {faceScanProgress
-                      ? `掃描中（${faceScanProgress.processed}/${faceScanProgress.total}）`
-                      : '掃描全部已索引圖片'}
+                      ? t('people.scanningProgress', {
+                          processed: faceScanProgress.processed,
+                          total: faceScanProgress.total,
+                        })
+                      : t('people.scanAllIndexed')}
                   </Button>
                   <Button
                     variant="default"
                     size="sm"
                     onClick={() => openSettings('ai')}
                   >
-                    前往 AI 與硬體設定
+                    {t('people.goAiSettings')}
                   </Button>
                 </div>
               </>
             ) : (
               <>
                 <div className="tabular-nums text-[14px] font-medium text-[var(--text-primary)]">
-                  已掃描 {scannedImages.toLocaleString()} 張圖片，共偵測到 {totalFaces.toLocaleString()} 張人臉
+                  {t('people.emptyScannedTitle', {
+                    scanned: scannedImages.toLocaleString(),
+                    faces: totalFaces.toLocaleString(),
+                  })}
                 </div>
                 <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
                   {totalFaces > 0
-                    ? '點擊下方按鈕即可立即執行純 Rust 人臉自動分群（無須重新掃描圖片）。'
-                    : '目前沒有可顯示的人物群組（可能皆已隱藏或尚未偵測到人臉）。'}
+                    ? t('people.emptyScannedDescReady')
+                    : t('people.emptyScannedDescNone')}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   {totalFaces > 0 && (
@@ -385,7 +401,7 @@ export function PeopleView() {
                       onClick={() => void ensurePersonsClustered()}
                     >
                       <ScanFace className="h-3.5 w-3.5" />
-                      立即自動分群
+                      {t('people.clusterNow')}
                     </Button>
                   )}
                   {pendingImages > 0 && !faceScanProgress && (
@@ -394,7 +410,9 @@ export function PeopleView() {
                       size="sm"
                       onClick={() => void startFaceScan('all')}
                     >
-                      繼續掃描剩餘圖片 ({pendingImages.toLocaleString()})
+                      {t('people.continueScanRemaining', {
+                        count: pendingImages.toLocaleString(),
+                      })}
                     </Button>
                   )}
                   <Button
@@ -402,7 +420,7 @@ export function PeopleView() {
                     size="sm"
                     onClick={() => openSettings('ai')}
                   >
-                    管理 AI 掃描設定
+                    {t('people.manageAiSettings')}
                   </Button>
                 </div>
               </>
@@ -415,6 +433,7 @@ export function PeopleView() {
               const count = photoCountByPerson.get(person.id) ?? 0
               const isEditing = editingId === person.id
               const isChecked = selectedPersonIds.includes(person.id)
+              const displayName = localizePersonName(person.name, person.isUnnamed, t)
 
               return (
                 <div
@@ -442,8 +461,12 @@ export function PeopleView() {
                           ? 'border-[var(--border-strong)] bg-[var(--bg-canvas)]/80 text-transparent opacity-100 hover:border-[var(--accent)]'
                           : 'border-[var(--border-strong)] bg-[var(--bg-canvas)]/80 text-transparent opacity-0 group-hover:opacity-100 hover:border-[var(--accent)]',
                     )}
-                    title={isChecked ? '取消選取' : '勾選以進行多人臉篩選'}
-                    aria-label={isChecked ? `取消選取 ${person.name}` : `選取 ${person.name}`}
+                    title={isChecked ? t('people.deselectTitle') : t('people.toggleSelectTitle')}
+                    aria-label={
+                      isChecked
+                        ? t('people.deselectAria', { name: displayName })
+                        : t('people.selectAria', { name: displayName })
+                    }
                   >
                     <Check className="h-3 w-3" />
                   </button>
@@ -457,7 +480,7 @@ export function PeopleView() {
                         setNameDraft(person.isUnnamed ? '' : person.name)
                       }}
                       className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
-                      title="重新命名"
+                      title={t('people.renameTitle')}
                     >
                       <Pencil className="h-3 w-3" />
                     </button>
@@ -468,7 +491,7 @@ export function PeopleView() {
                         setMergeTargetId(persons.find((p) => p.id !== person.id)?.id ?? '')
                       }}
                       className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
-                      title="合併人物"
+                      title={t('people.mergeTitle')}
                     >
                       <Merge className="h-3 w-3" />
                     </button>
@@ -476,7 +499,7 @@ export function PeopleView() {
                       type="button"
                       onClick={() => toggleHidePerson(person.id)}
                       className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
-                      title={person.isHidden ? '取消隱藏' : '隱藏人物'}
+                      title={person.isHidden ? t('people.unhideTitle') : t('people.hideTitle')}
                     >
                       {person.isHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
                     </button>
@@ -501,7 +524,7 @@ export function PeopleView() {
                     {person.coverAvatarUrl ? (
                       <img
                         src={person.coverAvatarUrl}
-                        alt={person.name}
+                        alt={displayName}
                         className="h-full w-full object-cover"
                       />
                     ) : (
@@ -533,7 +556,7 @@ export function PeopleView() {
                             setEditingId(null)
                           }
                         }}
-                        placeholder="輸入姓名（留空恢復未命名）"
+                        placeholder={t('people.nameInputPlaceholder')}
                         className="h-7 min-w-0 flex-1 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-center text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--accent)] outline-none"
                       />
                       <button
@@ -550,10 +573,10 @@ export function PeopleView() {
                         setEditingId(person.id)
                         setNameDraft('')
                       }}
-                      title="點擊直接命名"
+                      title={t('grid.clickToName')}
                       className="group/name inline-flex max-w-full items-center gap-1 rounded px-1 text-[13px] font-medium italic text-[var(--text-secondary)] decoration-[var(--border-strong)] decoration-dashed underline-offset-4 hover:text-[var(--text-primary)] hover:underline cursor-text"
                     >
-                      <span className="truncate">{person.name}</span>
+                      <span className="truncate">{displayName}</span>
                       <Pencil className="h-2.5 w-2.5 shrink-0 opacity-0 transition-opacity group-hover/name:opacity-80" />
                     </button>
                   ) : (
@@ -562,12 +585,14 @@ export function PeopleView() {
                       onClick={() => openPersonDetail(person.id)}
                       className="max-w-full truncate text-[13px] font-medium text-[var(--text-primary)] cursor-pointer"
                     >
-                      {person.name}
+                      {displayName}
                     </button>
                   )}
 
                   <span className="mt-0.5 tabular-nums text-[11px] text-[var(--text-muted)]">
-                    {count.toLocaleString()} 張照片
+                    {t(count === 1 ? 'people.photoCountOne' : 'people.photoCount', {
+                      count: count.toLocaleString(),
+                    })}
                   </span>
                 </div>
               )
@@ -580,14 +605,20 @@ export function PeopleView() {
       <Dialog open={Boolean(mergeSource)} onOpenChange={(o) => !o && setMergeSourceId(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>合併人物群組</DialogTitle>
+            <DialogTitle>{t('people.mergeDialogTitle')}</DialogTitle>
             <DialogDescription>
-              將「{mergeSource?.name}」所有偵測到的人臉歸併至另一位人物（會標記為手動確認並受保護）。
+              {t('people.mergeDialogDesc', {
+                name: mergeSource
+                  ? localizePersonName(mergeSource.name, mergeSource.isUnnamed, t)
+                  : '',
+              })}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 px-5 pb-5">
             <div className="max-h-60 space-y-1.5 overflow-y-auto">
-              {mergeCandidates.map((cand) => (
+              {mergeCandidates.map((cand) => {
+                const candName = localizePersonName(cand.name, cand.isUnnamed, t)
+                return (
                 <button
                   key={cand.id}
                   type="button"
@@ -602,28 +633,34 @@ export function PeopleView() {
                   {cand.coverAvatarUrl ? (
                     <img
                       src={cand.coverAvatarUrl}
-                      alt={cand.name}
+                      alt={candName}
                       className="h-9 w-9 rounded-full object-cover"
                     />
                   ) : (
                     <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)]">
-                      人
+                      {t('grid.personShort')}
                     </div>
                   )}
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                      {cand.name}
+                      {candName}
                     </div>
                     <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                      {photoCountByPerson.get(cand.id) ?? 0} 張照片
+                      {(() => {
+                        const c = photoCountByPerson.get(cand.id) ?? 0
+                        return t(c === 1 ? 'people.photoCountOne' : 'people.photoCount', {
+                          count: c.toLocaleString(),
+                        })
+                      })()}
                     </div>
                   </div>
                 </button>
-              ))}
+                )
+              })}
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setMergeSourceId(null)}>
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 variant="primary"
@@ -635,7 +672,7 @@ export function PeopleView() {
                   setMergeSourceId(null)
                 }}
               >
-                確認合併
+                {t('people.confirmMerge')}
               </Button>
             </div>
           </div>

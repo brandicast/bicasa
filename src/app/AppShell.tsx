@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { applyTheme } from '@/lib/themes'
+import { useLocale } from '@/i18n'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ToastViewport } from '@/components/ui/toast'
 import { LeftSidebar } from '@/components/LeftSidebar'
@@ -79,6 +80,8 @@ export default function AppShell() {
   const backendMode = useBicasaStore((s) => s.backendMode)
   const isInitializing = useBicasaStore((s) => s.isInitializing)
   const initApp = useBicasaStore((s) => s.initApp)
+  // Subscribe AppShell to locale changes so non-hook helpers stay in sync
+  useLocale()
 
   useEffect(() => {
     applyTheme(themeId)

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Image as ImageIcon, Search, Sparkles, User, Video } from 'lucide-react'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
+import { useT } from '@/i18n'
+import { localizePersonName } from '@/i18n/localizeBackend'
 import { backend, mapMediaToUi, mapPersonToUi } from '@/lib/backend'
 import { cn, formatShortDate } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
@@ -19,6 +21,7 @@ interface SearchHit {
 }
 
 export function SearchModal() {
+  const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
   const open = useBicasaStore((s) => s.searchOpen)
   const setSearchOpen = useBicasaStore((s) => s.setSearchOpen)
@@ -62,8 +65,14 @@ export function SearchModal() {
               return {
                 id: `person-${p.id}`,
                 kind: 'person' as const,
-                title: p.name,
-                subtitle: `人物相簿 · ${p.photoCount ?? 0} 張照片`,
+                title: localizePersonName(p.name, p.isUnnamed, t),
+                subtitle: (() => {
+                  const c = p.photoCount ?? 0
+                  return t(
+                    c === 1 ? 'search.personAlbumCountSubtitleOne' : 'search.personAlbumCountSubtitle',
+                    { count: c },
+                  )
+                })(),
                 thumbUrl: p.coverAvatarUrl,
                 personId: p.id,
               }
@@ -107,7 +116,7 @@ export function SearchModal() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [open, backendMode, query, scope])
+  }, [open, backendMode, query, scope, t])
 
   const hits = useMemo<SearchHit[]>(() => {
     const q = query.trim().toLowerCase()
@@ -131,8 +140,8 @@ export function SearchModal() {
         results.push({
           id: `person-${p.id}`,
           kind: 'person',
-          title: p.name,
-          subtitle: '人物相簿',
+          title: localizePersonName(p.name, p.isUnnamed, t),
+          subtitle: t('search.personAlbumSubtitle'),
           thumbUrl: p.coverAvatarUrl,
           personId: p.id,
         })
@@ -168,7 +177,7 @@ export function SearchModal() {
     }
 
     return results
-  }, [backendMode, remoteMediaHits, remotePersonHits, query, scope, mediaItems, persons])
+  }, [backendMode, remoteMediaHits, remotePersonHits, query, scope, mediaItems, persons, t])
 
   useEffect(() => {
     setActiveIndex(0)
@@ -187,7 +196,7 @@ export function SearchModal() {
   return (
     <Dialog open={open} onOpenChange={setSearchOpen}>
       <DialogContent hideCloseButton className="top-[22%] max-w-xl translate-y-0 overflow-hidden p-0">
-        <DialogTitle className="sr-only">統一搜尋</DialogTitle>
+        <DialogTitle className="sr-only">{t('search.srTitle')}</DialogTitle>
 
         {/* Input Header */}
         <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
@@ -210,7 +219,7 @@ export function SearchModal() {
                 selectHit(hits[activeIndex])
               }
             }}
-            placeholder="搜尋檔名、中文路徑、相機型號、日期或人物…"
+            placeholder={t('search.placeholder')}
             className="flex-1 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
           />
           <kbd className="rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--text-muted)]">
@@ -222,9 +231,9 @@ export function SearchModal() {
         <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-2">
           {(
             [
-              { key: 'all', label: '全部結果' },
-              { key: 'keyword', label: '關鍵字 FTS5' },
-              { key: 'people', label: '人物' },
+              { key: 'all', label: t('search.scopeAll') },
+              { key: 'keyword', label: t('search.scopeKeyword') },
+              { key: 'people', label: t('search.scopePeople') },
             ] as const
           ).map((chip) => (
             <button
@@ -232,7 +241,7 @@ export function SearchModal() {
               type="button"
               onClick={() => setScope(chip.key)}
               className={cn(
-                'rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+                'whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
                 scope === chip.key
                   ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/40'
                   : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
@@ -243,11 +252,11 @@ export function SearchModal() {
           ))}
 
           <span
-            className="ml-auto inline-flex items-center gap-1 rounded-full border border-dashed border-[var(--border-strong)] px-2.5 py-0.5 text-[11px] text-[var(--text-muted)]"
-            title="架構已預留 SemanticSearchProvider 與 LlmQueryProvider"
+            className="ml-auto inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-dashed border-[var(--border-strong)] px-2.5 py-0.5 text-[11px] text-[var(--text-muted)]"
+            title={t('search.semanticPlannedTitle')}
           >
             <Sparkles className="h-3 w-3" />
-            語意 / LLM（Phase 4 預留）
+            {t('search.semanticPlanned')}
           </span>
         </div>
 
@@ -255,13 +264,13 @@ export function SearchModal() {
         <div className="max-h-[340px] overflow-y-auto p-2">
           {hits.length === 0 ? (
             <div className="py-10 text-center text-[12px] text-[var(--text-muted)]">
-              找不到符合「{query}」的照片或人物。
+              {t('search.empty', { query })}
             </div>
           ) : (
             <div className="space-y-0.5">
               {!query.trim() && (
                 <div className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  推薦人物與收藏精選
+                  {t('search.recommendedHeader')}
                 </div>
               )}
               {hits.map((hit, idx) => (

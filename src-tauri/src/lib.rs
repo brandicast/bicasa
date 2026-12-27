@@ -1,6 +1,7 @@
 mod ai;
 mod commands;
 mod db;
+mod i18n;
 mod media;
 mod plugins;
 mod protocol;
@@ -214,6 +215,11 @@ pub fn run() {
             commands::start_batch_export,
             commands::cancel_batch_export,
             commands::open_export_folder,
+            commands::list_custom_locales,
+            commands::import_custom_locale,
+            commands::delete_custom_locale,
+            commands::export_locale_template,
+            commands::open_locales_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bicasa");

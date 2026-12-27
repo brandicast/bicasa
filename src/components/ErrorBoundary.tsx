@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { tSafe } from '@/i18n'
 
 interface Props {
   children: ReactNode
@@ -27,7 +28,9 @@ export class ErrorBoundary extends Component<Props, State> {
     if (this.state.hasError) {
       return (
         <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-[#111113] px-6 text-center text-[#f4f4f5]">
-          <div className="text-[16px] font-semibold">介面發生未預期錯誤</div>
+          <div className="text-[16px] font-semibold">
+            {tSafe('errorBoundary.title', 'Something went wrong')}
+          </div>
           <p className="max-w-md break-words rounded-[8px] border border-white/10 bg-[#18181b] px-4 py-2.5 text-[12px] text-[#a1a1aa]">
             {this.state.message}
           </p>
@@ -36,7 +39,7 @@ export class ErrorBoundary extends Component<Props, State> {
             onClick={() => window.location.reload()}
             className="rounded-[6px] bg-[#3b82f6] px-4 py-2 text-[13px] font-medium text-white hover:brightness-110 cursor-pointer"
           >
-            重新載入 Bicasa
+            {tSafe('errorBoundary.reload', 'Reload Bicasa')}
           </button>
         </div>
       )

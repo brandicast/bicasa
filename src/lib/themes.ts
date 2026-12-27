@@ -1,3 +1,5 @@
+import { t, type TranslateFn } from '@/i18n'
+
 export type ThemeId = 'darkroom' | 'midnight' | 'warm-slate' | 'daylight'
 
 export interface ThemeDefinition {
@@ -187,6 +189,36 @@ export const BICASA_THEMES: ThemeDefinition[] = [
 
 export function getThemeDefinition(themeId: ThemeId): ThemeDefinition {
   return BICASA_THEMES.find((t) => t.id === themeId) ?? BICASA_THEMES[0]
+}
+
+export function getLocalizedThemeName(themeId: ThemeId, translate: TranslateFn = t): string {
+  switch (themeId) {
+    case 'darkroom':
+      return translate('themes.darkroom.name')
+    case 'midnight':
+      return translate('themes.midnight.name')
+    case 'warm-slate':
+      return translate('themes.warm-slate.name')
+    case 'daylight':
+      return translate('themes.daylight.name')
+    default:
+      return getThemeDefinition(themeId).name
+  }
+}
+
+export function getLocalizedThemeSubtitle(themeId: ThemeId, translate: TranslateFn = t): string {
+  switch (themeId) {
+    case 'darkroom':
+      return translate('themes.darkroom.subtitle')
+    case 'midnight':
+      return translate('themes.midnight.subtitle')
+    case 'warm-slate':
+      return translate('themes.warm-slate.subtitle')
+    case 'daylight':
+      return translate('themes.daylight.subtitle')
+    default:
+      return getThemeDefinition(themeId).subtitle
+  }
 }
 
 export function applyTheme(themeId: ThemeId): void {

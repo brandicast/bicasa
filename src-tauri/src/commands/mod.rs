@@ -1432,6 +1432,39 @@ pub fn reveal_in_explorer(
     }
 }
 
+#[tauri::command]
+pub fn list_custom_locales(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::i18n::CustomLocalePackDto>, String> {
+    Ok(crate::i18n::list_custom_locales_in_dir(&state.locales_dir))
+}
+
+#[tauri::command]
+pub fn import_custom_locale(
+    source_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::i18n::CustomLocalePackDto, String> {
+    crate::i18n::import_custom_locale_in_dir(&state.locales_dir, Path::new(&source_path))
+}
+
+#[tauri::command]
+pub fn delete_custom_locale(
+    code: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    crate::i18n::delete_custom_locale_in_dir(&state.locales_dir, &code)
+}
+
+#[tauri::command]
+pub fn export_locale_template(dest_path: String, content_json: String) -> Result<(), String> {
+    crate::i18n::export_locale_template_to_path(Path::new(&dest_path), &content_json)
+}
+
+#[tauri::command]
+pub fn open_locales_dir(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    crate::i18n::open_locales_dir_in_explorer(&state.locales_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

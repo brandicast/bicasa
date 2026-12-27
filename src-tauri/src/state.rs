@@ -160,6 +160,7 @@ pub struct AppState {
     pub default_models_dir: PathBuf,
     pub models_dir: RwLock<PathBuf>,
     pub face_thumbs_dir: PathBuf,
+    pub locales_dir: PathBuf,
     pub db: Mutex<Connection>,
     pub thumb_gate: Arc<ThumbPriorityGate>,
     pub thumb_inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
@@ -210,6 +211,7 @@ impl AppState {
         let default_cache_dir = base_dir.join("cache");
         let default_models_dir = base_dir.join("models");
         let face_thumbs_dir = base_dir.join("face_thumbs");
+        let locales_dir = base_dir.join("locales");
         ensure_cache_subdirs(&default_cache_dir)?;
         ensure_models_dir(&default_models_dir)?;
         std::fs::create_dir_all(&face_thumbs_dir).map_err(|e| {
@@ -219,6 +221,7 @@ impl AppState {
                 e
             )
         })?;
+        let _ = std::fs::create_dir_all(&locales_dir);
 
         let conn = db::open_connection(&db_path)?;
         db::schema::run_migrations(&conn)?;
@@ -299,6 +302,7 @@ impl AppState {
             default_models_dir,
             models_dir: RwLock::new(active_models_dir),
             face_thumbs_dir,
+            locales_dir,
             db: Mutex::new(conn),
             thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -345,10 +349,12 @@ impl AppState {
         let default_cache_dir = base_dir.join("cache");
         let default_models_dir = base_dir.join("models");
         let face_thumbs_dir = base_dir.join("face_thumbs");
+        let locales_dir = base_dir.join("locales");
         ensure_cache_subdirs(&default_cache_dir)?;
         ensure_models_dir(&default_models_dir)?;
         std::fs::create_dir_all(&face_thumbs_dir)
             .map_err(|e| format!("Failed to create test face_thumbs dir: {}", e))?;
+        let _ = std::fs::create_dir_all(&locales_dir);
         let conn = db::open_connection(&db_path)?;
         db::schema::run_migrations(&conn)?;
         Ok(Self {
@@ -358,6 +364,7 @@ impl AppState {
             default_models_dir: default_models_dir.clone(),
             models_dir: RwLock::new(default_models_dir),
             face_thumbs_dir,
+            locales_dir,
             db: Mutex::new(conn),
             thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),

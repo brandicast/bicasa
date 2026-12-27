@@ -23,7 +23,8 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { BICASA_THEMES } from '@/lib/themes'
+import { BICASA_THEMES, getLocalizedThemeName } from '@/lib/themes'
+import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
@@ -57,6 +58,7 @@ interface TreeRowProps {
 }
 
 function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProps) {
+  const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
   const folder = useBicasaStore((s) => s.folders[folderId])
   const folders = useBicasaStore((s) => s.folders)
@@ -98,9 +100,9 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
   const isTrailAncestor = isOnTrail && !isTrailFocus
   const trailSubpath = trailInfo.relativeSubpathById.get(folder.id)
   const rowTitle = isTrailTarget
-    ? `所選照片所在目錄：${folder.fullPath}`
+    ? t('sidebar.trailTargetTitle', { path: folder.fullPath })
     : isTrailFocus && trailSubpath
-      ? `所選照片位於此目錄內：${trailSubpath}（展開可逐層導引）`
+      ? t('sidebar.trailFocusTitle', { subpath: trailSubpath })
       : folder.fullPath
   const displayCount =
     backendMode === 'tauri'
@@ -118,11 +120,11 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
           : ''
   const countTitle =
     displayCount > 0 && unscanned > 0
-      ? `已索引 ${displayCount} 個檔案，尚有 ${unscanned} 個子資料夾未掃描`
+      ? t('sidebar.countPartialTitle', { count: displayCount, unscanned })
       : displayCount > 0
-        ? `已索引 ${displayCount} 個媒體檔案（含子資料夾）`
+        ? t('sidebar.countIndexedTitle', { count: displayCount })
         : unscanned > 0
-          ? `尚未掃描（含 ${unscanned} 個未掃描資料夾）`
+          ? t('sidebar.countUnscannedTitle', { unscanned })
           : undefined
 
   return (
@@ -169,7 +171,7 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
             e.stopPropagation()
             toggleFolderExpanded(folder.id)
           }}
-          aria-label={isExpanded ? '收合資料夾' : '展開資料夾'}
+          aria-label={isExpanded ? t('sidebar.collapseFolder') : t('sidebar.expandFolder')}
         >
           {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         </button>
@@ -221,8 +223,8 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
             'flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] transition-opacity',
             isRefreshing ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
           )}
-          title="重新整理此資料夾"
-          aria-label="重新整理此資料夾"
+          title={t('sidebar.refreshFolder')}
+          aria-label={t('sidebar.refreshFolder')}
         >
           <RefreshCw className={cn('h-3 w-3', isRefreshing && 'animate-spin text-[var(--accent)]')} />
         </button>
@@ -239,9 +241,9 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
         <div
           role="menu"
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 min-w-[172px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl backdrop-blur-md"
+          className="fixed z-50 min-w-[200px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl backdrop-blur-md"
           style={{
-            left: Math.min(ctxMenu.x, window.innerWidth - 190),
+            left: Math.min(ctxMenu.x, window.innerWidth - 216),
             top: Math.min(ctxMenu.y, window.innerHeight - 132),
           }}
         >
@@ -252,10 +254,10 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
               setCtxMenu(null)
               refreshFolder(folder.id)
             }}
-            className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
           >
-            <RefreshCw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            重新整理此資料夾
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            {t('sidebar.refreshFolder')}
           </button>
           <button
             type="button"
@@ -264,15 +266,15 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
               setCtxMenu(null)
               try {
                 await navigator.clipboard.writeText(folder.fullPath)
-                pushToast('已複製資料夾路徑', 'success')
+                pushToast(t('toast.pathCopiedFolder'), 'success')
               } catch {
-                pushToast(`路徑：${folder.fullPath}`, 'info')
+                pushToast(t('toast.pathFallback', { path: folder.fullPath }), 'info')
               }
             }}
-            className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
           >
-            <Copy className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            複製路徑
+            <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            {t('sidebar.copyPath')}
           </button>
           <button
             type="button"
@@ -281,10 +283,10 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
               setCtxMenu(null)
               void startFaceScan('folder', folder.id)
             }}
-            className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
           >
-            <ScanFace className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-            掃描此資料夾人臉
+            <ScanFace className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+            {t('sidebar.scanFolderFaces')}
           </button>
         </div>
       )}
@@ -314,6 +316,7 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
 }
 
 export function LeftSidebar() {
+  const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
   const folders = useBicasaStore((s) => s.folders)
   const libraryRoots = useBicasaStore((s) => s.libraryRoots)
@@ -490,14 +493,20 @@ export function LeftSidebar() {
         ? 'DML'
         : 'CPU'
   const aiBadgeTitle = backendMode !== 'tauri'
-    ? hardwareMode === 'directml' ? '模擬 AI 後端：DirectML' : '模擬 AI 後端：CPU'
+    ? hardwareMode === 'directml'
+      ? t('sidebar.aiBadgeMockDml')
+      : t('sidebar.aiBadgeMockCpu')
     : !activeModel
-      ? '尚未下載人臉模型，點擊前往設定'
+      ? t('sidebar.aiBadgeNoModel')
       : effectiveProvider === 'directml'
-        ? `AI 後端：DirectML${aiStatus?.deviceName ? `（${aiStatus.deviceName}）` : ''}`
+        ? aiStatus?.deviceName
+          ? t('sidebar.aiBadgeDmlDevice', { device: aiStatus.deviceName })
+          : t('sidebar.aiBadgeDml')
         : effectiveProvider === 'cpu'
-          ? `AI 後端：純 CPU${aiStatus?.fallbackReason ? ` · ${aiStatus.fallbackReason}` : ''}`
-          : 'AI 後端暫不可用'
+          ? aiStatus?.fallbackReason
+            ? t('sidebar.aiBadgeCpuReason', { reason: aiStatus.fallbackReason })
+            : t('sidebar.aiBadgeCpu')
+          : t('sidebar.aiBadgeUnavailable')
 
   return (
     <aside
@@ -520,7 +529,7 @@ export function LeftSidebar() {
             </span>
           </div>
           <span className="rounded-[4px] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-            {backendMode === 'tauri' ? 'v2.0' : '原型 v2'}
+            {backendMode === 'tauri' ? 'v2.0' : t('sidebar.editionMock')}
           </span>
         </div>
 
@@ -529,7 +538,7 @@ export function LeftSidebar() {
           {/* Library Shortcuts */}
           <section>
             <div className="mb-1.5 px-2 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              圖庫
+              {t('sidebar.sectionLibrary')}
             </div>
             <nav className="space-y-0.5">
               <button
@@ -548,7 +557,7 @@ export function LeftSidebar() {
                     activeView === 'all' ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
                   )}
                 />
-                <span className="flex-1 text-left">全部媒體</span>
+                <span className="flex-1 truncate text-left">{t('sidebar.allMedia')}</span>
                 <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
                   {totalIndexedMedia}
                 </span>
@@ -570,7 +579,7 @@ export function LeftSidebar() {
                     activeView === 'favorites' ? 'text-[var(--danger)]' : 'text-[var(--text-muted)]',
                   )}
                 />
-                <span className="flex-1 text-left">收藏</span>
+                <span className="flex-1 truncate text-left">{t('sidebar.favorites')}</span>
                 <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
                   {favoriteCount}
                 </span>
@@ -594,7 +603,7 @@ export function LeftSidebar() {
                       : 'text-[var(--text-muted)]',
                   )}
                 />
-                <span className="flex-1 text-left">人物 (AI)</span>
+                <span className="flex-1 truncate text-left">{t('sidebar.people')}</span>
                 <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
                   {visiblePersonCount}
                 </span>
@@ -608,9 +617,9 @@ export function LeftSidebar() {
           <section>
             <div className="mb-1.5 flex items-center justify-between px-2">
               <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                資料夾
+                {t('sidebar.sectionFolders')}
               </span>
-              <span className="text-[10px] text-[var(--text-muted)]">懶展開</span>
+              <span className="text-[10px] text-[var(--text-muted)]">{t('sidebar.lazyExpand')}</span>
             </div>
             <div className="space-y-0.5">
               {rootFolderIds.length > 0 ? (
@@ -629,7 +638,7 @@ export function LeftSidebar() {
                   onClick={() => openSettings('general')}
                   className="flex h-8 w-full items-center justify-center rounded-[6px] border border-dashed border-[var(--border-strong)] px-2 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
-                  尚未新增圖庫目錄…
+                  {t('sidebar.addRootPrompt')}
                 </button>
               )}
             </div>
@@ -644,7 +653,10 @@ export function LeftSidebar() {
               <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-2 space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="truncate text-[var(--text-secondary)]">
-                    掃描中 {scanProgress.scannedFolders}/{scanProgress.totalKnownFolders}
+                    {t('sidebar.scanning', {
+                      scanned: scanProgress.scannedFolders,
+                      total: scanProgress.totalKnownFolders,
+                    })}
                   </span>
                   <button
                     type="button"
@@ -652,7 +664,7 @@ export function LeftSidebar() {
                     className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] px-1.5 text-[10px] font-medium text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] transition-colors cursor-pointer"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
-                    停止
+                    {t('common.stop')}
                   </button>
                 </div>
                 <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
@@ -671,14 +683,14 @@ export function LeftSidebar() {
                   />
                 </div>
                 <div className="truncate tabular-nums text-[10px] text-[var(--text-muted)]">
-                  已索引 {scanProgress.indexedMedia} 筆
+                  {t('sidebar.indexedCount', { count: scanProgress.indexedMedia })}
                 </div>
               </div>
             ) : gentleBgIndex && gentleIndexStatus?.active && gentleIndexStatus.remainingUnscanned > 0 ? (
               <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-1.5 space-y-1">
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="truncate text-[var(--text-secondary)]">
-                    背景索引 · 剩 {gentleIndexStatus.remainingUnscanned} 夾
+                    {t('sidebar.gentleIndexRemaining', { count: gentleIndexStatus.remainingUnscanned })}
                   </span>
                   <button
                     type="button"
@@ -686,7 +698,7 @@ export function LeftSidebar() {
                     className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                   >
                     <Pause className="h-2.5 w-2.5" />
-                    暫停
+                    {t('common.pause')}
                   </button>
                 </div>
                 {gentleIndexStatus.currentFolder && (
@@ -700,17 +712,17 @@ export function LeftSidebar() {
                 type="button"
                 onClick={() => startIndexRoot(activeRoot.id)}
                 className="flex h-7 w-full items-center justify-center gap-1.5 rounded-[6px] bg-[var(--bg-surface)]/70 px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                title={`遞迴掃描「${activeRoot.path}」所有子目錄`}
+                title={t('sidebar.scanRootAllTitle', { path: activeRoot.path })}
               >
                 <RefreshCw className="h-3 w-3 shrink-0" />
-                <span className="truncate">掃描「{activeRoot.label}」全部子目錄</span>
+                <span className="truncate">{t('sidebar.scanRootAllButton', { label: activeRoot.label })}</span>
               </button>
             ) : null
           ) : (
             <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-2">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[var(--text-secondary)]">
-                  {aiScanPaused ? '人臉佇列已暫停' : '模擬人臉掃描中'}
+                <span className="truncate text-[var(--text-secondary)]">
+                  {aiScanPaused ? t('sidebar.mockFacePaused') : t('sidebar.mockFaceScanning')}
                 </span>
                 <div className="flex items-center gap-1.5">
                   <span className="tabular-nums text-[var(--text-muted)]">{aiScanProgress}%</span>
@@ -718,8 +730,8 @@ export function LeftSidebar() {
                     type="button"
                     onClick={toggleAiScanPaused}
                     className="flex h-4 w-4 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
-                    title={aiScanPaused ? '繼續模擬掃描' : '暫停模擬掃描'}
-                    aria-label={aiScanPaused ? '繼續模擬掃描' : '暫停模擬掃描'}
+                    title={aiScanPaused ? t('sidebar.mockResumeScan') : t('sidebar.mockPauseScan')}
+                    aria-label={aiScanPaused ? t('sidebar.mockResumeScan') : t('sidebar.mockPauseScan')}
                   >
                     {aiScanPaused ? <Play className="h-2.5 w-2.5" /> : <Pause className="h-2.5 w-2.5" />}
                   </button>
@@ -743,10 +755,13 @@ export function LeftSidebar() {
               <div className="flex items-center justify-between gap-1 text-[11px]">
                 <span className="truncate text-[var(--text-secondary)]">
                   {faceScanProgress.paused
-                    ? '人臉掃描已暫停'
+                    ? t('sidebar.faceScanPaused')
                     : faceScanProgress.yielding
-                      ? '瀏覽中 · 暫讓位'
-                      : `人臉掃描 ${faceScanProgress.processed}/${faceScanProgress.total}`}
+                      ? t('sidebar.faceScanYielding')
+                      : t('sidebar.faceScanProgress', {
+                          processed: faceScanProgress.processed,
+                          total: faceScanProgress.total,
+                        })}
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
                   <button
@@ -755,8 +770,8 @@ export function LeftSidebar() {
                       void (faceScanProgress.paused ? resumeFaceScan() : pauseFaceScan())
                     }
                     className="flex h-5 w-5 items-center justify-center rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                    title={faceScanProgress.paused ? '繼續掃描' : '暫停掃描'}
-                    aria-label={faceScanProgress.paused ? '繼續掃描' : '暫停掃描'}
+                    title={faceScanProgress.paused ? t('sidebar.resumeScan') : t('sidebar.pauseScan')}
+                    aria-label={faceScanProgress.paused ? t('sidebar.resumeScan') : t('sidebar.pauseScan')}
                   >
                     {faceScanProgress.paused ? (
                       <Play className="h-2.5 w-2.5 fill-current" />
@@ -768,8 +783,8 @@ export function LeftSidebar() {
                     type="button"
                     onClick={() => void cancelFaceScan()}
                     className="flex h-5 w-5 items-center justify-center rounded border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] cursor-pointer"
-                    title="停止掃描"
-                    aria-label="停止掃描"
+                    title={t('sidebar.stopScan')}
+                    aria-label={t('sidebar.stopScan')}
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
                   </button>
@@ -796,7 +811,7 @@ export function LeftSidebar() {
                 />
               </div>
               <div className="truncate tabular-nums text-[10px] text-[var(--text-muted)]">
-                已偵測 {faceScanProgress.facesFound} 臉
+                {t('sidebar.faceScanFacesFound', { count: faceScanProgress.facesFound })}
                 {faceScanProgress.currentFilename ? ` · ${faceScanProgress.currentFilename}` : ''}
               </div>
             </div>
@@ -809,7 +824,7 @@ export function LeftSidebar() {
               className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-[6px] px-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Settings className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-              <span className="flex-1 truncate text-left">設定</span>
+              <span className="flex-1 truncate text-left">{t('sidebar.settings')}</span>
               <span
                 className="flex items-center gap-1 text-[10px] text-[var(--text-muted)]"
                 title={aiBadgeTitle}
@@ -841,26 +856,26 @@ export function LeftSidebar() {
                 <button
                   type="button"
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                  title="快速切換主題"
-                  aria-label="快速切換主題"
+                  title={t('sidebar.quickSwitchTheme')}
+                  aria-label={t('sidebar.quickSwitchTheme')}
                 >
                   <Palette className="h-4 w-4" />
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent side="top" align="end" className="min-w-[180px]">
-                {BICASA_THEMES.map((t) => (
+                {BICASA_THEMES.map((theme) => (
                   <DropdownMenuCheckboxItem
-                    key={t.id}
-                    checked={themeId === t.id}
-                    onCheckedChange={() => setThemeId(t.id)}
+                    key={theme.id}
+                    checked={themeId === theme.id}
+                    onCheckedChange={() => setThemeId(theme.id)}
                     className="gap-2"
                   >
                     <span className="flex items-center gap-2">
                       <span
                         className="h-3 w-3 shrink-0 rounded-full ring-1 ring-[var(--border-strong)]"
-                        style={{ backgroundColor: t.swatches.canvas, boxShadow: `inset 0 0 0 2px ${t.swatches.accent}66` }}
+                        style={{ backgroundColor: theme.swatches.canvas, boxShadow: `inset 0 0 0 2px ${theme.swatches.accent}66` }}
                       />
-                      <span>{t.name}</span>
+                      <span>{getLocalizedThemeName(theme.id, t)}</span>
                     </span>
                   </DropdownMenuCheckboxItem>
                 ))}

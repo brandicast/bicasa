@@ -9,12 +9,14 @@ import type {
   ClusterStats,
   ClusterStrictness,
   CropRecipe,
+  CustomLocalePack,
   ExifInfo,
   FaceBbox,
   FaceScanCounts,
   FaceScanProgress,
   FolderNode,
   LibraryRoot,
+  LocaleMeta,
   MediaItem,
   ModelDownloadProgress,
   Person,
@@ -23,6 +25,12 @@ import type {
   SortOption,
   StorageOverview,
 } from '@/types/bicasa'
+import { t } from '@/i18n'
+
+export interface BackendCustomLocalePack {
+  meta: LocaleMeta
+  strings: Record<string, string>
+}
 
 export interface BackendLibraryRoot {
   id: number
@@ -328,7 +336,7 @@ export async function pickDirectoryDialog(title: string, defaultPath?: string): 
 
 export async function saveFileDialog(
   defaultFilename: string,
-  title = '另存原檔副本',
+  title = t('common.saveOriginalCopyTitle'),
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null
   const ext = defaultFilename.includes('.')
@@ -337,7 +345,33 @@ export async function saveFileDialog(
   const picked = await saveDialog({
     title,
     defaultPath: defaultFilename,
-    filters: ext ? [{ name: `${ext.toUpperCase()} 影像`, extensions: [ext] }] : undefined,
+    filters: ext
+      ? [{ name: t('common.imageFilterName', { ext: ext.toUpperCase() }), extensions: [ext] }]
+      : undefined,
+  })
+  return typeof picked === 'string' ? picked : null
+}
+
+export async function saveJsonFileDialog(
+  defaultFilename: string,
+  title: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null
+  const picked = await saveDialog({
+    title,
+    defaultPath: defaultFilename,
+    filters: [{ name: t('common.jsonFilterName'), extensions: ['json'] }],
+  })
+  return typeof picked === 'string' ? picked : null
+}
+
+export async function pickJsonFileDialog(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null
+  const picked = await openDialog({
+    directory: false,
+    multiple: false,
+    title,
+    filters: [{ name: t('common.jsonFilterName'), extensions: ['json'] }],
   })
   return typeof picked === 'string' ? picked : null
 }
@@ -348,7 +382,7 @@ export async function pickExecutableDialog(title: string): Promise<string | null
     directory: false,
     multiple: false,
     title,
-    filters: [{ name: '執行檔 (*.exe)', extensions: ['exe'] }],
+    filters: [{ name: t('common.exeFilterName'), extensions: ['exe'] }],
   })
   return typeof picked === 'string' ? picked : null
 }
@@ -539,4 +573,25 @@ export const backend = {
   openExportFolder: (path: string) => invoke<void>('open_export_folder', { path }),
   onBatchExportProgress: (handler: (payload: BatchExportProgress) => void): Promise<UnlistenFn> =>
     listen<BatchExportProgress>('bicasa://batch-export-progress', (ev) => handler(ev.payload)),
+  // Phase 3C: Custom External Locale Packs
+  listCustomLocales: (): Promise<BackendCustomLocalePack[]> =>
+    isTauriRuntime() ? invoke<BackendCustomLocalePack[]>('list_custom_locales') : Promise.resolve([]),
+  importCustomLocale: (sourcePath: string): Promise<BackendCustomLocalePack> =>
+    isTauriRuntime()
+      ? invoke<BackendCustomLocalePack>('import_custom_locale', { sourcePath })
+      : Promise.reject(new Error('ERR_LOCALE_IO: Desktop runtime required')),
+  deleteCustomLocale: (code: string): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>('delete_custom_locale', { code })
+      : Promise.reject(new Error('ERR_LOCALE_IO: Desktop runtime required')),
+  exportLocaleTemplate: (destPath: string, contentJson: string): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>('export_locale_template', { destPath, contentJson })
+      : Promise.resolve(),
+  openLocalesDir: (): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>('open_locales_dir')
+      : Promise.resolve(),
 }
+
+export type { CustomLocalePack }

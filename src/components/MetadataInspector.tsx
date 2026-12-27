@@ -14,6 +14,8 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useT } from '@/i18n'
+import { localizeFaceLabel } from '@/i18n/localizeBackend'
 import {
   cn,
   formatDateTime,
@@ -25,6 +27,7 @@ import {
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
 export function MetadataInspector() {
+  const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
   const open = useBicasaStore((s) => s.rightInspectorOpen)
   const isCropMode = useBicasaStore((s) => s.isCropMode)
@@ -65,9 +68,9 @@ export function MetadataInspector() {
     if (!item) return
     try {
       await navigator.clipboard.writeText(item.fullPath)
-      pushToast('已複製完整檔案路徑', 'success')
+      pushToast(t('toast.pathCopiedFull'), 'success')
     } catch {
-      pushToast(`路徑：${item.fullPath}`, 'info')
+      pushToast(t('toast.pathFallback', { path: item.fullPath }), 'info')
     }
   }
 
@@ -83,31 +86,31 @@ export function MetadataInspector() {
       <div className="flex h-full flex-col" style={{ width }}>
         {/* Header */}
         <div className="chrome-select-none flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5">
-          <span className="text-[13px] font-medium text-[var(--text-primary)]">資訊</span>
+          <span className="text-[13px] font-medium text-[var(--text-primary)]">{t('inspector.title')}</span>
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 variant="ghost"
                 size="icon-sm"
                 onClick={toggleRightInspector}
-                aria-label="收合資訊面板"
+                aria-label={t('inspector.collapseAria')}
               >
                 <PanelRightClose className="h-4 w-4" />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>收合資訊面板（i）</TooltipContent>
+            <TooltipContent>{t('inspector.collapseTooltip')}</TooltipContent>
           </Tooltip>
         </div>
 
         {activeView === 'people' && !lightboxMediaId ? (
           <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-[var(--text-muted)]">
             <p className="text-[12px] leading-relaxed">
-              目前為人物總覽模式。點擊任一人物相簿並選取照片，即可檢視詳細 EXIF 與人臉資訊。
+              {t('inspector.peopleOverviewEmpty')}
             </p>
           </div>
         ) : !item ? (
           <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-[var(--text-muted)]">
-            <p className="text-[12px]">請先選取一張照片或影片檢視詳細資訊。</p>
+            <p className="text-[12px]">{t('inspector.noSelection')}</p>
           </div>
         ) : (
           <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
@@ -136,7 +139,7 @@ export function MetadataInspector() {
                     'absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/55 backdrop-blur-sm transition-colors cursor-pointer',
                     item.isFavorite ? 'text-[var(--danger)]' : 'text-white/80 hover:text-white',
                   )}
-                  aria-label="切換收藏"
+                  aria-label={t('inspector.toggleFavorite')}
                 >
                   <Heart className={cn('h-3.5 w-3.5', item.isFavorite && 'fill-current')} />
                 </button>
@@ -150,18 +153,18 @@ export function MetadataInspector() {
                   {item.fullPath}
                 </p>
                 <div className="mt-2 flex items-center gap-1.5">
-                  <Button variant="default" size="sm" onClick={handleCopyPath} className="flex-1">
+                  <Button variant="default" size="sm" onClick={handleCopyPath} className="flex-1 whitespace-nowrap">
                     <Copy className="h-3 w-3" />
-                    複製路徑
+                    {t('inspector.copyPath')}
                   </Button>
                   <Button
                     variant="default"
                     size="sm"
                     onClick={() => revealInExplorer(item.fullPath)}
-                    className="flex-1"
+                    className="flex-1 whitespace-nowrap"
                   >
                     <FolderOpen className="h-3 w-3" />
-                    檔案總管
+                    {t('inspector.explorer')}
                   </Button>
                 </div>
               </div>
@@ -170,27 +173,27 @@ export function MetadataInspector() {
             {/* File metrics */}
             <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
               <div className="flex items-center justify-between text-[12px]">
-                <span className="text-[var(--text-secondary)]">拍攝時間</span>
+                <span className="text-[var(--text-secondary)]">{t('inspector.takenAt')}</span>
                 <span className="tabular-nums text-[var(--text-primary)]">{formatDateTime(item.takenAt)}</span>
               </div>
               <div className="flex items-center justify-between text-[12px]">
-                <span className="text-[var(--text-secondary)]">解析度</span>
+                <span className="text-[var(--text-secondary)]">{t('inspector.resolution')}</span>
                 <span className="tabular-nums text-[var(--text-primary)]">
                   {item.width} × {item.height}
                 </span>
               </div>
               <div className="flex items-center justify-between text-[12px]">
-                <span className="text-[var(--text-secondary)]">檔案大小</span>
+                <span className="text-[var(--text-secondary)]">{t('inspector.fileSize')}</span>
                 <span className="tabular-nums text-[var(--text-primary)]">{formatFileSize(item.sizeBytes)}</span>
               </div>
               {item.mediaType === 'video' && item.durationMs && (
                 <div className="flex items-center justify-between text-[12px]">
-                  <span className="text-[var(--text-secondary)]">影片長度</span>
+                  <span className="text-[var(--text-secondary)]">{t('inspector.duration')}</span>
                   <span className="tabular-nums text-[var(--text-primary)]">{formatDuration(item.durationMs)}</span>
                 </div>
               )}
               <div className="flex items-center justify-between text-[12px]">
-                <span className="text-[var(--text-secondary)]">格式與解碼</span>
+                <span className="text-[var(--text-secondary)]">{t('inspector.formatAndDecoder')}</span>
                 <div className="flex items-center gap-1.5">
                   <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-primary)]">
                     {getExtensionLabel(item.ext)}
@@ -204,12 +207,12 @@ export function MetadataInspector() {
                           : 'bg-[var(--warning-soft)] text-[var(--warning-text)]',
                       )}
                     >
-                      {decoderPlugin.enabled ? '外掛已啟用' : '外掛停用中'}
+                      {decoderPlugin.enabled ? t('inspector.pluginEnabled') : t('inspector.pluginDisabled')}
                     </span>
                   ) : item.ext === '.tif' || item.ext === '.tiff' ? (
-                    <span className="text-[11px] text-[var(--accent-text)]">內建預覽轉碼</span>
+                    <span className="text-[11px] text-[var(--accent-text)]">{t('inspector.builtinPreviewTranscode')}</span>
                   ) : (
-                    <span className="text-[11px] text-[var(--text-muted)]">原生解碼</span>
+                    <span className="text-[11px] text-[var(--text-muted)]">{t('inspector.nativeDecode')}</span>
                   )}
                 </div>
               </div>
@@ -239,25 +242,25 @@ export function MetadataInspector() {
                 {item.mediaType === 'image' && (
                   <div className="grid grid-cols-4 divide-x divide-[var(--border-subtle)] text-center py-2">
                     <div>
-                      <div className="text-[10px] text-[var(--text-muted)]">ISO</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{t('inspector.exifIso')}</div>
                       <div className="tabular-nums text-[12px] font-medium text-[var(--text-primary)]">
                         {item.exif.iso}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-[var(--text-muted)]">焦距</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{t('inspector.exifFocal')}</div>
                       <div className="tabular-nums text-[12px] font-medium text-[var(--text-primary)]">
                         {item.exif.focalLength?.replace(' mm', 'mm')}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-[var(--text-muted)]">光圈</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{t('inspector.exifAperture')}</div>
                       <div className="tabular-nums text-[12px] font-medium text-[var(--text-primary)]">
                         {item.exif.aperture}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-[var(--text-muted)]">快門</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">{t('inspector.exifShutter')}</div>
                       <div className="tabular-nums text-[11px] font-medium text-[var(--text-primary)]">
                         {item.exif.shutterSpeed?.replace(' s', 's')}
                       </div>
@@ -272,7 +275,7 @@ export function MetadataInspector() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                    偵測到的人物 ({item.faces.length})
+                    {t('inspector.detectedPeople', { count: item.faces.length })}
                   </span>
                 </div>
                 <div className="space-y-1.5">
@@ -280,7 +283,7 @@ export function MetadataInspector() {
                     const person = face.personId
                       ? persons.find((p) => p.id === face.personId)
                       : undefined
-                    const displayName = person?.name ?? face.personName ?? '未分類人臉'
+                    const displayName = localizeFaceLabel(person, face, t)
                     const isUnnamed = person ? person.isUnnamed : Boolean(face.personIsUnnamed ?? true)
                     const isEditing = person ? editingPersonId === person.id : false
                     const avatarSrc = face.thumbUrl ?? person?.coverAvatarUrl
@@ -297,7 +300,7 @@ export function MetadataInspector() {
                           />
                         ) : (
                           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)] ring-1 ring-[var(--border-subtle)]">
-                            臉
+                            {t('inspector.faceShort')}
                           </div>
                         )}
                         <div className="min-w-0 flex-1">
@@ -342,7 +345,7 @@ export function MetadataInspector() {
                                 {displayName}
                               </button>
                               <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
-                                信心度 {Math.round(face.confidence * 100)}%
+                                {t('inspector.confidence', { pct: Math.round(face.confidence * 100) })}
                               </span>
                             </>
                           ) : (
@@ -351,7 +354,7 @@ export function MetadataInspector() {
                                 {displayName}
                               </div>
                               <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
-                                信心度 {Math.round(face.confidence * 100)}%
+                                {t('inspector.confidence', { pct: Math.round(face.confidence * 100) })}
                               </span>
                             </>
                           )}
@@ -363,9 +366,9 @@ export function MetadataInspector() {
                               setEditingPersonId(person.id)
                               setNameDraft(isUnnamed ? '' : person.name)
                             }}
-                            className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
+                            className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
-                            {isUnnamed ? '命名' : '改名'}
+                            {isUnnamed ? t('inspector.nameAction') : t('inspector.renameAction')}
                           </button>
                         )}
                       </div>
@@ -376,21 +379,21 @@ export function MetadataInspector() {
             ) : backendMode === 'tauri' &&
               item.mediaType === 'image' &&
               (item.faceScanStatus === 0 || item.faceScanStatus === 3 || item.faceScanStatus === undefined) ? (
-              <div className="flex items-center justify-between rounded-[10px] border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
-                <span>尚未偵測人臉</span>
+              <div className="flex items-center justify-between gap-2 rounded-[10px] border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
+                <span className="truncate">{t('inspector.notScannedFaces')}</span>
                 <Button
                   variant="default"
                   size="sm"
                   disabled={isScanningSingleFace}
                   onClick={() => void scanSingleMediaFace(item.id)}
-                  className="gap-1.5"
+                  className="gap-1.5 whitespace-nowrap"
                 >
                   {isScanningSingleFace ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                   ) : (
                     <ScanFace className="h-3.5 w-3.5" />
                   )}
-                  <span>偵測人臉</span>
+                  <span>{t('inspector.detectFaces')}</span>
                 </Button>
               </div>
             ) : null}
@@ -399,43 +402,43 @@ export function MetadataInspector() {
             {item.mediaType === 'image' && (
               <div className="space-y-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  編輯紀錄（非破壞性）
+                  {t('inspector.editHistory')}
                 </span>
                 {isEdited && recipe ? (
                   <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
                     <div className="flex items-center justify-between text-[12px]">
                       <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
                         <Crop className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        裁切與旋轉
+                        {t('inspector.cropAndRotate')}
                       </span>
                       <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                        {recipe.aspectPreset === 'free' ? '自由' : recipe.aspectPreset}
+                        {recipe.aspectPreset === 'free' ? t('inspector.aspectFree') : recipe.aspectPreset}
                         {recipe.straightenDeg !== 0 ? ` · ${recipe.straightenDeg.toFixed(1)}°` : ''}
                         {recipe.rotate90 !== 0 ? ` · ${recipe.rotate90}°` : ''}
                       </span>
                     </div>
                     <div className="flex gap-1.5">
-                      <Button variant="default" size="sm" onClick={enterCropMode} className="flex-1 gap-1.5">
+                      <Button variant="default" size="sm" onClick={enterCropMode} className="flex-1 gap-1.5 whitespace-nowrap">
                         <SlidersHorizontal className="h-3.5 w-3.5" />
-                        <span>編輯</span>
+                        <span>{t('common.edit')}</span>
                       </Button>
                       <Button
                         variant="ghost"
                         size="sm"
                         onClick={() => resetCropRecipe(item.id)}
-                        className="text-[var(--text-secondary)] hover:text-[var(--danger-text)]"
+                        className="whitespace-nowrap text-[var(--text-secondary)] hover:text-[var(--danger-text)]"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        還原原圖
+                        {t('inspector.restoreOriginal')}
                       </Button>
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between rounded-[10px] border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
-                    <span>尚未套用編輯步驟</span>
-                    <Button variant="default" size="sm" onClick={enterCropMode} className="gap-1.5">
+                  <div className="flex items-center justify-between gap-2 rounded-[10px] border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
+                    <span className="truncate">{t('inspector.noEdits')}</span>
+                    <Button variant="default" size="sm" onClick={enterCropMode} className="gap-1.5 whitespace-nowrap">
                       <SlidersHorizontal className="h-3.5 w-3.5" />
-                      <span>編輯</span>
+                      <span>{t('common.edit')}</span>
                     </Button>
                   </div>
                 )}

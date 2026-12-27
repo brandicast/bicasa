@@ -21,6 +21,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useT } from '@/i18n'
+import { localizePersonName } from '@/i18n/localizeBackend'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { SortOption } from '@/types/bicasa'
@@ -31,14 +33,14 @@ interface TopToolbarProps {
   visibleIds: string[]
 }
 
-const SORT_LABELS: Record<SortOption, string> = {
-  'date-desc': '拍攝日期（新到舊）',
-  'date-asc': '拍攝日期（舊到新）',
-  'name-asc': '檔名（A–Z）',
-  'size-desc': '檔案大小（大到小）',
-}
-
 export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarProps) {
+  const t = useT()
+  const sortLabels: Record<SortOption, string> = {
+    'date-desc': t('toolbar.sortDateDesc'),
+    'date-asc': t('toolbar.sortDateAsc'),
+    'name-asc': t('toolbar.sortNameAsc'),
+    'size-desc': t('toolbar.sortSizeDesc'),
+  }
   const leftSidebarOpen = useBicasaStore((s) => s.leftSidebarOpen)
   const rightInspectorOpen = useBicasaStore((s) => s.rightInspectorOpen)
   const toggleLeftSidebar = useBicasaStore((s) => s.toggleLeftSidebar)
@@ -94,13 +96,18 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
     ? persons.find((p) => p.id === activePersonId) ?? null
     : null
 
+  const activePersonName = activePerson
+    ? localizePersonName(activePerson.name, activePerson.isUnnamed, t)
+    : t('toolbar.unknownPerson')
+
   const filterPersons = personFilterIds
     .map((id) => persons.find((p) => p.id === id))
     .filter((p): p is NonNullable<typeof p> => Boolean(p))
   const filterTitle = filterPersons
-    .map((p) => p.name)
+    .map((p) => localizePersonName(p.name, p.isUnnamed, t))
     .join(personFilterMode === 'and' ? ' ∩ ' : ' ∪ ')
-  const filterSuffix = personFilterMode === 'and' ? '（合照）' : '（任一人）'
+  const filterSuffix =
+    personFilterMode === 'and' ? t('toolbar.filterSuffixAnd') : t('toolbar.filterSuffixOr')
 
   const canBatchExport =
     !lightboxItem &&
@@ -111,9 +118,11 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
 
   const exportScopeTitle =
     activeView === 'favorites'
-      ? '收藏'
+      ? t('toolbar.favorites')
       : activeView === 'person-detail'
-        ? activePerson?.name ?? '人物相簿'
+        ? activePerson
+          ? activePersonName
+          : t('toolbar.exportScopePersonFallback')
         : `${filterTitle}${filterSuffix}`
 
   return (
@@ -127,12 +136,12 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
               size="icon-sm"
               onClick={toggleLeftSidebar}
               className={cn(leftSidebarOpen && 'text-[var(--text-primary)]')}
-              aria-label="切換左側邊欄"
+              aria-label={t('toolbar.toggleLeftSidebar')}
             >
               <PanelLeft className="h-4 w-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent>左側邊欄（[）</TooltipContent>
+          <TooltipContent>{t('toolbar.leftSidebarTooltip')}</TooltipContent>
         </Tooltip>
 
         {lightboxItem ? (
@@ -142,13 +151,15 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                 variant="ghost"
                 size="sm"
                 onClick={isCropMode ? exitCropMode : closeLightbox}
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                <span>{isCropMode ? '取消編輯' : '返回'}</span>
+                <span>{isCropMode ? t('toolbar.cancelEdit') : t('common.back')}</span>
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{isCropMode ? '退出編輯（Esc）' : '返回網格（Esc）'}</TooltipContent>
+            <TooltipContent>
+              {isCropMode ? t('toolbar.exitEditTooltip') : t('toolbar.backToGridTooltip')}
+            </TooltipContent>
           </Tooltip>
         ) : (activeView === 'person-detail' || activeView === 'people-filter') ? (
           <Tooltip>
@@ -157,13 +168,13 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                 variant="ghost"
                 size="sm"
                 onClick={navigateToPeople}
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                <span>返回</span>
+                <span>{t('common.back')}</span>
               </Button>
             </TooltipTrigger>
-            <TooltipContent>返回人物牆（Esc）</TooltipContent>
+            <TooltipContent>{t('toolbar.backToPeopleTooltip')}</TooltipContent>
           </Tooltip>
         ) : null}
 
@@ -172,41 +183,41 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="truncate text-[var(--text-primary)]">{lightboxItem.filename}</span>
               {isCropMode && (
-                <span className="shrink-0 rounded-[4px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
-                  編輯模式
+                <span className="shrink-0 whitespace-nowrap rounded-[4px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
+                  {t('toolbar.editModeBadge')}
                 </span>
               )}
             </div>
           ) : activeView === 'all' ? (
-            <span className="truncate text-[var(--text-primary)]">全部媒體</span>
+            <span className="truncate text-[var(--text-primary)]">{t('toolbar.allMedia')}</span>
           ) : activeView === 'favorites' ? (
-            <span className="truncate text-[var(--text-primary)]">收藏</span>
+            <span className="truncate text-[var(--text-primary)]">{t('toolbar.favorites')}</span>
           ) : activeView === 'people' ? (
-            <span className="truncate text-[var(--text-primary)]">人物 (AI)</span>
+            <span className="truncate text-[var(--text-primary)]">{t('toolbar.people')}</span>
           ) : activeView === 'person-detail' ? (
             <div className="flex min-w-0 items-center gap-1">
               <button
                 type="button"
                 onClick={navigateToPeople}
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="shrink-0 whitespace-nowrap text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
-                人物
+                {t('toolbar.peopleShort')}
               </button>
               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              <span className="truncate text-[var(--text-primary)]">{activePerson?.name ?? '未知人物'}</span>
+              <span className="truncate text-[var(--text-primary)]">{activePersonName}</span>
             </div>
           ) : activeView === 'people-filter' ? (
             <div className="flex min-w-0 items-center gap-1">
               <button
                 type="button"
                 onClick={navigateToPeople}
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="shrink-0 whitespace-nowrap text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
-                人物
+                {t('toolbar.peopleShort')}
               </button>
               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
               <span className="truncate text-[var(--text-primary)]">
-                {filterTitle || '多選篩選'}
+                {filterTitle || t('toolbar.multiSelectFilter')}
                 {filterTitle && (
                   <span className="ml-1 text-[11px] font-normal text-[var(--text-secondary)]">
                     {filterSuffix}
@@ -235,7 +246,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
               ))}
               {folderChain.length === 0 && (
                 <button type="button" onClick={navigateToAll} className="text-[var(--text-primary)] cursor-pointer">
-                  圖庫
+                  {t('toolbar.library')}
                 </button>
               )}
             </div>
@@ -251,7 +262,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
           className="hidden h-8 w-[260px] shrink-0 items-center gap-2 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)] md:flex cursor-pointer"
         >
           <Search className="h-3.5 w-3.5 shrink-0" />
-          <span className="flex-1 truncate text-left">搜尋照片、日期、相機…</span>
+          <span className="flex-1 truncate text-left">{t('toolbar.searchPlaceholder')}</span>
           <kbd className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--text-muted)]">
             Ctrl+K
           </kbd>
@@ -265,14 +276,14 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
           size="icon-sm"
           onClick={() => setSearchOpen(true)}
           className="md:hidden"
-          aria-label="搜尋"
+          aria-label={t('toolbar.searchAria')}
         >
           <Search className="h-4 w-4" />
         </Button>
 
         {isCropMode ? (
-          <span className="text-[12px] text-[var(--text-secondary)]">
-            非破壞性編輯 · 原檔不受影響
+          <span className="truncate text-[12px] text-[var(--text-secondary)]">
+            {t('toolbar.nonDestructiveHint')}
           </span>
         ) : lightboxItem ? (
           <>
@@ -285,7 +296,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                     onClick={toggleFaceOverlay}
                     disabled={isScanningSingleFace}
                     className={cn(showFaceOverlay && 'bg-[var(--accent-soft)] text-[var(--accent-text)]')}
-                    aria-label="顯示或隱藏人臉框"
+                    aria-label={t('toolbar.toggleFaceOverlay')}
                   >
                     {isScanningSingleFace ? (
                       <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
@@ -295,7 +306,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
-                  {isScanningSingleFace ? '正在偵測此照片人臉…' : '人臉框（O）'}
+                  {isScanningSingleFace ? t('toolbar.scanningSingleFace') : t('toolbar.faceOverlayTooltip')}
                 </TooltipContent>
               </Tooltip>
             )}
@@ -307,12 +318,14 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                   size="icon-sm"
                   onClick={() => toggleFavorite(lightboxItem.id)}
                   className={cn(lightboxItem.isFavorite && 'text-[var(--danger-text)] hover:text-[var(--danger-text)]')}
-                  aria-label="切換收藏"
+                  aria-label={t('toolbar.toggleFavorite')}
                 >
                   <Heart className={cn('h-4 w-4', lightboxItem.isFavorite && 'fill-current')} />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>{lightboxItem.isFavorite ? '取消收藏（F）' : '加入收藏（F）'}</TooltipContent>
+              <TooltipContent>
+                {lightboxItem.isFavorite ? t('toolbar.removeFavoriteTooltip') : t('toolbar.addFavoriteTooltip')}
+              </TooltipContent>
             </Tooltip>
 
             {lightboxItem.mediaType === 'image' && (
@@ -322,13 +335,13 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                     variant="default"
                     size="sm"
                     onClick={enterCropMode}
-                    className="gap-1.5"
+                    className="gap-1.5 whitespace-nowrap"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
-                    <span>編輯</span>
+                    <span>{t('common.edit')}</span>
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>編輯照片（C）</TooltipContent>
+                <TooltipContent>{t('toolbar.editPhotoTooltip')}</TooltipContent>
               </Tooltip>
             )}
 
@@ -343,7 +356,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                     {zoomPercent}%
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>重置適應視窗（0 / 1）</TooltipContent>
+                <TooltipContent>{t('toolbar.resetZoomTooltip')}</TooltipContent>
               </Tooltip>
             )}
 
@@ -354,12 +367,12 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                   size="icon-sm"
                   onClick={toggleRightInspector}
                   className={cn(rightInspectorOpen && 'bg-[var(--accent-soft)] text-[var(--accent-text)]')}
-                  aria-label="切換資訊面板"
+                  aria-label={t('toolbar.toggleInspector')}
                 >
                   <Info className="h-4 w-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Metadata 資訊（i）</TooltipContent>
+              <TooltipContent>{t('toolbar.inspectorTooltip')}</TooltipContent>
             </Tooltip>
           </>
         ) : (
@@ -369,10 +382,10 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                 variant="default"
                 size="sm"
                 onClick={() => openBatchExport(exportScopeTitle, visibleIds)}
-                className="gap-1.5"
+                className="gap-1.5 whitespace-nowrap"
               >
                 <FolderOutput className="h-3.5 w-3.5" />
-                <span>匯出結果…</span>
+                <span>{t('toolbar.exportResults')}</span>
               </Button>
             )}
 
@@ -382,7 +395,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <div className="hidden items-center gap-2 px-2 sm:flex">
-                      <span className="text-[10px] text-[var(--text-muted)]">小</span>
+                      <span className="text-[10px] text-[var(--text-muted)]">{t('common.small')}</span>
                       <Slider
                         className="w-20"
                         min={3}
@@ -390,12 +403,12 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                         step={1}
                         value={[13 - gridColumns]}
                         onValueChange={([v]) => setGridColumns(13 - v)}
-                        aria-label="縮圖大小"
+                        aria-label={t('toolbar.thumbnailSize')}
                       />
-                      <span className="text-[10px] text-[var(--text-muted)]">大</span>
+                      <span className="text-[10px] text-[var(--text-muted)]">{t('common.large')}</span>
                     </div>
                   </TooltipTrigger>
-                  <TooltipContent>縮圖大小（每列 {gridColumns} 張）</TooltipContent>
+                  <TooltipContent>{t('toolbar.thumbnailSizeTooltip', { cols: gridColumns })}</TooltipContent>
                 </Tooltip>
 
                 <Tooltip>
@@ -405,33 +418,35 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                       size="icon-sm"
                       onClick={toggleShowFilenames}
                       className={cn(showFilenames && 'bg-[var(--accent-soft)] text-[var(--accent-text)]')}
-                      aria-label="切換顯示檔名"
+                      aria-label={t('toolbar.toggleFilenames')}
                     >
                       <FileText className="h-4 w-4" />
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent>{showFilenames ? '隱藏檔名' : '顯示檔名'}</TooltipContent>
+                  <TooltipContent>
+                    {showFilenames ? t('toolbar.hideFilenames') : t('toolbar.showFilenames')}
+                  </TooltipContent>
                 </Tooltip>
 
                 <DropdownMenu>
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon-sm" aria-label="排序方式">
+                        <Button variant="ghost" size="icon-sm" aria-label={t('toolbar.sortAria')}>
                           <ArrowUpDown className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
                     </TooltipTrigger>
-                    <TooltipContent>排序：{SORT_LABELS[sortBy]}</TooltipContent>
+                    <TooltipContent>{t('toolbar.sortTooltip', { label: sortLabels[sortBy] })}</TooltipContent>
                   </Tooltip>
                   <DropdownMenuContent align="end">
-                    {(Object.keys(SORT_LABELS) as SortOption[]).map((key) => (
+                    {(Object.keys(sortLabels) as SortOption[]).map((key) => (
                       <DropdownMenuCheckboxItem
                         key={key}
                         checked={sortBy === key}
                         onCheckedChange={() => setSortBy(key)}
                       >
-                        {SORT_LABELS[key]}
+                        {sortLabels[key]}
                       </DropdownMenuCheckboxItem>
                     ))}
                   </DropdownMenuContent>
@@ -446,12 +461,12 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                   size="icon-sm"
                   onClick={toggleRightInspector}
                   className={cn(rightInspectorOpen && 'bg-[var(--accent-soft)] text-[var(--accent-text)]')}
-                  aria-label="切換 Metadata 資訊面板"
+                  aria-label={t('toolbar.toggleMetadataInspector')}
                 >
                   <Info className="h-4 w-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Metadata 資訊（i）</TooltipContent>
+              <TooltipContent>{t('toolbar.inspectorTooltip')}</TooltipContent>
             </Tooltip>
           </>
         )}

@@ -10,6 +10,7 @@ import {
   Maximize2,
   SlidersHorizontal,
 } from 'lucide-react'
+import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { MediaItem } from '@/types/bicasa'
@@ -30,6 +31,7 @@ export function MediaContextMenu({
   onClose,
 }: MediaContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
+  const t = useT()
 
   const openLightbox = useBicasaStore((s) => s.openLightbox)
   const enterCropMode = useBicasaStore((s) => s.enterCropMode)
@@ -69,7 +71,7 @@ export function MediaContextMenu({
   }, [onClose])
 
   // Viewport clamping so menu never clips off right/bottom edges
-  const menuW = 224
+  const menuW = 248
   const menuH = 348
   const left = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - menuW - 8))
   const top = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - menuH - 8))
@@ -77,9 +79,9 @@ export function MediaContextMenu({
   const handleCopyPath = async () => {
     try {
       await navigator.clipboard.writeText(item.fullPath)
-      pushToast(`已複製檔案路徑：${item.filename}`, 'success')
+      pushToast(t('toast.pathCopiedFile', { filename: item.filename }), 'success')
     } catch {
-      pushToast(`路徑：${item.fullPath}`, 'info')
+      pushToast(t('toast.pathFallback', { path: item.fullPath }), 'info')
     }
   }
 
@@ -104,7 +106,7 @@ export function MediaContextMenu({
           }}
         >
           <Maximize2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-          <span className="flex-1">開啟檢視</span>
+          <span className="flex-1 whitespace-nowrap">{t('contextMenu.openViewer')}</span>
           <span className="text-[10px] text-[var(--text-muted)]">Enter</span>
         </button>
       )}
@@ -120,7 +122,7 @@ export function MediaContextMenu({
           }}
         >
           <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-          <span className="flex-1">編輯照片</span>
+          <span className="flex-1 whitespace-nowrap">{t('contextMenu.editPhoto')}</span>
           <span className="text-[10px] text-[var(--text-muted)]">C</span>
         </button>
       )}
@@ -139,7 +141,9 @@ export function MediaContextMenu({
             item.isFavorite ? 'fill-[var(--danger)] text-[var(--danger)]' : 'text-[var(--text-secondary)]',
           )}
         />
-        <span className="flex-1">{item.isFavorite ? '取消收藏' : '加入收藏'}</span>
+        <span className="flex-1 whitespace-nowrap">
+          {item.isFavorite ? t('contextMenu.removeFavorite') : t('contextMenu.addFavorite')}
+        </span>
         <span className="text-[10px] text-[var(--text-muted)]">F</span>
       </button>
 
@@ -154,7 +158,7 @@ export function MediaContextMenu({
         }}
       >
         <Download className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-        <span className="flex-1">另存原檔副本…</span>
+        <span className="flex-1 whitespace-nowrap">{t('contextMenu.saveOriginalCopy')}</span>
         <span className="text-[10px] uppercase text-[var(--text-muted)]">
           {item.ext.replace('.', '')}
         </span>
@@ -170,7 +174,7 @@ export function MediaContextMenu({
           }}
         >
           <ClipboardCopy className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-          <span className="flex-1">複製影像到剪貼簿</span>
+          <span className="flex-1 whitespace-nowrap">{t('contextMenu.copyImage')}</span>
         </button>
       )}
 
@@ -183,7 +187,7 @@ export function MediaContextMenu({
         }}
       >
         <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-        <span className="flex-1">複製檔案路徑</span>
+        <span className="flex-1 whitespace-nowrap">{t('contextMenu.copyFilePath')}</span>
       </button>
 
       <button
@@ -195,7 +199,7 @@ export function MediaContextMenu({
         }}
       >
         <FolderTree className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-        <span className="flex-1">在目錄樹中展開並定位</span>
+        <span className="flex-1 whitespace-nowrap">{t('contextMenu.revealInTree')}</span>
       </button>
 
       <button
@@ -207,7 +211,7 @@ export function MediaContextMenu({
         }}
       >
         <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-        <span className="flex-1">在檔案總管中顯示</span>
+        <span className="flex-1 whitespace-nowrap">{t('contextMenu.revealInExplorer')}</span>
       </button>
 
       <div className="my-1 h-px bg-[var(--border-subtle)]" />
@@ -222,7 +226,7 @@ export function MediaContextMenu({
         }}
       >
         <Info className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-        <span className="flex-1">檢視資訊</span>
+        <span className="flex-1 whitespace-nowrap">{t('contextMenu.inspectInfo')}</span>
         <span className="text-[10px] text-[var(--text-muted)]">i</span>
       </button>
     </div>

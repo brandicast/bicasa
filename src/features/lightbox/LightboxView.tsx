@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AlertCircle,
   Check,
@@ -17,6 +18,8 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
+import { useT } from '@/i18n'
+import { localizeFaceLabel, localizePersonName, localizePlugin } from '@/i18n/localizeBackend'
 import { backend, withUrlParam } from '@/lib/backend'
 import { cn, formatDuration, formatFileSize, getExtensionLabel, hasCropChanges, isLegacyVideoExt } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
@@ -33,6 +36,7 @@ interface LightboxViewProps {
 const LARGE_TRANSCODE_BYTES = 400 * 1024 * 1024
 
 function RealVideoPlayer({ item }: { item: MediaItem }) {
+  const t = useT()
   const videoRef = useRef<HTMLVideoElement>(null)
   const plugins = useBicasaStore((s) => s.plugins)
   const openWithExternalApp = useBicasaStore((s) => s.openWithExternalApp)
@@ -110,7 +114,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
                 {getExtensionLabel(item.ext)} · {formatFileSize(item.sizeBytes)}
               </span>
               <p className="text-[12px] leading-relaxed text-white/85">
-                此舊格式影片檔案較大（如 MiniDV 影帶），內建轉碼需要較長時間並占用快取磁碟空間。建議直接使用外部播放器秒開。
+                {t('lightbox.largeVideoDesc')}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 <Button
@@ -119,14 +123,14 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
                   onClick={() => openWithExternalApp(item.fullPath)}
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
-                  外部播放器秒開（推薦）
+                  {t('lightbox.openExternalRecommended')}
                 </Button>
                 <Button
                   variant="default"
                   size="sm"
                   onClick={() => setAllowLargeTranscode(true)}
                 >
-                  仍要內建轉碼播放
+                  {t('lightbox.transcodeAnyway')}
                 </Button>
               </div>
             </div>
@@ -176,8 +180,8 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
             setPlaying(false)
             setLoadError(
               isLegacyExt && !ffmpegEnabled
-                ? '此舊式影片格式需要啟用「FFmpeg 影音轉碼外掛」才能內建播放。'
-                : '內建播放器無法解碼此影片格式或轉碼失敗。',
+                ? t('lightbox.errorNeedFfmpeg')
+                : t('lightbox.errorDecodeFailed'),
             )
           }}
           onTimeUpdate={(e) => {
@@ -200,7 +204,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/55 text-white/85 backdrop-blur-[2px]">
             <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
             <span className="text-[12px] font-medium">
-              {isLegacyExt || useTranscode ? '正在轉碼預覽影片…' : '載入影片中…'}
+              {isLegacyExt || useTranscode ? t('lightbox.transcodingPreview') : t('lightbox.loadingVideo')}
             </span>
             {(isLegacyExt || useTranscode) && (
               <Button
@@ -219,12 +223,12 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
                     setAllowLargeTranscode(false)
                   } else {
                     setIsLoading(false)
-                    setLoadError('已取消內建轉碼，你可以改用外部播放器開啟。')
+                    setLoadError(t('lightbox.transcodeCancelled'))
                   }
                 }}
                 className="border-white/25 bg-black/50 text-white hover:bg-black/75"
               >
-                取消轉碼
+                {t('lightbox.cancelTranscode')}
               </Button>
             )}
           </div>
@@ -240,7 +244,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
               onClick={() => openWithExternalApp(item.fullPath)}
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              外部程式開啟
+              {t('lightbox.openExternal')}
             </Button>
           </div>
         )}
@@ -251,7 +255,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
               type="button"
               onClick={togglePlay}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-white hover:bg-white/10 cursor-pointer"
-              aria-label={playing ? '暫停' : '播放'}
+              aria-label={playing ? t('lightbox.videoPause') : t('lightbox.videoPlay')}
             >
               {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
             </button>
@@ -269,12 +273,12 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
               step={0.1}
               value={elapsedSec}
               onChange={(e) => {
-                const t = Number(e.target.value)
-                if (videoRef.current) videoRef.current.currentTime = t
-                setElapsedSec(t)
+                const tVal = Number(e.target.value)
+                if (videoRef.current) videoRef.current.currentTime = tVal
+                setElapsedSec(tVal)
               }}
               className="h-1 flex-1 cursor-pointer appearance-none rounded-full bg-white/20 accent-[var(--accent)]"
-              aria-label="影片播放進度"
+              aria-label={t('lightbox.videoSeekAria')}
             />
 
             <span className="tabular-nums text-[11px] text-white/55">
@@ -285,7 +289,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
               type="button"
               onClick={() => setMuted((m) => !m)}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-white/80 hover:bg-white/10 hover:text-white cursor-pointer"
-              aria-label={muted ? '取消靜音' : '靜音'}
+              aria-label={muted ? t('lightbox.videoUnmute') : t('lightbox.videoMute')}
             >
               {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </button>
@@ -297,6 +301,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
 }
 
 function MockVideoPlayer({ item }: { item: MediaItem }) {
+  const t = useT()
   const durationSec = Math.max(1, Math.floor((item.durationMs ?? 30000) / 1000))
   const [playing, setPlaying] = useState(true)
   const [muted, setMuted] = useState(false)
@@ -348,7 +353,7 @@ function MockVideoPlayer({ item }: { item: MediaItem }) {
               setPlaying(true)
             }}
             className="absolute inset-0 flex items-center justify-center bg-black/30 cursor-pointer"
-            aria-label="播放影片"
+            aria-label={t('lightbox.mockPlayVideo')}
           >
             <div className="flex h-14 w-14 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md ring-1 ring-white/20">
               <Play className="h-6 w-6 translate-x-0.5 fill-current" />
@@ -365,7 +370,7 @@ function MockVideoPlayer({ item }: { item: MediaItem }) {
               setPlaying((p) => !p)
             }}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-white hover:bg-white/10 cursor-pointer"
-            aria-label={playing ? '暫停' : '播放'}
+            aria-label={playing ? t('lightbox.videoPause') : t('lightbox.videoPlay')}
           >
             {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
           </button>
@@ -382,7 +387,7 @@ function MockVideoPlayer({ item }: { item: MediaItem }) {
             value={elapsedSec}
             onChange={(e) => setElapsedSec(Number(e.target.value))}
             className="h-1 flex-1 cursor-pointer appearance-none rounded-full bg-white/20 accent-[var(--accent)]"
-            aria-label="影片播放進度"
+            aria-label={t('lightbox.videoSeekAria')}
           />
 
           <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
@@ -393,14 +398,14 @@ function MockVideoPlayer({ item }: { item: MediaItem }) {
             type="button"
             onClick={() => setMuted((m) => !m)}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-white/10 hover:text-white cursor-pointer"
-            aria-label={muted ? '取消靜音' : '靜音'}
+            aria-label={muted ? t('lightbox.videoUnmute') : t('lightbox.videoMute')}
           >
             {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
           </button>
         </div>
 
         <span className="absolute left-3 top-3 rounded-[4px] bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white/80 backdrop-blur-sm">
-          模擬播放 · {getExtensionLabel(item.ext)}（切離時自動停止音訊）
+          {t('lightbox.mockVideoBadge', { ext: getExtensionLabel(item.ext) })}
         </span>
       </div>
     </div>
@@ -408,8 +413,11 @@ function MockVideoPlayer({ item }: { item: MediaItem }) {
 }
 
 export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxViewProps) {
+  const t = useT()
   const stageRef = useRef<HTMLDivElement>(null)
   const filmstripRef = useRef<HTMLDivElement>(null)
+  const faceBoxRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const popoverRef = useRef<HTMLDivElement>(null)
   const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const fileDragPendingRef = useRef<{ id: string; startX: number; startY: number } | null>(null)
 
@@ -434,6 +442,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const scanSingleMediaFace = useBicasaStore((s) => s.scanSingleMediaFace)
 
   const [activeFacePopoverId, setActiveFacePopoverId] = useState<string | null>(null)
+  const [popoverPos, setPopoverPos] = useState<{ left: number; top: number } | null>(null)
   const [faceNameDraft, setFaceNameDraft] = useState('')
   const [reassignSearch, setReassignSearch] = useState('')
   const [showReassignList, setShowReassignList] = useState(false)
@@ -442,6 +451,12 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
 
   const item = items.find((m) => m.id === lightboxMediaId) ?? null
   const visibleIds = items.map((m) => m.id)
+  const recipe = item ? editRecipes[item.id] : undefined
+  const isEdited = hasCropChanges(recipe)
+  const activeFace =
+    item && showFaceOverlay && !isEdited
+      ? (item.faces.find((f) => f.id === activeFacePopoverId) ?? null)
+      : null
 
   // Keep latest zoom/pan/item in refs for non-passive native wheel listener
   const zoomRef = useRef(zoom)
@@ -471,11 +486,102 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     activeBtn?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
   }, [lightboxMediaId])
 
+  // Clear face popover state immediately if overlay is hidden or photo becomes edited
+  useEffect(() => {
+    if (!showFaceOverlay || isEdited) {
+      setActiveFacePopoverId(null)
+      setShowReassignList(false)
+      setReassignSearch('')
+    }
+  }, [showFaceOverlay, isEdited])
+
+  // Capture-phase Esc closes active face popover before exiting Lightbox
+  useEffect(() => {
+    if (!activeFace) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const s = useBicasaStore.getState()
+      if (s.pendingRenameMerge || s.searchOpen || s.settingsOpen || s.batchExportOpen) return
+      e.preventDefault()
+      e.stopPropagation()
+      setActiveFacePopoverId(null)
+      setShowReassignList(false)
+      setReassignSearch('')
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [activeFace])
+
+  // Global outside-click dismiss for portaled face popover (covers toolbar, sidebar, filmstrip)
+  useEffect(() => {
+    if (!activeFace) return
+    const onPointerDown = (e: PointerEvent) => {
+      const s = useBicasaStore.getState()
+      if (s.pendingRenameMerge || s.searchOpen || s.settingsOpen || s.batchExportOpen) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('[data-face-popover]') || target?.closest('[data-face-box]')) return
+      setActiveFacePopoverId(null)
+      setShowReassignList(false)
+      setReassignSearch('')
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    return () => window.removeEventListener('pointerdown', onPointerDown)
+  }, [activeFace])
+
+  // Position & clamp portaled face popover relative to the face-box screen rect
+  useLayoutEffect(() => {
+    if (!activeFace) {
+      setPopoverPos(null)
+      return
+    }
+    const updatePosition = () => {
+      const anchorEl = faceBoxRefs.current.get(activeFace.id)
+      const popEl = popoverRef.current
+      if (!anchorEl || !popEl) return
+      const rect = anchorEl.getBoundingClientRect()
+      const popW = popEl.offsetWidth || 240
+      const popH = popEl.offsetHeight || 260
+      const margin = 12
+      const topMin = 56
+      const preferredTop = rect.bottom + 28
+      const flippedTop = rect.top - popH - 10
+      const fitsBelow = preferredTop + popH <= window.innerHeight - margin
+      const rawTop = fitsBelow ? preferredTop : flippedTop
+      const maxTop = Math.max(topMin, window.innerHeight - popH - margin)
+      const maxLeft = Math.max(margin, window.innerWidth - popW - margin)
+      const clampedTop = Math.round(Math.min(Math.max(topMin, rawTop), maxTop))
+      const clampedLeft = Math.round(
+        Math.min(Math.max(margin, rect.left + rect.width / 2 - popW / 2), maxLeft),
+      )
+      setPopoverPos((prev) =>
+        prev && prev.left === clampedLeft && prev.top === clampedTop
+          ? prev
+          : { left: clampedLeft, top: clampedTop },
+      )
+    }
+
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    const popEl = popoverRef.current
+    const ro =
+      popEl && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(updatePosition)
+        : null
+    if (ro && popEl) ro.observe(popEl)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      ro?.disconnect()
+    }
+  }, [activeFace, showReassignList, reassignSearch, zoom, pan.x, pan.y, persons.length])
+
   // Non-passive cursor-centered wheel zoom (prevents WebView2 browser zoom/scroll leaks)
   useEffect(() => {
     const el = stageRef.current
     if (!el) return
     const onWheel = (e: WheelEvent) => {
+      if ((e.target as HTMLElement | null)?.closest('[data-face-popover]')) {
+        return
+      }
       const curItem = itemRef.current
       if (!curItem || curItem.mediaType === 'video') return
       e.preventDefault()
@@ -506,6 +612,18 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     const target = e.target as HTMLElement
+    if (
+      activeFacePopoverId !== null &&
+      !target.closest('[data-face-popover]') &&
+      !target.closest('[data-face-box]')
+    ) {
+      setActiveFacePopoverId(null)
+      setShowReassignList(false)
+      setReassignSearch('')
+      if (!target.closest('button') && !target.closest('[role="menu"]')) {
+        return
+      }
+    }
     if (target.closest('button') || target.closest('input') || target.closest('[role="menu"]')) return
     if (zoom <= 1) {
       if (backendMode === 'tauri' && item && target.tagName === 'IMG') {
@@ -545,7 +663,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     if (!item || item.mediaType === 'video') return
     // Ignore double-clicks on navigation arrows, buttons, inputs, or menus!
     const target = e.target as HTMLElement
-    if (target.closest('button, input, [role="menu"]')) return
+    if (target.closest('button, input, [role="menu"], [data-face-popover], [data-face-box]')) return
     if (zoom > 1.05) {
       setZoom(1)
       setPan({ x: 0, y: 0 })
@@ -561,8 +679,21 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     : undefined
   const isBlockedByMissingPlugin = Boolean(decoderPlugin && !decoderPlugin.enabled)
 
-  const recipe = editRecipes[item.id]
-  const isEdited = hasCropChanges(recipe)
+  const activePerson = activeFace?.personId
+    ? persons.find((p) => p.id === activeFace.personId)
+    : undefined
+  const activeDisplayLabel = activeFace
+    ? localizeFaceLabel(activePerson, activeFace, t)
+    : ''
+  const activeConfPercent = activeFace ? Math.round(activeFace.confidence * 100) : 0
+  const reassignCandidates = activeFace
+    ? persons.filter((p) => {
+        if (p.id === activeFace.personId) return false
+        const q = reassignSearch.trim().toLowerCase()
+        const localName = localizePersonName(p.name, p.isUnnamed, t).toLowerCase()
+        return !q || p.name.toLowerCase().includes(q) || localName.includes(q)
+      })
+    : []
 
   return (
     <div className="relative flex h-full min-h-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
@@ -595,7 +726,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
               }}
               onDoubleClick={(e) => e.stopPropagation()}
               className="absolute left-5 top-1/2 z-20 flex h-12 w-12 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#18181b]/65 text-white/90 opacity-0 backdrop-blur-md transition-[opacity,background-color,transform] duration-150 hover:scale-105 hover:bg-[#18181b]/90 hover:text-white group-hover:opacity-100 cursor-pointer"
-              aria-label="上一張"
+              aria-label={t('lightbox.prevAria')}
             >
               <ChevronLeft className="h-6 w-6" />
             </button>
@@ -607,7 +738,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
               }}
               onDoubleClick={(e) => e.stopPropagation()}
               className="absolute right-5 top-1/2 z-20 flex h-12 w-12 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#18181b]/65 text-white/90 opacity-0 backdrop-blur-md transition-[opacity,background-color,transform] duration-150 hover:scale-105 hover:bg-[#18181b]/90 hover:text-white group-hover:opacity-100 cursor-pointer"
-              aria-label="下一張"
+              aria-label={t('lightbox.nextAria')}
             >
               <ChevronRight className="h-6 w-6" />
             </button>
@@ -621,22 +752,25 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
               <Puzzle className="h-6 w-6" />
             </div>
             <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-              需要「{decoderPlugin.name}」才能預覽 {getExtensionLabel(item.ext)}
+              {t('lightbox.pluginRequiredTitle', {
+                name: localizePlugin(decoderPlugin, t).name,
+                ext: getExtensionLabel(item.ext),
+              })}
             </h3>
             <p className="mt-2 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              Bicasa 核心保持輕量，冷門與舊式媒體格式透過可選裝外掛解碼。啟用後此檔案會立刻解鎖，也不會造成破圖或崩潰。
+              {t('lightbox.pluginRequiredDesc')}
             </p>
             <div className="mt-5 flex items-center gap-2">
               <Button variant="primary" onClick={() => openSettings('plugins')}>
                 <Puzzle className="h-3.5 w-3.5" />
-                前往外掛管理啟用
+                {t('lightbox.goEnablePlugin')}
               </Button>
               <Button
                 variant="default"
                 onClick={() => openWithExternalApp(item.fullPath)}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                外部程式開啟
+                {t('lightbox.openExternal')}
               </Button>
             </div>
           </div>
@@ -673,13 +807,8 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                       ? persons.find((p) => p.id === face.personId)
                       : undefined
                     const isOpen = activeFacePopoverId === face.id
-                    const displayLabel = person?.name ?? face.personName ?? '未分類人臉'
+                    const displayLabel = localizeFaceLabel(person, face, t)
                     const confPercent = Math.round(face.confidence * 100)
-                    const reassignCandidates = persons.filter((p) => {
-                      if (p.id === face.personId) return false
-                      const q = reassignSearch.trim().toLowerCase()
-                      return !q || p.name.toLowerCase().includes(q)
-                    })
                     return (
                       <div
                         key={face.id}
@@ -692,7 +821,12 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                         }}
                       >
                         <button
+                          ref={(el) => {
+                            if (el) faceBoxRefs.current.set(face.id, el)
+                            else faceBoxRefs.current.delete(face.id)
+                          }}
                           type="button"
+                          data-face-box="true"
                           onClick={(e) => {
                             e.stopPropagation()
                             if (isOpen) {
@@ -713,184 +847,20 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                               ? 'border-[var(--accent)] bg-[var(--accent)]/10 shadow-[0_0_0_1px_rgba(59,130,246,0.6)]'
                               : 'border-white/55 bg-transparent hover:border-[var(--accent)] hover:bg-[var(--accent)]/10',
                           )}
-                          title={`${displayLabel}（信心度 ${confPercent}%）`}
+                          title={t('lightbox.faceTooltip', { label: displayLabel, pct: confPercent })}
                           aria-label={displayLabel}
                         >
-                          <span className="absolute -bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-[4px] border border-white/15 bg-[#141418]/90 px-1.5 py-0.5 text-[11px] font-medium text-white shadow-md backdrop-blur-md">
+                          <span
+                            className="absolute left-1/2 whitespace-nowrap rounded-[4px] border border-white/15 bg-[#141418]/90 px-1.5 py-0.5 text-[11px] font-medium text-white shadow-md backdrop-blur-md"
+                            style={{
+                              top: `calc(100% + ${1 + 4 / zoom}px)`,
+                              transform: `translateX(-50%) scale(${1 / zoom})`,
+                              transformOrigin: 'top center',
+                            }}
+                          >
                             {displayLabel}
                           </span>
                         </button>
-
-                        {isOpen && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="absolute left-1/2 top-[calc(100%+28px)] z-30 w-60 -translate-x-1/2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-3 shadow-2xl backdrop-blur-md space-y-2"
-                          >
-                            {/* Header with thumbnail + confidence */}
-                            <div className="flex items-center gap-2">
-                              {(face.thumbUrl ?? person?.coverAvatarUrl) && (
-                                <img
-                                  src={face.thumbUrl ?? person?.coverAvatarUrl}
-                                  alt={displayLabel}
-                                  className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
-                                />
-                              )}
-                              <div className="min-w-0 flex-1">
-                                <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                                  {displayLabel}
-                                </div>
-                                <div className="tabular-nums text-[10px] text-[var(--text-muted)]">
-                                  信心度 {confPercent}%{face.isManual ? ' · 手動標記' : ''}
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* Inline rename or create new person */}
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault()
-                                if (person) {
-                                  renamePerson(person.id, faceNameDraft)
-                                } else if (faceNameDraft.trim()) {
-                                  void assignFaceToPerson(item.id, face.id, {
-                                    newName: faceNameDraft.trim(),
-                                  })
-                                }
-                                setActiveFacePopoverId(null)
-                              }}
-                              className="flex items-center gap-1"
-                            >
-                              <input
-                                id="face-rename-input"
-                                name="faceName"
-                                autoFocus
-                                value={faceNameDraft}
-                                onChange={(e) => setFaceNameDraft(e.target.value)}
-                                placeholder={person ? '修改姓名…' : '輸入新姓名建立人物…'}
-                                className="h-7 min-w-0 flex-1 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] focus:ring-[var(--accent)] outline-none"
-                              />
-                              <button
-                                type="submit"
-                                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
-                                title={person ? '儲存姓名' : '建立並指派'}
-                              >
-                                <Check className="h-3.5 w-3.5" />
-                              </button>
-                            </form>
-
-                            {/* Reassign to existing person picker */}
-                            <div className="space-y-1">
-                              <button
-                                type="button"
-                                onClick={() => setShowReassignList((v) => !v)}
-                                className="w-full rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                              >
-                                {showReassignList ? '收合人物清單' : '改派給其他既有人物…'}
-                              </button>
-                              {showReassignList && (
-                                <div className="space-y-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5">
-                                  <input
-                                    id="face-reassign-search"
-                                    name="faceReassignSearch"
-                                    value={reassignSearch}
-                                    onChange={(e) => setReassignSearch(e.target.value)}
-                                    placeholder="篩選人物或輸入新名字…"
-                                    className="h-6 w-full rounded bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-primary)] outline-none"
-                                  />
-                                  <div className="max-h-32 overflow-y-auto space-y-0.5">
-                                    {reassignCandidates.map((cand) => (
-                                      <button
-                                        key={cand.id}
-                                        type="button"
-                                        onClick={() => {
-                                          void assignFaceToPerson(item.id, face.id, {
-                                            personId: cand.id,
-                                          })
-                                          setActiveFacePopoverId(null)
-                                        }}
-                                        className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-                                      >
-                                        {cand.coverAvatarUrl ? (
-                                          <img
-                                            src={cand.coverAvatarUrl}
-                                            alt={cand.name}
-                                            className="h-5 w-5 shrink-0 rounded-full object-cover"
-                                          />
-                                        ) : (
-                                          <span className="h-5 w-5 shrink-0 rounded-full bg-[var(--bg-surface)]" />
-                                        )}
-                                        <span className="truncate">{cand.name}</span>
-                                      </button>
-                                    ))}
-                                    {reassignSearch.trim() && (
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          void assignFaceToPerson(item.id, face.id, {
-                                            newName: reassignSearch.trim(),
-                                          })
-                                          setActiveFacePopoverId(null)
-                                        }}
-                                        className="w-full rounded px-1.5 py-1 text-left text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
-                                      >
-                                        + 建立新人物「{reassignSearch.trim()}」
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* Navigation & Correction Actions */}
-                            <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
-                              {person && (
-                                <button
-                                  type="button"
-                                  onClick={() => navigateToPersonDetail(person.id)}
-                                  className="w-full rounded-[5px] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                                >
-                                  查看「{person.name}」所有照片
-                                </button>
-                              )}
-                              {person && backendMode === 'tauri' && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void setPersonCoverFace(person.id, face.id)
-                                    setActiveFacePopoverId(null)
-                                  }}
-                                  className="w-full rounded-[5px] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                                >
-                                  設為此人封面頭像
-                                </button>
-                              )}
-                              {person && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void unassignFace(item.id, face.id)
-                                    setActiveFacePopoverId(null)
-                                  }}
-                                  className="flex w-full items-center justify-center gap-1 rounded-[5px] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                                >
-                                  <UserMinus className="h-3 w-3" />
-                                  不是這個人（移出群組）
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void ignoreFace(item.id, face.id)
-                                  setActiveFacePopoverId(null)
-                                }}
-                                className="flex w-full items-center justify-center gap-1 rounded-[5px] py-1 text-[11px] text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                              >
-                                <EyeOff className="h-3 w-3" />
-                                忽略誤偵測
-                              </button>
-                            </div>
-                          </div>
-                        )}
                       </div>
                     )
                   })}
@@ -918,7 +888,9 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                   ) : (
                     <ScanFace className="h-3.5 w-3.5" />
                   )}
-                  <span>{isScanningSingleFace ? '偵測中…' : '偵測此照片人臉'}</span>
+                  <span>
+                    {isScanningSingleFace ? t('lightbox.detecting') : t('lightbox.detectThisPhoto')}
+                  </span>
                 </button>
               )}
           </div>
@@ -964,6 +936,201 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
           })}
         </div>
       </div>
+
+      {activeFace &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            data-face-popover="true"
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-40 w-60 max-h-[calc(100vh-68px)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-3 shadow-2xl backdrop-blur-md space-y-2"
+            style={
+              popoverPos
+                ? { left: popoverPos.left, top: popoverPos.top }
+                : { left: -9999, top: -9999, visibility: 'hidden' }
+            }
+          >
+            {/* Header with thumbnail + confidence */}
+            <div className="flex items-center gap-2">
+              {(activeFace.thumbUrl ?? activePerson?.coverAvatarUrl) && (
+                <img
+                  src={activeFace.thumbUrl ?? activePerson?.coverAvatarUrl}
+                  alt={activeDisplayLabel}
+                  className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
+                />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                  {activeDisplayLabel}
+                </div>
+                <div className="tabular-nums text-[10px] text-[var(--text-muted)]">
+                  {activeFace.isManual
+                    ? t('lightbox.faceConfidenceManual', { pct: activeConfPercent })
+                    : t('inspector.confidence', { pct: activeConfPercent })}
+                </div>
+              </div>
+            </div>
+
+            {/* Inline rename or create new person */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (activePerson) {
+                  renamePerson(activePerson.id, faceNameDraft)
+                } else if (faceNameDraft.trim()) {
+                  void assignFaceToPerson(item.id, activeFace.id, {
+                    newName: faceNameDraft.trim(),
+                  })
+                }
+                setActiveFacePopoverId(null)
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                id="face-rename-input"
+                name="faceName"
+                autoFocus
+                value={faceNameDraft}
+                onChange={(e) => setFaceNameDraft(e.target.value)}
+                placeholder={
+                  activePerson
+                    ? t('lightbox.faceRenamePlaceholder')
+                    : t('lightbox.faceNewNamePlaceholder')
+                }
+                className="h-7 min-w-0 flex-1 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] focus:ring-[var(--accent)] outline-none"
+              />
+              <button
+                type="submit"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
+                title={
+                  activePerson
+                    ? t('lightbox.faceSaveNameTitle')
+                    : t('lightbox.faceCreateAssignTitle')
+                }
+              >
+                <Check className="h-3.5 w-3.5" />
+              </button>
+            </form>
+
+            {/* Reassign to existing person picker */}
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => setShowReassignList((v) => !v)}
+                className="w-full rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {showReassignList
+                  ? t('lightbox.faceHideReassign')
+                  : t('lightbox.faceShowReassign')}
+              </button>
+              {showReassignList && (
+                <div className="space-y-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5">
+                  <input
+                    id="face-reassign-search"
+                    name="faceReassignSearch"
+                    value={reassignSearch}
+                    onChange={(e) => setReassignSearch(e.target.value)}
+                    placeholder={t('lightbox.faceReassignPlaceholder')}
+                    className="h-6 w-full rounded bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-primary)] outline-none"
+                  />
+                  <div className="max-h-32 overflow-y-auto overscroll-contain space-y-0.5">
+                    {reassignCandidates.map((cand) => {
+                      const candLabel = localizePersonName(cand.name, cand.isUnnamed, t)
+                      return (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onClick={() => {
+                            void assignFaceToPerson(item.id, activeFace.id, {
+                              personId: cand.id,
+                            })
+                            setActiveFacePopoverId(null)
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                        >
+                          {cand.coverAvatarUrl ? (
+                            <img
+                              src={cand.coverAvatarUrl}
+                              alt={candLabel}
+                              className="h-5 w-5 shrink-0 rounded-full object-cover"
+                            />
+                          ) : (
+                            <span className="h-5 w-5 shrink-0 rounded-full bg-[var(--bg-surface)]" />
+                          )}
+                          <span className="truncate">{candLabel}</span>
+                        </button>
+                      )
+                    })}
+                    {reassignSearch.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void assignFaceToPerson(item.id, activeFace.id, {
+                            newName: reassignSearch.trim(),
+                          })
+                          setActiveFacePopoverId(null)
+                        }}
+                        className="w-full rounded px-1.5 py-1 text-left text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                      >
+                        {t('lightbox.faceCreateNewPerson', { name: reassignSearch.trim() })}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Navigation & Correction Actions */}
+            <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
+              {activePerson && (
+                <button
+                  type="button"
+                  onClick={() => navigateToPersonDetail(activePerson.id)}
+                  className="w-full rounded-[5px] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {t('lightbox.faceViewAllPhotos', { name: activeDisplayLabel })}
+                </button>
+              )}
+              {activePerson && backendMode === 'tauri' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void setPersonCoverFace(activePerson.id, activeFace.id)
+                    setActiveFacePopoverId(null)
+                  }}
+                  className="w-full rounded-[5px] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {t('lightbox.faceSetCover')}
+                </button>
+              )}
+              {activePerson && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void unassignFace(item.id, activeFace.id)
+                    setActiveFacePopoverId(null)
+                  }}
+                  className="flex w-full items-center justify-center gap-1 rounded-[5px] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <UserMinus className="h-3 w-3" />
+                  {t('lightbox.faceUnassign')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  void ignoreFace(item.id, activeFace.id)
+                  setActiveFacePopoverId(null)
+                }}
+                className="flex w-full items-center justify-center gap-1 rounded-[5px] py-1 text-[11px] text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer"
+              >
+                <EyeOff className="h-3 w-3" />
+                {t('lightbox.faceIgnore')}
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {contextMenu && (
         <MediaContextMenu

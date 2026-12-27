@@ -8,9 +8,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { useT } from '@/i18n'
+import { localizePersonName } from '@/i18n/localizeBackend'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
 export function RenameMergeDialog() {
+  const t = useT()
   const pending = useBicasaStore((s) => s.pendingRenameMerge)
   const persons = useBicasaStore((s) => s.persons)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
@@ -53,6 +56,8 @@ export function RenameMergeDialog() {
 
   const sourceCount = counts.get(sourcePerson.id) ?? 0
   const targetCount = counts.get(targetPerson.id) ?? 0
+  const sourceDisplayName = localizePersonName(sourcePerson.name, sourcePerson.isUnnamed, t)
+  const targetDisplayName = localizePersonName(targetPerson.name, targetPerson.isUnnamed, t)
 
   return (
     <Dialog
@@ -65,12 +70,13 @@ export function RenameMergeDialog() {
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Merge className="h-4 w-4 text-[var(--accent-text)]" />
-            <span>發現同名人物</span>
+            <span>{t('renameMerge.title')}</span>
           </DialogTitle>
           <DialogDescription>
-            已有另一位名為「{pending.proposedName}」的人物（
-            <span className="tabular-nums">{targetCount.toLocaleString()}</span>{' '}
-            張照片），是否要合併為同一位人物？
+            {t('renameMerge.desc', {
+              name: pending.proposedName,
+              count: targetCount.toLocaleString(),
+            })}
           </DialogDescription>
         </DialogHeader>
 
@@ -82,7 +88,7 @@ export function RenameMergeDialog() {
                 {sourcePerson.coverAvatarUrl ? (
                   <img
                     src={sourcePerson.coverAvatarUrl}
-                    alt={sourcePerson.name}
+                    alt={sourceDisplayName}
                     className="h-full w-full object-cover"
                   />
                 ) : (
@@ -92,10 +98,12 @@ export function RenameMergeDialog() {
                 )}
               </div>
               <div className="max-w-full truncate text-[12px] font-medium text-[var(--text-primary)]">
-                {sourcePerson.name}
+                {sourceDisplayName}
               </div>
               <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                {sourceCount.toLocaleString()} 張照片
+                {t(sourceCount === 1 ? 'people.photoCountOne' : 'people.photoCount', {
+                  count: sourceCount.toLocaleString(),
+                })}
               </div>
             </div>
 
@@ -106,7 +114,7 @@ export function RenameMergeDialog() {
                 {targetPerson.coverAvatarUrl ? (
                   <img
                     src={targetPerson.coverAvatarUrl}
-                    alt={targetPerson.name}
+                    alt={targetDisplayName}
                     className="h-full w-full object-cover"
                   />
                 ) : (
@@ -117,33 +125,35 @@ export function RenameMergeDialog() {
               </div>
               <div className="flex max-w-full items-center justify-center gap-1">
                 <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                  {targetPerson.name}
+                  {targetDisplayName}
                 </span>
                 {targetPerson.isHidden && (
                   <span className="shrink-0 rounded bg-[var(--bg-chip)] px-1 py-0.5 text-[9px] text-[var(--text-muted)]">
-                    已隱藏
+                    {t('renameMerge.hiddenBadge')}
                   </span>
                 )}
               </div>
               <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                {targetCount.toLocaleString()} 張照片
+                {t(targetCount === 1 ? 'people.photoCountOne' : 'people.photoCount', {
+                  count: targetCount.toLocaleString(),
+                })}
               </div>
             </div>
           </div>
 
           <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            合併後將把左側所有非忽略人臉歸併至「{targetPerson.name}」，並標記為手動確認以免重新分群時拆散。
+            {t('renameMerge.note', { name: targetDisplayName })}
           </p>
 
           <div className="flex flex-wrap items-center justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={clearPendingRenameMerge}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button variant="default" size="sm" onClick={keepPendingRenameDuplicate}>
-              仍保留為獨立人物
+              {t('renameMerge.keepSeparate')}
             </Button>
             <Button variant="primary" size="sm" onClick={confirmPendingRenameMerge}>
-              確認合併
+              {t('renameMerge.confirmMerge')}
             </Button>
           </div>
         </div>

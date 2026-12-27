@@ -289,3 +289,17 @@ export interface StorageOverview {
     totalBytes: number
   }
 }
+
+export interface LocaleMeta {
+  code: string
+  name: string
+  nativeName: string
+  author?: string
+  schemaVersion?: number
+}
+
+export interface CustomLocalePack {
+  meta: LocaleMeta
+  strings: Record<string, string>
+  coverage: number
+}
