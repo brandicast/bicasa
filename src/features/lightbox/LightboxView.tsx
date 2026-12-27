@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
+  Check,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  EyeOff,
   Loader2,
   Pause,
   Play,
   Puzzle,
+  ScanFace,
+  UserMinus,
   Volume2,
   VolumeX,
-  Check,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
@@ -103,7 +106,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
           />
           <div className="absolute inset-0 flex items-center justify-center p-6">
             <div className="flex max-w-sm flex-col items-center gap-3 rounded-[10px] border border-white/15 bg-[#141418]/90 px-6 py-5 text-center shadow-2xl backdrop-blur-md">
-              <span className="rounded-[4px] bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-amber-300 ring-1 ring-amber-500/30">
+              <span className="rounded-[4px] bg-[var(--warning-soft)] px-2 py-0.5 text-[11px] font-semibold tracking-wide text-[var(--warning-text)] ring-1 ring-[var(--warning-border)]">
                 {getExtensionLabel(item.ext)} · {formatFileSize(item.sizeBytes)}
               </span>
               <p className="text-[12px] leading-relaxed text-white/85">
@@ -229,7 +232,7 @@ function RealVideoPlayer({ item }: { item: MediaItem }) {
 
         {loadError && (
           <div className="flex max-w-sm flex-col items-center gap-3 px-6 py-8 text-center">
-            <AlertCircle className="h-7 w-7 text-amber-400" />
+            <AlertCircle className="h-7 w-7 text-[var(--warning-text)]" />
             <p className="text-[12px] leading-relaxed text-white/85">{loadError}</p>
             <Button
               variant="default"
@@ -413,6 +416,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const backendMode = useBicasaStore((s) => s.backendMode)
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const showFaceOverlay = useBicasaStore((s) => s.showFaceOverlay)
+  const isScanningSingleFace = useBicasaStore((s) => s.isScanningSingleFace)
   const persons = useBicasaStore((s) => s.persons)
   const plugins = useBicasaStore((s) => s.plugins)
   const editRecipes = useBicasaStore((s) => s.editRecipes)
@@ -423,9 +427,16 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const openWithExternalApp = useBicasaStore((s) => s.openWithExternalApp)
   const navigateToPersonDetail = useBicasaStore((s) => s.navigateToPersonDetail)
   const renamePerson = useBicasaStore((s) => s.renamePerson)
+  const assignFaceToPerson = useBicasaStore((s) => s.assignFaceToPerson)
+  const unassignFace = useBicasaStore((s) => s.unassignFace)
+  const ignoreFace = useBicasaStore((s) => s.ignoreFace)
+  const setPersonCoverFace = useBicasaStore((s) => s.setPersonCoverFace)
+  const scanSingleMediaFace = useBicasaStore((s) => s.scanSingleMediaFace)
 
   const [activeFacePopoverId, setActiveFacePopoverId] = useState<string | null>(null)
   const [faceNameDraft, setFaceNameDraft] = useState('')
+  const [reassignSearch, setReassignSearch] = useState('')
+  const [showReassignList, setShowReassignList] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
 
@@ -445,6 +456,8 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     setZoom(1)
     setPan({ x: 0, y: 0 })
     setActiveFacePopoverId(null)
+    setShowReassignList(false)
+    setReassignSearch('')
     setIsDragging(false)
     dragStartRef.current = null
   }, [lightboxMediaId, setZoom, setPan])
@@ -604,7 +617,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
         {/* Stage Content */}
         {isBlockedByMissingPlugin && decoderPlugin ? (
           <div className="mx-6 flex max-w-md flex-col items-center rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-7 text-center shadow-2xl">
-            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-[10px] bg-amber-500/12 text-amber-400 ring-1 ring-amber-500/25">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--warning-soft)] text-[var(--warning-text)] ring-1 ring-[var(--warning-border)]">
               <Puzzle className="h-6 w-6" />
             </div>
             <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
@@ -660,9 +673,13 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                       ? persons.find((p) => p.id === face.personId)
                       : undefined
                     const isOpen = activeFacePopoverId === face.id
-                    const label = person
-                      ? person.name
-                      : `未分類人臉 · ${Math.round(face.confidence * 100)}%`
+                    const displayLabel = person?.name ?? face.personName ?? '未分類人臉'
+                    const confPercent = Math.round(face.confidence * 100)
+                    const reassignCandidates = persons.filter((p) => {
+                      if (p.id === face.personId) return false
+                      const q = reassignSearch.trim().toLowerCase()
+                      return !q || p.name.toLowerCase().includes(q)
+                    })
                     return (
                       <div
                         key={face.id}
@@ -680,9 +697,14 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                             e.stopPropagation()
                             if (isOpen) {
                               setActiveFacePopoverId(null)
+                              setShowReassignList(false)
                             } else {
                               setActiveFacePopoverId(face.id)
-                              setFaceNameDraft(person && !person.isUnnamed ? person.name : '')
+                              setShowReassignList(false)
+                              setReassignSearch('')
+                              setFaceNameDraft(
+                                person && !person.isUnnamed ? person.name : '',
+                              )
                             }
                           }}
                           className={cn(
@@ -691,22 +713,49 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                               ? 'border-[var(--accent)] bg-[var(--accent)]/10 shadow-[0_0_0_1px_rgba(59,130,246,0.6)]'
                               : 'border-white/55 bg-transparent hover:border-[var(--accent)] hover:bg-[var(--accent)]/10',
                           )}
-                          aria-label={label}
+                          title={`${displayLabel}（信心度 ${confPercent}%）`}
+                          aria-label={displayLabel}
                         >
                           <span className="absolute -bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-[4px] border border-white/15 bg-[#141418]/90 px-1.5 py-0.5 text-[11px] font-medium text-white shadow-md backdrop-blur-md">
-                            {label}
+                            {displayLabel}
                           </span>
                         </button>
 
-                        {isOpen && person && (
+                        {isOpen && (
                           <div
                             onClick={(e) => e.stopPropagation()}
-                            className="absolute left-1/2 top-[calc(100%+28px)] z-30 w-48 -translate-x-1/2 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-2.5 shadow-2xl backdrop-blur-md"
+                            className="absolute left-1/2 top-[calc(100%+28px)] z-30 w-60 -translate-x-1/2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-3 shadow-2xl backdrop-blur-md space-y-2"
                           >
+                            {/* Header with thumbnail + confidence */}
+                            <div className="flex items-center gap-2">
+                              {(face.thumbUrl ?? person?.coverAvatarUrl) && (
+                                <img
+                                  src={face.thumbUrl ?? person?.coverAvatarUrl}
+                                  alt={displayLabel}
+                                  className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
+                                />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                                  {displayLabel}
+                                </div>
+                                <div className="tabular-nums text-[10px] text-[var(--text-muted)]">
+                                  信心度 {confPercent}%{face.isManual ? ' · 手動標記' : ''}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Inline rename or create new person */}
                             <form
                               onSubmit={(e) => {
                                 e.preventDefault()
-                                renamePerson(person.id, faceNameDraft)
+                                if (person) {
+                                  renamePerson(person.id, faceNameDraft)
+                                } else if (faceNameDraft.trim()) {
+                                  void assignFaceToPerson(item.id, face.id, {
+                                    newName: faceNameDraft.trim(),
+                                  })
+                                }
                                 setActiveFacePopoverId(null)
                               }}
                               className="flex items-center gap-1"
@@ -717,49 +766,128 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                                 autoFocus
                                 value={faceNameDraft}
                                 onChange={(e) => setFaceNameDraft(e.target.value)}
-                                placeholder="輸入姓名…"
+                                placeholder={person ? '修改姓名…' : '輸入新姓名建立人物…'}
                                 className="h-7 min-w-0 flex-1 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] focus:ring-[var(--accent)] outline-none"
                               />
                               <button
                                 type="submit"
                                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
-                                title="儲存姓名"
+                                title={person ? '儲存姓名' : '建立並指派'}
                               >
                                 <Check className="h-3.5 w-3.5" />
                               </button>
                             </form>
-                            <button
-                              type="button"
-                              onClick={() => navigateToPersonDetail(person.id)}
-                              className="mt-2 w-full rounded-[5px] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                            >
-                              查看「{person.name}」所有照片
-                            </button>
-                          </div>
-                        )}
 
-                        {isOpen && !person && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="absolute left-1/2 top-[calc(100%+28px)] z-30 flex w-48 -translate-x-1/2 items-center gap-2.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-2.5 shadow-2xl backdrop-blur-md"
-                          >
-                            {face.thumbUrl && (
-                              <img
-                                src={face.thumbUrl}
-                                alt="未分類人臉"
-                                className="h-10 w-10 shrink-0 rounded-full object-cover ring-1 ring-white/15"
-                              />
-                            )}
-                            <div className="min-w-0">
-                              <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                                未分類人臉
-                              </div>
-                              <div className="tabular-nums text-[10px] text-[var(--text-muted)]">
-                                信心值 {Math.round(face.confidence * 100)}%
-                              </div>
-                              <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-                                自動分群與命名將於 Phase 3B 開放
-                              </div>
+                            {/* Reassign to existing person picker */}
+                            <div className="space-y-1">
+                              <button
+                                type="button"
+                                onClick={() => setShowReassignList((v) => !v)}
+                                className="w-full rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                {showReassignList ? '收合人物清單' : '改派給其他既有人物…'}
+                              </button>
+                              {showReassignList && (
+                                <div className="space-y-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5">
+                                  <input
+                                    id="face-reassign-search"
+                                    name="faceReassignSearch"
+                                    value={reassignSearch}
+                                    onChange={(e) => setReassignSearch(e.target.value)}
+                                    placeholder="篩選人物或輸入新名字…"
+                                    className="h-6 w-full rounded bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-primary)] outline-none"
+                                  />
+                                  <div className="max-h-32 overflow-y-auto space-y-0.5">
+                                    {reassignCandidates.map((cand) => (
+                                      <button
+                                        key={cand.id}
+                                        type="button"
+                                        onClick={() => {
+                                          void assignFaceToPerson(item.id, face.id, {
+                                            personId: cand.id,
+                                          })
+                                          setActiveFacePopoverId(null)
+                                        }}
+                                        className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                                      >
+                                        {cand.coverAvatarUrl ? (
+                                          <img
+                                            src={cand.coverAvatarUrl}
+                                            alt={cand.name}
+                                            className="h-5 w-5 shrink-0 rounded-full object-cover"
+                                          />
+                                        ) : (
+                                          <span className="h-5 w-5 shrink-0 rounded-full bg-[var(--bg-surface)]" />
+                                        )}
+                                        <span className="truncate">{cand.name}</span>
+                                      </button>
+                                    ))}
+                                    {reassignSearch.trim() && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void assignFaceToPerson(item.id, face.id, {
+                                            newName: reassignSearch.trim(),
+                                          })
+                                          setActiveFacePopoverId(null)
+                                        }}
+                                        className="w-full rounded px-1.5 py-1 text-left text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                                      >
+                                        + 建立新人物「{reassignSearch.trim()}」
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Navigation & Correction Actions */}
+                            <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
+                              {person && (
+                                <button
+                                  type="button"
+                                  onClick={() => navigateToPersonDetail(person.id)}
+                                  className="w-full rounded-[5px] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  查看「{person.name}」所有照片
+                                </button>
+                              )}
+                              {person && backendMode === 'tauri' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void setPersonCoverFace(person.id, face.id)
+                                    setActiveFacePopoverId(null)
+                                  }}
+                                  className="w-full rounded-[5px] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  設為此人封面頭像
+                                </button>
+                              )}
+                              {person && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void unassignFace(item.id, face.id)
+                                    setActiveFacePopoverId(null)
+                                  }}
+                                  className="flex w-full items-center justify-center gap-1 rounded-[5px] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  <UserMinus className="h-3 w-3" />
+                                  不是這個人（移出群組）
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void ignoreFace(item.id, face.id)
+                                  setActiveFacePopoverId(null)
+                                }}
+                                className="flex w-full items-center justify-center gap-1 rounded-[5px] py-1 text-[11px] text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                              >
+                                <EyeOff className="h-3 w-3" />
+                                忽略誤偵測
+                              </button>
                             </div>
                           </div>
                         )}
@@ -769,6 +897,30 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                 </div>
               )}
             </div>
+
+            {/* Subtle corner scan trigger when Face Overlay is ON and current photo has not been scanned yet */}
+            {showFaceOverlay &&
+              backendMode === 'tauri' &&
+              !isEdited &&
+              item.faces.length === 0 &&
+              (item.faceScanStatus === 0 || item.faceScanStatus === 3 || item.faceScanStatus === undefined) && (
+                <button
+                  type="button"
+                  disabled={isScanningSingleFace}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void scanSingleMediaFace(item.id)
+                  }}
+                  className="absolute right-6 top-4 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#141418]/80 px-3 py-1.5 text-[11px] font-medium text-white shadow-lg backdrop-blur-md hover:bg-[#141418]/95 cursor-pointer"
+                >
+                  {isScanningSingleFace ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  ) : (
+                    <ScanFace className="h-3.5 w-3.5" />
+                  )}
+                  <span>{isScanningSingleFace ? '偵測中…' : '偵測此照片人臉'}</span>
+                </button>
+              )}
           </div>
         )}
       </div>

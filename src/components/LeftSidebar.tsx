@@ -567,7 +567,7 @@ export function LeftSidebar() {
                 <Heart
                   className={cn(
                     'h-4 w-4 shrink-0',
-                    activeView === 'favorites' ? 'text-rose-400' : 'text-[var(--text-muted)]',
+                    activeView === 'favorites' ? 'text-[var(--danger)]' : 'text-[var(--text-muted)]',
                   )}
                 />
                 <span className="flex-1 text-left">收藏</span>

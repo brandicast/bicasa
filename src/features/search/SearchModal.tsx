@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Image as ImageIcon, Search, Sparkles, User, Video } from 'lucide-react'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
-import { backend, mapMediaToUi } from '@/lib/backend'
+import { backend, mapMediaToUi, mapPersonToUi } from '@/lib/backend'
 import { cn, formatShortDate } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
@@ -30,49 +30,98 @@ export function SearchModal() {
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState<SearchScope>('all')
   const [activeIndex, setActiveIndex] = useState(0)
-  const [remoteHits, setRemoteHits] = useState<SearchHit[] | null>(null)
+  const [remoteMediaHits, setRemoteMediaHits] = useState<SearchHit[] | null>(null)
+  const [remotePersonHits, setRemotePersonHits] = useState<SearchHit[] | null>(null)
 
   useEffect(() => {
     if (open) {
       setQuery('')
       setActiveIndex(0)
-      setRemoteHits(null)
+      setRemoteMediaHits(null)
+      setRemotePersonHits(null)
     }
   }, [open])
 
-  // Real SQLite FTS5 search in Tauri mode
+  // Real SQLite FTS5 & real person search in Tauri mode
   useEffect(() => {
-    if (!open || backendMode !== 'tauri' || scope === 'people') {
-      setRemoteHits(null)
+    if (!open || backendMode !== 'tauri') {
+      setRemoteMediaHits(null)
+      setRemotePersonHits(null)
       return
     }
+    let cancelled = false
     const q = query.trim()
     const timer = window.setTimeout(() => {
-      void backend
-        .searchMedia(q, 40)
-        .then((rows) => {
-          const mapped = rows.map((r) => {
-            const { item } = mapMediaToUi(r)
-            return {
-              id: `media-${item.id}`,
-              kind: 'media' as const,
-              title: item.filename,
-              subtitle: `${item.exif?.camera ?? item.ext.toUpperCase()} · ${formatShortDate(item.takenAt)}`,
-              thumbUrl: item.thumbUrl,
-              isVideo: item.mediaType === 'video',
-              mediaId: item.id,
-            }
+      if (scope === 'all' || scope === 'people') {
+        void backend
+          .searchPersons(q, q ? 12 : 6)
+          .then((rows) => {
+            if (cancelled) return
+            const mapped = rows.map((r) => {
+              const p = mapPersonToUi(r)
+              return {
+                id: `person-${p.id}`,
+                kind: 'person' as const,
+                title: p.name,
+                subtitle: `人物相簿 · ${p.photoCount ?? 0} 張照片`,
+                thumbUrl: p.coverAvatarUrl,
+                personId: p.id,
+              }
+            })
+            setRemotePersonHits(mapped)
           })
-          setRemoteHits(mapped)
-        })
-        .catch(() => setRemoteHits([]))
+          .catch(() => {
+            if (!cancelled) setRemotePersonHits([])
+          })
+      } else {
+        setRemotePersonHits([])
+      }
+
+      if (scope === 'all' || scope === 'keyword') {
+        void backend
+          .searchMedia(q, 40)
+          .then((rows) => {
+            if (cancelled) return
+            const mapped = rows.map((r) => {
+              const { item } = mapMediaToUi(r)
+              return {
+                id: `media-${item.id}`,
+                kind: 'media' as const,
+                title: item.filename,
+                subtitle: `${item.exif?.camera ?? item.ext.toUpperCase()} · ${formatShortDate(item.takenAt)}`,
+                thumbUrl: item.thumbUrl,
+                isVideo: item.mediaType === 'video',
+                mediaId: item.id,
+              }
+            })
+            setRemoteMediaHits(mapped)
+          })
+          .catch(() => {
+            if (!cancelled) setRemoteMediaHits([])
+          })
+      } else {
+        setRemoteMediaHits([])
+      }
     }, q ? 120 : 0)
-    return () => window.clearTimeout(timer)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [open, backendMode, query, scope])
 
   const hits = useMemo<SearchHit[]>(() => {
     const q = query.trim().toLowerCase()
     const results: SearchHit[] = []
+
+    if (backendMode === 'tauri') {
+      if ((scope === 'all' || scope === 'people') && remotePersonHits) {
+        results.push(...remotePersonHits)
+      }
+      if ((scope === 'all' || scope === 'keyword') && remoteMediaHits) {
+        results.push(...remoteMediaHits)
+      }
+      return results
+    }
 
     if (scope === 'all' || scope === 'people') {
       const matchedPersons = persons.filter(
@@ -83,15 +132,11 @@ export function SearchModal() {
           id: `person-${p.id}`,
           kind: 'person',
           title: p.name,
-          subtitle: '人物相簿 · Faces-book',
+          subtitle: '人物相簿',
           thumbUrl: p.coverAvatarUrl,
           personId: p.id,
         })
       }
-    }
-
-    if (backendMode === 'tauri' && remoteHits !== null && (scope === 'all' || scope === 'keyword')) {
-      return [...results, ...remoteHits]
     }
 
     if (scope === 'all' || scope === 'keyword') {
@@ -123,7 +168,7 @@ export function SearchModal() {
     }
 
     return results
-  }, [backendMode, remoteHits, query, scope, mediaItems, persons])
+  }, [backendMode, remoteMediaHits, remotePersonHits, query, scope, mediaItems, persons])
 
   useEffect(() => {
     setActiveIndex(0)

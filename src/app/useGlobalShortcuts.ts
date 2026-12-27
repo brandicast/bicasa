@@ -38,8 +38,16 @@ export function useGlobalShortcuts({
 
       // Escape cascades cleanly
       if (e.key === 'Escape') {
+        if (s.pendingRenameMerge) {
+          s.clearPendingRenameMerge()
+          return
+        }
         if (s.searchOpen) {
           s.setSearchOpen(false)
+          return
+        }
+        if (s.batchExportOpen) {
+          s.closeBatchExport()
           return
         }
         if (s.settingsOpen) {
@@ -54,11 +62,15 @@ export function useGlobalShortcuts({
           s.closeLightbox()
           return
         }
+        if (s.activeView === 'person-detail' || s.activeView === 'people-filter') {
+          s.navigateToPeople()
+          return
+        }
         return
       }
 
       // If modal is open, ignore background shortcuts
-      if (s.searchOpen || s.settingsOpen) return
+      if (s.searchOpen || s.settingsOpen || s.batchExportOpen || s.pendingRenameMerge) return
 
       const key = e.key.toLowerCase()
 

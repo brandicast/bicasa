@@ -413,7 +413,6 @@ pub fn embedding_to_le_bytes(vec: &[f32]) -> Vec<u8> {
     out
 }
 
-#[allow(dead_code)]
 pub fn embedding_from_le_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if bytes.len() % 4 != 0 {
         return Err(format!("無效的特徵向量 BLOB 長度：{}", bytes.len()));

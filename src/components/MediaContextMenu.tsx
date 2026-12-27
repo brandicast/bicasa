@@ -136,7 +136,7 @@ export function MediaContextMenu({
         <Heart
           className={cn(
             'h-3.5 w-3.5 shrink-0',
-            item.isFavorite ? 'fill-rose-400 text-rose-400' : 'text-[var(--text-secondary)]',
+            item.isFavorite ? 'fill-[var(--danger)] text-[var(--danger)]' : 'text-[var(--text-secondary)]',
           )}
         />
         <span className="flex-1">{item.isFavorite ? '取消收藏' : '加入收藏'}</span>

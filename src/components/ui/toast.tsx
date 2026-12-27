@@ -16,7 +16,7 @@ export function ToastViewport() {
           onClick={() => dismissToast(toast.id)}
           className="pointer-events-auto flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] shadow-[0_10px_30px_rgba(0,0,0,0.26)] backdrop-blur-md animate-toast-in cursor-pointer"
         >
-          {toast.tone === 'success' && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />}
+          {toast.tone === 'success' && <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success-text)]" />}
           {toast.tone === 'error' && <AlertCircle className="h-3.5 w-3.5 text-[var(--danger-text)]" />}
           {toast.tone === 'info' && <Info className="h-3.5 w-3.5 text-[var(--accent)]" />}
           <span>{toast.message}</span>

@@ -4,6 +4,8 @@ import type {
   ActiveView,
   AiModelProfile,
   AiProviderStatus,
+  BatchExportProgress,
+  ClusterStrictness,
   CropRecipe,
   FaceScanCounts,
   FaceScanProgress,
@@ -14,6 +16,7 @@ import type {
   MediaItem,
   ModelDownloadProgress,
   Person,
+  PersonFilterMode,
   PluginManifest,
   SettingsTab,
   SortOption,
@@ -27,6 +30,7 @@ import {
   isTauriRuntime,
   mapFolderToUi,
   mapMediaToUi,
+  mapPersonToUi,
   mapRootToUi,
   saveFileDialog,
   withUrlParam,
@@ -45,12 +49,19 @@ import {
 
 export const MAX_MEDIA_LOAD_LIMIT = 20000
 
+export interface PendingRenameMerge {
+  sourcePersonId: string
+  targetPersonId: string
+  proposedName: string
+}
+
 let unlistenScanProgress: (() => void) | null = null
 let unlistenSubtreeUpdated: (() => void) | null = null
 let unlistenGentleIndex: (() => void) | null = null
 let unlistenCachePruned: (() => void) | null = null
 let unlistenModelDownload: (() => void) | null = null
 let unlistenFaceScan: (() => void) | null = null
+let unlistenBatchExport: (() => void) | null = null
 let initAppSeq = 0
 let initAppInFlight: Promise<void> | null = null
 let lastGentleRefreshAt = 0
@@ -92,18 +103,30 @@ interface BicasaState {
   cacheFileCount: number
   cacheTotalBytes: number
 
-  // Phase 3A AI & Storage state
+  // Phase 3A/3B AI & Storage state
   aiStatus: AiProviderStatus | null
   aiModels: AiModelProfile[]
   modelDownload: ModelDownloadProgress | null
   faceScanProgress: FaceScanProgress | null
   faceScanCounts: FaceScanCounts | null
   storageOverview: StorageOverview | null
+  clusterStrictness: ClusterStrictness
+  isReclustering: boolean
+  isScanningSingleFace: boolean
 
   // Transient view & navigation state
   activeView: ActiveView
   activeFolderId: string
   activePersonId: string | null
+  selectedPersonIds: string[]
+  personFilterMode: PersonFilterMode
+  personFilterIds: string[]
+  personFilterTotalCount: number
+  batchExportOpen: boolean
+  batchExportTitle: string
+  batchExportMediaIds: string[]
+  batchExportProgress: BatchExportProgress | null
+  pendingRenameMerge: PendingRenameMerge | null
   expandedFolders: string[]
   lazyLoadedFolders: string[]
   refreshingFolderId: string | null
@@ -116,6 +139,7 @@ interface BicasaState {
   inspectorWasOpenBeforeCrop: boolean
   showFaceOverlay: boolean
   savedGridScrollOffset: number
+  savedPeopleScrollOffset: number
   aiScanPaused: boolean
   aiScanProgress: number
   showHiddenPersons: boolean
@@ -143,6 +167,11 @@ interface BicasaState {
   refreshAiState: () => Promise<void>
   refreshStorageOverview: () => Promise<void>
   loadFacesForMedia: (mediaId: string) => Promise<void>
+  scanSingleMediaFace: (mediaId: string, silentIfNoFaces?: boolean) => Promise<boolean>
+  refreshPersons: () => Promise<void>
+  ensurePersonsClustered: () => Promise<void>
+  setClusterStrictness: (strictness: ClusterStrictness) => Promise<void>
+  reclusterFaces: (strictness?: ClusterStrictness) => Promise<void>
   updateAiSettings: (params: {
     hardwareMode: HardwareMode
     cpuThreadLimit: number
@@ -181,6 +210,13 @@ interface BicasaState {
   navigateToPeople: () => void
   navigateToFolder: (folderId: string) => void
   navigateToPersonDetail: (personId: string) => void
+  navigateToPeopleFilter: (personIds: string[], mode: PersonFilterMode) => void
+  toggleSelectPersonId: (personId: string) => void
+  clearSelectedPersonIds: () => void
+  setPersonFilterMode: (mode: PersonFilterMode) => void
+  openBatchExport: (title: string, mediaIds: string[]) => void
+  closeBatchExport: () => void
+  cancelBatchExport: () => Promise<void>
   toggleFolderExpanded: (folderId: string) => void
   refreshFolder: (folderId: string) => void
   startIndexRoot: (rootId: string) => void
@@ -200,6 +236,7 @@ interface BicasaState {
   exitCropMode: () => void
   toggleFaceOverlay: () => void
   setSavedGridScrollOffset: (offset: number) => void
+  setSavedPeopleScrollOffset: (offset: number) => void
 
   // Media mutations
   toggleFavorite: (mediaId: string) => void
@@ -207,15 +244,25 @@ interface BicasaState {
   resetCropRecipe: (mediaId: string) => Promise<void>
 
   // People mutations
-  renamePerson: (personId: string, newName: string) => void
+  renamePerson: (
+    personId: string,
+    newName: string,
+    options?: { allowDuplicate?: boolean },
+  ) => void
+  clearPendingRenameMerge: () => void
+  confirmPendingRenameMerge: () => void
+  keepPendingRenameDuplicate: () => void
   mergePersons: (sourceId: string, targetId: string) => void
   toggleHidePerson: (personId: string) => void
   setShowHiddenPersons: (show: boolean) => void
+  setPersonCoverFace: (personId: string, faceId: string) => Promise<void>
   assignFaceToPerson: (
     mediaId: string,
     faceId: string,
     targetPersonIdOrName: { personId?: string; newName?: string },
-  ) => void
+  ) => Promise<void>
+  unassignFace: (mediaId: string, faceId: string) => Promise<void>
+  ignoreFace: (mediaId: string, faceId: string) => Promise<void>
 
   // Plugins & settings
   togglePlugin: (pluginId: string) => void
@@ -322,6 +369,8 @@ export function getVisibleMediaItems(state: {
   activeView: ActiveView
   activeFolderId: string
   activePersonId: string | null
+  personFilterIds?: string[]
+  personFilterMode?: PersonFilterMode
   sortBy: SortOption
 }): MediaItem[] {
   let list = state.mediaItems
@@ -335,6 +384,19 @@ export function getVisibleMediaItems(state: {
       list = list.filter((m) => ids.has(m.folderId))
     } else if (state.activeView === 'person-detail' && state.activePersonId) {
       list = list.filter((m) => m.faces.some((f) => f.personId === state.activePersonId))
+    } else if (
+      state.activeView === 'people-filter' &&
+      state.personFilterIds &&
+      state.personFilterIds.length > 0
+    ) {
+      const req = state.personFilterIds
+      const mode = state.personFilterMode ?? 'and'
+      list = list.filter((m) => {
+        const present = new Set(m.faces.map((f) => f.personId).filter(Boolean))
+        return mode === 'and'
+          ? req.every((pid) => present.has(pid))
+          : req.some((pid) => present.has(pid))
+      })
     }
   }
 
@@ -383,10 +445,22 @@ export const useBicasaStore = create<BicasaState>()(
       faceScanProgress: null,
       faceScanCounts: null,
       storageOverview: null,
+      clusterStrictness: 'balanced',
+      isReclustering: false,
+      isScanningSingleFace: false,
 
       activeView: 'all',
       activeFolderId: START_IN_TAURI ? '' : 'folder-root',
       activePersonId: null,
+      selectedPersonIds: [],
+      personFilterMode: 'and',
+      personFilterIds: [],
+      personFilterTotalCount: 0,
+      batchExportOpen: false,
+      batchExportTitle: '',
+      batchExportMediaIds: [],
+      batchExportProgress: null,
+      pendingRenameMerge: null,
       expandedFolders: START_IN_TAURI ? [] : ['folder-root', 'folder-2026'],
       lazyLoadedFolders: START_IN_TAURI ? [] : ['folder-root', 'folder-2026'],
       refreshingFolderId: null,
@@ -399,8 +473,9 @@ export const useBicasaStore = create<BicasaState>()(
       lightboxMediaId: null,
       isCropMode: false,
       inspectorWasOpenBeforeCrop: false,
-      showFaceOverlay: true,
+      showFaceOverlay: false,
       savedGridScrollOffset: 0,
+      savedPeopleScrollOffset: 0,
       aiScanPaused: false,
       aiScanProgress: 74,
       showHiddenPersons: false,
@@ -474,6 +549,33 @@ export const useBicasaStore = create<BicasaState>()(
               () => unlistenModelDownload,
               (fn) => {
                 unlistenModelDownload = fn
+              },
+            )
+            await registerListener(
+              backend.onBatchExportProgress((payload) => {
+                set({ batchExportProgress: payload })
+                if (payload.done) {
+                  if (payload.cancelled) {
+                    get().pushToast(
+                      `已取消批次匯出（已複製 ${payload.exported} 張、略過 ${payload.skipped} 張）`,
+                      'info',
+                    )
+                  } else if (payload.failed > 0) {
+                    get().pushToast(
+                      `批次匯出完成：成功 ${payload.exported}、略過 ${payload.skipped}、失敗 ${payload.failed}`,
+                      'error',
+                    )
+                  } else {
+                    get().pushToast(
+                      `批次匯出完成：成功 ${payload.exported} 張${payload.skipped > 0 ? `（略過 ${payload.skipped} 張已存在檔）` : ''}`,
+                      'success',
+                    )
+                  }
+                }
+              }),
+              () => unlistenBatchExport,
+              (fn) => {
+                unlistenBatchExport = fn
               },
             )
             await registerListener(
@@ -654,6 +756,7 @@ export const useBicasaStore = create<BicasaState>()(
               get().refreshFolderCounts(),
               get().refreshAiState(),
               get().refreshStorageOverview(),
+              get().ensurePersonsClustered(),
             ])
           } catch (err) {
             get().pushToast(`初始化本機圖庫失敗：${String(err)}`, 'error')
@@ -672,26 +775,51 @@ export const useBicasaStore = create<BicasaState>()(
       reloadMediaForCurrentView: async () => {
         const state = get()
         if (state.backendMode !== 'tauri') return
-        if (state.activeView === 'people' || state.activeView === 'person-detail') return
+        if (state.activeView === 'people') return
 
         const seq = ++mediaLoadSeq
         set({ isLoadingMedia: true })
         try {
-          const scope =
-            state.activeView === 'favorites'
-              ? 'favorites'
-              : state.activeView === 'folder' && state.activeFolderId
-                ? 'folder'
-                : 'all'
-          const folderIdNum =
-            scope === 'folder' ? Number(state.activeFolderId) : undefined
-          const rawList = await backend.getMediaList({
-            scope,
-            folderId: folderIdNum ?? null,
-            includeSubfolders: scope === 'folder',
-            sortBy: state.sortBy,
-            limit: state.mediaLoadLimit,
-          })
+          let rawList
+          let totalOverride: number | null = null
+          if (state.activeView === 'person-detail' && state.activePersonId) {
+            const pidNum = Number(state.activePersonId)
+            const res = await backend.queryMediaByPersons({
+              personIds: [pidNum],
+              mode: 'or',
+              sortBy: state.sortBy,
+              limit: state.mediaLoadLimit,
+              offset: 0,
+            })
+            rawList = res.items
+            totalOverride = res.totalCount
+          } else if (state.activeView === 'people-filter' && state.personFilterIds.length > 0) {
+            const res = await backend.queryMediaByPersons({
+              personIds: state.personFilterIds.map(Number).filter((n) => !Number.isNaN(n)),
+              mode: state.personFilterMode,
+              sortBy: state.sortBy,
+              limit: state.mediaLoadLimit,
+              offset: 0,
+            })
+            rawList = res.items
+            totalOverride = res.totalCount
+          } else {
+            const scope =
+              state.activeView === 'favorites'
+                ? 'favorites'
+                : state.activeView === 'folder' && state.activeFolderId
+                  ? 'folder'
+                  : 'all'
+            const folderIdNum =
+              scope === 'folder' ? Number(state.activeFolderId) : undefined
+            rawList = await backend.getMediaList({
+              scope,
+              folderId: folderIdNum ?? null,
+              includeSubfolders: scope === 'folder',
+              sortBy: state.sortBy,
+              limit: state.mediaLoadLimit,
+            })
+          }
 
           // Discard stale responses when user switched folders/views before this call settled
           if (seq !== mediaLoadSeq) return
@@ -716,6 +844,8 @@ export const useBicasaStore = create<BicasaState>()(
           set({
             mediaItems: sortedItems,
             editRecipes: nextRecipes,
+            personFilterTotalCount:
+              totalOverride !== null ? totalOverride : latest.personFilterTotalCount,
             selectedMediaId: keepSelection
               ? latest.selectedMediaId
               : sortedItems[0]?.id ?? null,
@@ -790,15 +920,17 @@ export const useBicasaStore = create<BicasaState>()(
       refreshAiState: async () => {
         if (get().backendMode !== 'tauri') return
         try {
-          const [status, models, counts] = await Promise.all([
+          const [status, models, counts, strictness] = await Promise.all([
             backend.getAiRuntimeStatus(),
             backend.getAiModels(),
             backend.getFaceScanStatus(),
+            backend.getClusterStrictness(),
           ])
           set({
             aiStatus: status,
             aiModels: models,
             faceScanCounts: counts,
+            clusterStrictness: strictness,
             hardwareMode: status.configuredMode,
             cpuThreadLimit: status.cpuThreadLimit,
             pauseAiOnBrowse: status.pauseOnBrowse,
@@ -835,10 +967,13 @@ export const useBicasaStore = create<BicasaState>()(
           const mapped = rawFaces.map((f) => ({
             id: String(f.id),
             personId: f.personId != null ? String(f.personId) : null,
+            personName: f.personName,
+            personIsUnnamed: f.personIsUnnamed,
             bbox: f.bbox,
             confidence: f.confidence,
             thumbUrl: f.thumbPath ? bicasaFaceUrl(f.id) : undefined,
             modelProfile: f.modelProfile,
+            isManual: f.isManual,
           }))
           set((s) => ({
             mediaItems: s.mediaItems.map((m) =>
@@ -847,6 +982,139 @@ export const useBicasaStore = create<BicasaState>()(
           }))
         } catch {
           // ignore transient face load error
+        }
+      },
+
+      scanSingleMediaFace: async (mediaId, silentIfNoFaces = false) => {
+        if (get().backendMode !== 'tauri') return false
+        const idNum = Number(mediaId)
+        if (Number.isNaN(idNum)) return false
+        if (get().isScanningSingleFace) return false
+        set({ isScanningSingleFace: true })
+        try {
+          const res = await backend.scanSingleMediaFace(idNum)
+          const mapped = res.faces.map((f) => ({
+            id: String(f.id),
+            personId: f.personId != null ? String(f.personId) : null,
+            personName: f.personName,
+            personIsUnnamed: f.personIsUnnamed,
+            bbox: f.bbox,
+            confidence: f.confidence,
+            thumbUrl: f.thumbPath ? bicasaFaceUrl(f.id) : undefined,
+            modelProfile: f.modelProfile,
+            isManual: f.isManual,
+          }))
+          set((s) => ({
+            mediaItems: s.mediaItems.map((m) =>
+              m.id === mediaId
+                ? {
+                    ...m,
+                    faceScanStatus: res.faceScanStatus as 0 | 1 | 2 | 3,
+                    faces: mapped,
+                  }
+                : m,
+            ),
+          }))
+          if (res.newlyScanned) {
+            if (res.faces.length === 0 && !silentIfNoFaces) {
+              get().pushToast('此照片未偵測到人臉', 'info')
+            } else if (res.faces.length > 0) {
+              get().pushToast(`已偵測到 ${res.faces.length} 張人臉`, 'success')
+              void get().refreshPersons()
+            }
+          }
+          return true
+        } catch (err) {
+          const msg = String(err)
+          get().pushToast(msg, 'error')
+          if (msg.includes('尚未安裝作用中') || msg.includes('下載模型')) {
+            get().openSettings('ai')
+          }
+          return false
+        } finally {
+          set({ isScanningSingleFace: false })
+        }
+      },
+
+      refreshPersons: async () => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const raw = await backend.listPersons(true)
+          set({ persons: raw.map(mapPersonToUi) })
+        } catch {
+          // ignore transient error
+        }
+      },
+
+      ensurePersonsClustered: async () => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const [rawPersons, counts] = await Promise.all([
+            backend.listPersons(true),
+            backend.getFaceScanStatus(),
+          ])
+          if (counts.totalFaces > 0 && rawPersons.length === 0) {
+            await backend.clusterUnassignedFaces()
+            const clustered = await backend.listPersons(true)
+            set({ persons: clustered.map(mapPersonToUi), faceScanCounts: counts })
+          } else {
+            // Also catch up silently if there are any unassigned Phase 3A faces
+            if (counts.totalFaces > 0) {
+              const totalInPersons = rawPersons.reduce((acc, p) => acc + p.faceCount, 0)
+              if (totalInPersons < counts.totalFaces) {
+                await backend.clusterUnassignedFaces()
+                const updated = await backend.listPersons(true)
+                set({ persons: updated.map(mapPersonToUi), faceScanCounts: counts })
+                return
+              }
+            }
+            set({ persons: rawPersons.map(mapPersonToUi), faceScanCounts: counts })
+          }
+        } catch {
+          // ignore transient error
+        }
+      },
+
+      setClusterStrictness: async (strictness) => {
+        set({ clusterStrictness: strictness })
+        if (get().backendMode !== 'tauri') {
+          get().pushToast(`已更新分群嚴謹度為「${strictness}」（模擬）`, 'info')
+          return
+        }
+        try {
+          const saved = await backend.setClusterStrictness(strictness)
+          set({ clusterStrictness: saved })
+        } catch (err) {
+          get().pushToast(`更新分群嚴謹度失敗：${String(err)}`, 'error')
+        }
+      },
+
+      reclusterFaces: async (strictness) => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast('模擬模式不支援重新分群', 'info')
+          return
+        }
+        const target = strictness ?? get().clusterStrictness
+        set({ isReclustering: true })
+        try {
+          const stats = await backend.reclusterFaces(target)
+          set({ clusterStrictness: stats.strictness })
+          await get().refreshPersons()
+          const activeId = get().lightboxMediaId ?? get().selectedMediaId
+          if (activeId) {
+            void get().loadFacesForMedia(activeId)
+          }
+          if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
+            void get().reloadMediaForCurrentView()
+          }
+          get().pushToast(
+            `重新分群完成：${stats.totalFaces} 張人臉歸為 ${stats.personCount} 位人物（${stats.elapsedMs} ms）`,
+            'success',
+          )
+        } catch (err) {
+          get().pushToast(`重新分群失敗：${String(err)}`, 'error')
+        } finally {
+          set({ isReclustering: false })
         }
       },
 
@@ -1199,7 +1467,72 @@ export const useBicasaStore = create<BicasaState>()(
           userSelectedInView: false,
           selectedMediaId: null,
           selectedPhotoFolderTrail: [],
+          mediaLoadLimit: 5000,
         })
+        if (get().backendMode === 'tauri') {
+          void get().reloadMediaForCurrentView()
+        }
+      },
+      navigateToPeopleFilter: (personIds, mode) => {
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        mediaLoadSeq += 1
+        const uniq = Array.from(new Set(personIds))
+        if (uniq.length === 0) return
+        if (uniq.length === 1) {
+          get().navigateToPersonDetail(uniq[0])
+          return
+        }
+        set({
+          activeView: 'people-filter',
+          personFilterIds: uniq,
+          personFilterMode: mode,
+          selectedPersonIds: uniq,
+          lightboxMediaId: null,
+          isCropMode: false,
+          savedGridScrollOffset: 0,
+          userSelectedInView: false,
+          selectedMediaId: null,
+          selectedPhotoFolderTrail: [],
+          mediaLoadLimit: 5000,
+        })
+        if (get().backendMode === 'tauri') {
+          void get().reloadMediaForCurrentView()
+        }
+      },
+      toggleSelectPersonId: (personId) =>
+        set((s) => {
+          const exists = s.selectedPersonIds.includes(personId)
+          return {
+            selectedPersonIds: exists
+              ? s.selectedPersonIds.filter((id) => id !== personId)
+              : [...s.selectedPersonIds, personId],
+          }
+        }),
+      clearSelectedPersonIds: () => set({ selectedPersonIds: [] }),
+      setPersonFilterMode: (mode) => {
+        set({ personFilterMode: mode })
+        if (get().activeView === 'people-filter' && get().backendMode === 'tauri') {
+          void get().reloadMediaForCurrentView()
+        }
+      },
+      openBatchExport: (title, mediaIds) => {
+        set({
+          batchExportOpen: true,
+          batchExportTitle: title,
+          batchExportMediaIds: mediaIds,
+          batchExportProgress: get().batchExportProgress?.running
+            ? get().batchExportProgress
+            : null,
+        })
+      },
+      closeBatchExport: () => {
+        if (get().batchExportProgress?.running) return
+        set({ batchExportOpen: false })
+      },
+      cancelBatchExport: async () => {
+        if (get().backendMode !== 'tauri') return
+        await backend.cancelBatchExport().catch(() => {})
       },
       toggleFolderExpanded: (folderId) => {
         const { expandedFolders, lazyLoadedFolders, backendMode } = get()
@@ -1571,8 +1904,29 @@ export const useBicasaStore = create<BicasaState>()(
           isCropMode: false,
           rightInspectorOpen: s.inspectorWasOpenBeforeCrop,
         })),
-      toggleFaceOverlay: () => set((s) => ({ showFaceOverlay: !s.showFaceOverlay })),
+      toggleFaceOverlay: () => {
+        const s = get()
+        const next = !s.showFaceOverlay
+        set({ showFaceOverlay: next })
+        if (next && s.backendMode === 'tauri' && s.lightboxMediaId && !s.isCropMode) {
+          const item = s.mediaItems.find((m) => m.id === s.lightboxMediaId)
+          if (item && item.mediaType === 'image') {
+            if (item.faceScanStatus === 0 || item.faceScanStatus === 3) {
+              const activeModel = s.aiModels.find((m) => m.active)
+              if (!activeModel) {
+                s.pushToast('尚未安裝人臉辨識模型，請前往「設定 → AI 與硬體」下載', 'info')
+                s.openSettings('ai')
+                return
+              }
+              void s.scanSingleMediaFace(item.id)
+            } else {
+              void s.loadFacesForMedia(item.id)
+            }
+          }
+        }
+      },
       setSavedGridScrollOffset: (offset) => set({ savedGridScrollOffset: offset }),
+      setSavedPeopleScrollOffset: (offset) => set({ savedPeopleScrollOffset: offset }),
 
       toggleFavorite: (mediaId) => {
         const state = get()
@@ -1687,8 +2041,54 @@ export const useBicasaStore = create<BicasaState>()(
         get().pushToast('已還原為原始照片比例', 'info')
       },
 
-      renamePerson: (personId, newName) => {
+      renamePerson: (personId, newName, options) => {
         const trimmed = newName.trim()
+        if (trimmed && !options?.allowDuplicate) {
+          const matched = get().persons.find(
+            (p) =>
+              p.id !== personId &&
+              !p.isUnnamed &&
+              p.name.trim().toLowerCase() === trimmed.toLowerCase(),
+          )
+          if (matched) {
+            set({
+              pendingRenameMerge: {
+                sourcePersonId: personId,
+                targetPersonId: matched.id,
+                proposedName: trimmed,
+              },
+            })
+            return
+          }
+        }
+        if (get().backendMode === 'tauri') {
+          const pidNum = Number(personId)
+          if (Number.isNaN(pidNum)) return
+          void backend
+            .renamePerson(pidNum, trimmed)
+            .then((updated) => {
+              const mapped = mapPersonToUi(updated)
+              set((s) => ({
+                persons: s.persons.map((p) => (p.id === personId ? mapped : p)),
+                mediaItems: s.mediaItems.map((m) => ({
+                  ...m,
+                  faces: m.faces.map((f) =>
+                    f.personId === personId
+                      ? { ...f, personName: mapped.name, personIsUnnamed: mapped.isUnnamed }
+                      : f,
+                  ),
+                })),
+              }))
+              get().pushToast(
+                mapped.isUnnamed ? '已恢復為未命名人物' : `已將人物重新命名為「${mapped.name}」`,
+                'success',
+              )
+            })
+            .catch((err) => {
+              get().pushToast(`重新命名失敗：${String(err)}`, 'error')
+            })
+          return
+        }
         if (!trimmed) return
         set((s) => ({
           persons: s.persons.map((p) =>
@@ -1697,11 +2097,56 @@ export const useBicasaStore = create<BicasaState>()(
         }))
         get().pushToast(`已將人物重新命名為「${trimmed}」`, 'success')
       },
+      clearPendingRenameMerge: () => set({ pendingRenameMerge: null }),
+      confirmPendingRenameMerge: () => {
+        const pending = get().pendingRenameMerge
+        if (!pending) return
+        set({ pendingRenameMerge: null })
+        get().mergePersons(pending.sourcePersonId, pending.targetPersonId)
+      },
+      keepPendingRenameDuplicate: () => {
+        const pending = get().pendingRenameMerge
+        if (!pending) return
+        set({ pendingRenameMerge: null })
+        get().renamePerson(pending.sourcePersonId, pending.proposedName, {
+          allowDuplicate: true,
+        })
+      },
       mergePersons: (sourceId, targetId) => {
         if (sourceId === targetId) return
         const src = get().persons.find((p) => p.id === sourceId)
         const dst = get().persons.find((p) => p.id === targetId)
         if (!src || !dst) return
+        if (get().backendMode === 'tauri') {
+          void backend
+            .mergePersons(Number(sourceId), Number(targetId))
+            .then(async () => {
+              await get().refreshPersons()
+              set((s) => ({
+                selectedPersonIds: Array.from(
+                  new Set(
+                    s.selectedPersonIds.map((id) => (id === sourceId ? targetId : id)),
+                  ),
+                ),
+                personFilterIds: Array.from(
+                  new Set(
+                    s.personFilterIds.map((id) => (id === sourceId ? targetId : id)),
+                  ),
+                ),
+                activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
+              }))
+              const activeId = get().lightboxMediaId ?? get().selectedMediaId
+              if (activeId) void get().loadFacesForMedia(activeId)
+              if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
+                await get().reloadMediaForCurrentView()
+              }
+              get().pushToast(`已將「${src.name}」合併至「${dst.name}」`, 'success')
+            })
+            .catch((err) => {
+              get().pushToast(`合併人物失敗：${String(err)}`, 'error')
+            })
+          return
+        }
         set((s) => ({
           mediaItems: s.mediaItems.map((m) => ({
             ...m,
@@ -1710,6 +2155,12 @@ export const useBicasaStore = create<BicasaState>()(
             ),
           })),
           persons: s.persons.filter((p) => p.id !== sourceId),
+          selectedPersonIds: Array.from(
+            new Set(s.selectedPersonIds.map((id) => (id === sourceId ? targetId : id))),
+          ),
+          personFilterIds: Array.from(
+            new Set(s.personFilterIds.map((id) => (id === sourceId ? targetId : id))),
+          ),
           activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
         }))
         get().pushToast(`已將「${src.name}」合併至「${dst.name}」`, 'success')
@@ -1717,19 +2168,70 @@ export const useBicasaStore = create<BicasaState>()(
       toggleHidePerson: (personId) => {
         const person = get().persons.find((p) => p.id === personId)
         if (!person) return
+        const nextHidden = !person.isHidden
         set((s) => ({
           persons: s.persons.map((p) =>
-            p.id === personId ? { ...p, isHidden: !p.isHidden } : p,
+            p.id === personId ? { ...p, isHidden: nextHidden } : p,
           ),
         }))
+        if (get().backendMode === 'tauri') {
+          void backend
+            .toggleHidePerson(Number(personId), nextHidden)
+            .then(() => {
+              get().pushToast(
+                nextHidden ? `已隱藏「${person.name}」` : `已顯示「${person.name}」`,
+                'info',
+              )
+            })
+            .catch((err) => {
+              set((s) => ({
+                persons: s.persons.map((p) =>
+                  p.id === personId ? { ...p, isHidden: person.isHidden } : p,
+                ),
+              }))
+              get().pushToast(`更新隱藏狀態失敗：${String(err)}`, 'error')
+            })
+          return
+        }
         get().pushToast(
           person.isHidden ? `已顯示「${person.name}」` : `已隱藏「${person.name}」`,
           'info',
         )
       },
       setShowHiddenPersons: (show) => set({ showHiddenPersons: show }),
-      assignFaceToPerson: (mediaId, faceId, target) => {
+      setPersonCoverFace: async (personId, faceId) => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          await backend.setPersonCoverFace(Number(personId), Number(faceId))
+          await get().refreshPersons()
+          get().pushToast('已更新人物封面頭像', 'success')
+        } catch (err) {
+          get().pushToast(`更新封面頭像失敗：${String(err)}`, 'error')
+        }
+      },
+      assignFaceToPerson: async (mediaId, faceId, target) => {
         const { personId, newName } = target
+        if (get().backendMode === 'tauri') {
+          try {
+            const resolvedId = await backend.assignFaceToPerson({
+              faceId: Number(faceId),
+              targetPersonId: personId ? Number(personId) : null,
+              newName: newName?.trim() || null,
+            })
+            await Promise.all([
+              get().refreshPersons(),
+              get().loadFacesForMedia(mediaId),
+            ])
+            const label =
+              get().persons.find((p) => p.id === String(resolvedId))?.name ??
+              newName?.trim() ??
+              '人物'
+            get().pushToast(`已將此人臉指派給「${label}」`, 'success')
+          } catch (err) {
+            get().pushToast(`指派人臉失敗：${String(err)}`, 'error')
+          }
+          return
+        }
         let resolvedPersonId = personId
         if (!resolvedPersonId && newName?.trim()) {
           const trimmed = newName.trim()
@@ -1748,7 +2250,7 @@ export const useBicasaStore = create<BicasaState>()(
                 isUnnamed: false,
                 isHidden: false,
                 coverAvatarUrl: fallbackAvatar,
-                accentTone: '#3b82f6',
+                accentTone: 'var(--accent)',
               },
             ],
           }))
@@ -1769,6 +2271,51 @@ export const useBicasaStore = create<BicasaState>()(
         }))
         const label = get().persons.find((p) => p.id === resolvedPersonId)?.name ?? '人物'
         get().pushToast(`已將此人臉指派給「${label}」`, 'success')
+      },
+      unassignFace: async (mediaId, faceId) => {
+        if (get().backendMode !== 'tauri') {
+          get().pushToast('模擬模式已示意移出群組', 'info')
+          return
+        }
+        try {
+          await backend.unassignFace(Number(faceId))
+          await Promise.all([
+            get().refreshPersons(),
+            get().loadFacesForMedia(mediaId),
+          ])
+          if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
+            void get().reloadMediaForCurrentView()
+          }
+          get().pushToast('已將此人臉移出原群組並獨立為未命名人物', 'success')
+        } catch (err) {
+          get().pushToast(`移出群組失敗：${String(err)}`, 'error')
+        }
+      },
+      ignoreFace: async (mediaId, faceId) => {
+        if (get().backendMode !== 'tauri') {
+          set((s) => ({
+            mediaItems: s.mediaItems.map((m) =>
+              m.id === mediaId
+                ? { ...m, faces: m.faces.filter((f) => f.id !== faceId) }
+                : m,
+            ),
+          }))
+          get().pushToast('已忽略此誤偵測人臉', 'info')
+          return
+        }
+        try {
+          await backend.ignoreFace(Number(faceId), true)
+          await Promise.all([
+            get().refreshPersons(),
+            get().loadFacesForMedia(mediaId),
+          ])
+          if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
+            void get().reloadMediaForCurrentView()
+          }
+          get().pushToast('已忽略此誤偵測人臉', 'info')
+        } catch (err) {
+          get().pushToast(`忽略人臉失敗：${String(err)}`, 'error')
+        }
       },
 
       togglePlugin: (pluginId) => {

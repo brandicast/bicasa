@@ -7,12 +7,13 @@ use arboard::{Clipboard, ImageData};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
-use crate::ai::{models, pipeline, runtime, worker};
+use crate::ai::{cluster, models, pipeline, runtime, worker};
 use crate::db::queries::{
     self, FaceScanCountsDto, FolderAncestorDto, FolderCountDto, FolderDto, LibraryRootDto,
-    LibraryStatsDto, MediaFaceDto, MediaItemDto,
+    LibraryStatsDto, MediaFaceDto, MediaItemDto, PersonDto, PersonFaceThumbDto,
+    PersonMediaQueryResult,
 };
-use crate::media::{scanner, thumbs};
+use crate::media::{export, scanner, thumbs};
 use crate::plugins::{self, crop, PluginManifestDto};
 use crate::state::{ensure_cache_subdirs, AppState};
 
@@ -38,7 +39,7 @@ pub fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
     RuntimeInfo {
         app_version: env!("CARGO_PKG_VERSION"),
         platform: std::env::consts::OS,
-        mode: "phase-3a-ai-faces",
+        mode: "phase-3b",
         db_path: state.db_path.to_string_lossy().to_string(),
         cache_dir: state.current_cache_dir().to_string_lossy().to_string(),
     }
@@ -781,6 +782,291 @@ pub fn get_media_faces(
 ) -> Result<Vec<MediaFaceDto>, String> {
     let conn = state.open_read_conn()?;
     queries::list_media_faces(&conn, media_id)
+}
+
+// ============================================================================
+// Phase 3B: Faces-book Clustering, Person CRUD, AND/OR Filtering & Batch Export
+// ============================================================================
+
+#[tauri::command]
+pub fn get_cluster_strictness(state: State<'_, Arc<AppState>>) -> String {
+    state.current_cluster_strictness()
+}
+
+#[tauri::command]
+pub fn set_cluster_strictness(
+    strictness: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let saved = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        cluster::set_cluster_strictness(&conn, &strictness)?
+    };
+    state.set_cluster_strictness_mem(&saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn cluster_unassigned_faces(
+    state: State<'_, Arc<AppState>>,
+) -> Result<cluster::ClusterStatsDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let strictness = st.current_cluster_strictness();
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        cluster::cluster_unassigned_faces(&conn, &strictness)
+    })
+    .await
+    .map_err(|e| format!("未分群補跑失敗：{}", e))?
+}
+
+#[tauri::command]
+pub async fn recluster_faces(
+    strictness: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<cluster::ClusterStatsDto, String> {
+    if state.face_scan_running.load(Ordering::SeqCst) {
+        return Err("背景人臉掃描進行中，請先暫停或停止掃描後再執行重新分群".to_string());
+    }
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let next_strictness = strictness
+            .as_deref()
+            .map(cluster::normalize_strictness)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| st.current_cluster_strictness());
+        let stats = {
+            let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            if st.face_scan_running.load(Ordering::SeqCst) {
+                return Err("背景人臉掃描進行中，請先暫停或停止掃描後再執行重新分群".to_string());
+            }
+            cluster::recluster_faces(&conn, &next_strictness)?
+        };
+        st.set_cluster_strictness_mem(&stats.strictness);
+        Ok(stats)
+    })
+    .await
+    .map_err(|e| format!("重新分群失敗：{}", e))?
+}
+
+#[tauri::command]
+pub fn list_persons(
+    include_hidden: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PersonDto>, String> {
+    let conn = state.open_read_conn()?;
+    queries::list_persons(&conn, include_hidden)
+}
+
+#[tauri::command]
+pub fn search_persons(
+    query: String,
+    limit: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PersonDto>, String> {
+    let conn = state.open_read_conn()?;
+    queries::search_persons(&conn, &query, limit.unwrap_or(20))
+}
+
+#[tauri::command]
+pub fn list_person_faces(
+    person_id: i64,
+    limit: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PersonFaceThumbDto>, String> {
+    let conn = state.open_read_conn()?;
+    queries::list_person_faces(&conn, person_id, limit.unwrap_or(80))
+}
+
+#[tauri::command]
+pub fn rename_person(
+    person_id: i64,
+    name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PersonDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::rename_person(&conn, person_id, &name)
+}
+
+#[tauri::command]
+pub fn merge_persons(
+    source_id: i64,
+    target_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PersonDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::merge_persons(&conn, source_id, target_id)
+}
+
+#[tauri::command]
+pub fn toggle_hide_person(
+    person_id: i64,
+    is_hidden: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::toggle_hide_person(&conn, person_id, is_hidden)
+}
+
+#[tauri::command]
+pub fn set_person_cover_face(
+    person_id: i64,
+    face_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::set_person_cover_face(&conn, person_id, face_id)
+}
+
+#[tauri::command]
+pub fn assign_face_to_person(
+    face_id: i64,
+    target_person_id: Option<i64>,
+    new_name: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<i64, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::assign_face_to_person(&conn, face_id, target_person_id, new_name.as_deref())
+}
+
+#[tauri::command]
+pub fn unassign_face(
+    face_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<i64, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::unassign_face(&conn, face_id)
+}
+
+#[tauri::command]
+pub fn ignore_face(
+    face_id: i64,
+    ignored: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::ignore_face(&conn, face_id, ignored)
+}
+
+#[tauri::command]
+pub fn query_media_by_persons(
+    person_ids: Vec<i64>,
+    mode: String,
+    sort_by: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PersonMediaQueryResult, String> {
+    let conn = state.open_read_conn()?;
+    queries::query_media_by_persons(
+        &conn,
+        &person_ids,
+        &mode,
+        sort_by.as_deref().unwrap_or("date-desc"),
+        limit.unwrap_or(5000),
+        offset.unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+pub fn count_media_by_persons(
+    person_ids: Vec<i64>,
+    mode: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<u64, String> {
+    let conn = state.open_read_conn()?;
+    queries::count_media_by_persons(&conn, &person_ids, &mode)
+}
+
+#[tauri::command]
+pub async fn scan_single_media_face(
+    media_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<worker::SingleMediaFaceScanResult, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || worker::scan_single_media_face(&st, media_id))
+        .await
+        .map_err(|e| format!("單張人臉偵測失敗：{}", e))?
+}
+
+#[tauri::command]
+pub fn preview_batch_export(
+    media_ids: Vec<i64>,
+    target_dir: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<export::BatchExportPreviewDto, String> {
+    export::preview_batch_export(&state, &media_ids, target_dir.as_deref())
+}
+
+#[tauri::command]
+pub fn start_batch_export(
+    media_ids: Vec<i64>,
+    target_dir: String,
+    apply_crop_recipes: bool,
+    conflict_mode: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    export::start_batch_export(
+        app,
+        state.inner().clone(),
+        media_ids,
+        target_dir,
+        apply_crop_recipes,
+        conflict_mode,
+    )
+}
+
+#[tauri::command]
+pub fn cancel_batch_export(state: State<'_, Arc<AppState>>) {
+    state.batch_export_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn open_export_folder(
+    path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let lib_roots: Vec<String> = {
+        let conn = state.open_read_conn()?;
+        queries::list_library_roots(&conn)?
+            .into_iter()
+            .map(|r| r.path)
+            .collect()
+    };
+    let internals = export::forbidden_internal_dirs(&state);
+    let safe_dir = export::validate_export_target_dir(Path::new(&path), &lib_roots, &internals)?;
+    if !safe_dir.is_dir() {
+        return Err("目標資料夾不存在".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op_w = to_wide_null(OsStr::new("explore"));
+        let dir_w = to_wide_null(safe_dir.as_os_str());
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_w.as_ptr(),
+                dir_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret as usize) <= 32 {
+            return Err(format!("無法開啟目標資料夾（錯誤碼 {}）", ret as usize));
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = safe_dir;
+        Ok(())
+    }
 }
 
 #[tauri::command]

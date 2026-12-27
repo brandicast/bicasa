@@ -9,8 +9,10 @@ import { PhotoGrid } from '@/features/library/PhotoGrid'
 import { LightboxView } from '@/features/lightbox/LightboxView'
 import { CropEditor } from '@/features/editor/CropEditor'
 import { PeopleView } from '@/features/people/PeopleView'
+import { RenameMergeDialog } from '@/features/people/RenameMergeDialog'
 import { SettingsModal } from '@/features/settings/SettingsModal'
 import { SearchModal } from '@/features/search/SearchModal'
+import { BatchExportModal } from '@/features/export/BatchExportModal'
 import { getVisibleMediaItems, useBicasaStore } from '@/stores/useBicasaStore'
 import { useGlobalShortcuts } from './useGlobalShortcuts'
 
@@ -65,6 +67,8 @@ export default function AppShell() {
   const activeView = useBicasaStore((s) => s.activeView)
   const activeFolderId = useBicasaStore((s) => s.activeFolderId)
   const activePersonId = useBicasaStore((s) => s.activePersonId)
+  const personFilterIds = useBicasaStore((s) => s.personFilterIds)
+  const personFilterMode = useBicasaStore((s) => s.personFilterMode)
   const sortBy = useBicasaStore((s) => s.sortBy)
   const gridColumns = useBicasaStore((s) => s.gridColumns)
   const leftSidebarOpen = useBicasaStore((s) => s.leftSidebarOpen)
@@ -135,9 +139,11 @@ export default function AppShell() {
         activeView,
         activeFolderId,
         activePersonId,
+        personFilterIds,
+        personFilterMode,
         sortBy,
       }),
-    [backendMode, mediaItems, folders, activeView, activeFolderId, activePersonId, sortBy],
+    [backendMode, mediaItems, folders, activeView, activeFolderId, activePersonId, personFilterIds, personFilterMode, sortBy],
   )
 
   const visibleIds = useMemo(() => visibleItems.map((m) => m.id), [visibleItems])
@@ -175,6 +181,7 @@ export default function AppShell() {
           <TopToolbar
             zoomPercent={Math.round(zoom * 100)}
             onResetZoom={resetZoom}
+            visibleIds={visibleIds}
           />
 
           <main className="relative min-h-0 flex-1 overflow-hidden">
@@ -216,6 +223,8 @@ export default function AppShell() {
 
         {/* Global Modals & Toasts */}
         <SearchModal />
+        <BatchExportModal />
+        <RenameMergeDialog />
         <SettingsModal />
         <ToastViewport />
       </div>

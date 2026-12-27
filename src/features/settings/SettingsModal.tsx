@@ -16,7 +16,6 @@ import {
   RefreshCw,
   RotateCcw,
   ScanFace,
-  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -101,7 +100,6 @@ export function SettingsModal() {
   const togglePlugin = useBicasaStore((s) => s.togglePlugin)
   const recheckPlugins = useBicasaStore((s) => s.recheckPlugins)
   const setPluginExecutable = useBicasaStore((s) => s.setPluginExecutable)
-  const installPluginMock = useBicasaStore((s) => s.installPluginMock)
 
   const backendMode = useBicasaStore((s) => s.backendMode)
   const activeView = useBicasaStore((s) => s.activeView)
@@ -135,8 +133,12 @@ export function SettingsModal() {
   const modelDownload = useBicasaStore((s) => s.modelDownload)
   const faceScanProgress = useBicasaStore((s) => s.faceScanProgress)
   const faceScanCounts = useBicasaStore((s) => s.faceScanCounts)
+  const clusterStrictness = useBicasaStore((s) => s.clusterStrictness)
+  const isReclustering = useBicasaStore((s) => s.isReclustering)
 
   const updateAiSettings = useBicasaStore((s) => s.updateAiSettings)
+  const setClusterStrictness = useBicasaStore((s) => s.setClusterStrictness)
+  const reclusterFaces = useBicasaStore((s) => s.reclusterFaces)
   const downloadAiModel = useBicasaStore((s) => s.downloadAiModel)
   const cancelAiModelDownload = useBicasaStore((s) => s.cancelAiModelDownload)
   const importAiModel = useBicasaStore((s) => s.importAiModel)
@@ -813,36 +815,27 @@ export function SettingsModal() {
                                 <span className="text-[13px] font-medium text-[var(--text-primary)]">
                                   {plugin.name}
                                 </span>
-                                <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
-                                  v{plugin.version}
-                                </span>
                                 {plugin.builtIn && (
                                   <span className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                                     核心內建
                                   </span>
                                 )}
-                                {plugin.phaseLabel && (
-                                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-text)]">
-                                    {plugin.phaseLabel}
+                                {plugin.healthStatus !== 'planned' && (
+                                  <span
+                                    className={cn(
+                                      'rounded px-1.5 py-0.5 text-[10px] font-medium',
+                                      plugin.healthStatus === 'healthy' && 'bg-[var(--success-soft)] text-[var(--success-text)]',
+                                      plugin.healthStatus === 'disabled' && 'bg-[var(--warning-soft)] text-[var(--warning-text)]',
+                                      plugin.healthStatus === 'missing' && 'bg-[var(--danger-soft)] text-[var(--danger-text)]',
+                                    )}
+                                  >
+                                    {plugin.healthStatus === 'healthy'
+                                      ? '正常'
+                                      : plugin.healthStatus === 'disabled'
+                                        ? '已停用'
+                                        : '未安裝'}
                                   </span>
                                 )}
-                                <span
-                                  className={cn(
-                                    'rounded px-1.5 py-0.5 text-[10px] font-medium',
-                                    plugin.healthStatus === 'healthy' && 'bg-[var(--success-soft)] text-[var(--success-text)]',
-                                    plugin.healthStatus === 'disabled' && 'bg-[var(--warning-soft)] text-[var(--warning-text)]',
-                                    plugin.healthStatus === 'missing' && 'bg-[var(--danger-soft)] text-[var(--danger-text)]',
-                                    plugin.healthStatus === 'planned' && 'bg-[var(--bg-chip)] text-[var(--text-muted)]',
-                                  )}
-                                >
-                                  {plugin.healthStatus === 'healthy'
-                                    ? '正常'
-                                    : plugin.healthStatus === 'disabled'
-                                      ? '已停用'
-                                      : plugin.healthStatus === 'missing'
-                                        ? '未安裝'
-                                        : '規劃中'}
-                                </span>
                               </div>
                               <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
                                 {plugin.description}
@@ -880,15 +873,10 @@ export function SettingsModal() {
                                   onCheckedChange={() => togglePlugin(plugin.id)}
                                   aria-label={`切換 ${plugin.name}`}
                                 />
-                              ) : plugin.phaseLabel ? (
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() => installPluginMock(plugin.id)}
-                                >
-                                  <Sparkles className="h-3 w-3" />
-                                  敬請期待
-                                </Button>
+                              ) : plugin.healthStatus === 'planned' ? (
+                                <span className="inline-flex items-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)] select-none">
+                                  規劃中
+                                </span>
                               ) : (
                                 <span className="text-[11px] text-[var(--text-muted)]">待指定工具</span>
                               )}
@@ -1362,6 +1350,79 @@ export function SettingsModal() {
                       </Button>
                     </>
                   )}
+                </div>
+              </section>
+
+              {/* Face Clustering Strictness & Recluster */}
+              <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+                <div>
+                  <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                    人物分群設定（純 Rust）
+                  </h3>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    調整餘弦相似度門檻。「重新分群」不會影響手動標記、已忽略人臉與已命名人物錨點，也無須重掃圖片。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'strict' as const,
+                        label: '嚴謹',
+                        sub: '門檻 0.56 · 減少誤併',
+                      },
+                      {
+                        id: 'balanced' as const,
+                        label: '標準（推薦）',
+                        sub: '門檻 0.50 · 平衡保守',
+                      },
+                      {
+                        id: 'loose' as const,
+                        label: '寬鬆',
+                        sub: '門檻 0.44 · 跨年齡強',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => void setClusterStrictness(opt.id)}
+                      className={cn(
+                        'rounded-[8px] border p-2.5 text-left transition-colors cursor-pointer',
+                        clusterStrictness === opt.id
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface-hover)]',
+                      )}
+                    >
+                      <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                        {opt.label}
+                      </div>
+                      <div className="mt-0.5 text-[10px] tabular-nums text-[var(--text-secondary)]">
+                        {opt.sub}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    變更嚴謹度後，點擊右側按鈕套用至現有自動分群。
+                  </span>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    disabled={
+                      backendMode !== 'tauri' ||
+                      isReclustering ||
+                      Boolean(faceScanProgress) ||
+                      (faceScanCounts?.totalFaces ?? 0) === 0
+                    }
+                    onClick={() => void reclusterFaces(clusterStrictness)}
+                  >
+                    <RefreshCw className={cn('h-3.5 w-3.5', isReclustering && 'animate-spin')} />
+                    {isReclustering ? '分群中…' : '重新分群'}
+                  </Button>
                 </div>
               </section>
             </TabsContent>

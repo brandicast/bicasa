@@ -120,6 +120,7 @@ pub fn run() {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     close_state.cancel_all_video_transcodes();
                     close_state.stop_and_wait_face_scan(std::time::Duration::from_millis(1500));
+                    close_state.stop_and_wait_batch_export(std::time::Duration::from_millis(1500));
                     close_state.wait_for_transcodes_to_finish(std::time::Duration::from_millis(1500));
                     close_state.drain_read_pool();
                     close_state.checkpoint_wal_truncate();
@@ -192,6 +193,27 @@ pub fn run() {
             commands::get_media_faces,
             commands::get_storage_overview,
             commands::set_ai_models_dir,
+            commands::get_cluster_strictness,
+            commands::set_cluster_strictness,
+            commands::cluster_unassigned_faces,
+            commands::recluster_faces,
+            commands::list_persons,
+            commands::search_persons,
+            commands::list_person_faces,
+            commands::rename_person,
+            commands::merge_persons,
+            commands::toggle_hide_person,
+            commands::set_person_cover_face,
+            commands::assign_face_to_person,
+            commands::unassign_face,
+            commands::ignore_face,
+            commands::query_media_by_persons,
+            commands::count_media_by_persons,
+            commands::scan_single_media_face,
+            commands::preview_batch_export,
+            commands::start_batch_export,
+            commands::cancel_batch_export,
+            commands::open_export_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bicasa");

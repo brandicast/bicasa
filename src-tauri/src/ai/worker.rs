@@ -6,14 +6,23 @@ use rusqlite::params;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+use crate::ai::cluster;
 use crate::ai::models;
 use crate::ai::pipeline::{
     self, ArcFaceRecognizer, ScrfdDetector,
 };
 use crate::ai::runtime::{self, AiProviderStatus, FaceDetector, FaceRecognizer};
-use crate::db::queries;
+use crate::db::queries::{self, MediaFaceDto};
 use crate::plugins;
 use crate::state::AppState;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleMediaFaceScanResult {
+    pub face_scan_status: i32,
+    pub faces: Vec<MediaFaceDto>,
+    pub newly_scanned: bool,
+}
 
 pub const FACE_SCAN_PROGRESS_EVENT: &str = "bicasa://face-scan-progress";
 const YIELD_DURATION_MS: u64 = 1500;
@@ -345,7 +354,7 @@ pub fn spawn_face_scan(
                 }
             } else {
                 // Compute embeddings before taking DB write lock so UI DB queries stay snappy
-                let mut prepared: Vec<([f32; 4], f32, Vec<u8>)> = Vec::with_capacity(detected.len());
+                let mut prepared: Vec<([f32; 4], f32, Vec<f32>, Vec<u8>)> = Vec::with_capacity(detected.len());
                 for face in &detected {
                     if worker_state.shutdown_requested.load(Ordering::SeqCst)
                         || worker_state.face_scan_cancel.load(Ordering::SeqCst)
@@ -355,7 +364,7 @@ pub fn spawn_face_scan(
                     let aligned = pipeline::align_face_112(&img, &face.keypoints);
                     if let Ok(emb) = recognizer.extract_embedding(&aligned) {
                         let blob = pipeline::embedding_to_le_bytes(&emb);
-                        prepared.push((face.bbox, face.score, blob));
+                        prepared.push((face.bbox, face.score, emb, blob));
                     }
                 }
 
@@ -367,11 +376,12 @@ pub fn spawn_face_scan(
                         );
                     }
                 } else {
+                    let strictness = worker_state.current_cluster_strictness();
                     let mut inserted_ids: Vec<(i64, [f32; 4])> = Vec::with_capacity(prepared.len());
                     if let Ok(conn) = worker_state.db.lock() {
                         if conn.execute_batch("BEGIN IMMEDIATE;").is_ok() {
-                            let tx_ok = (|| -> Result<(), rusqlite::Error> {
-                                for (bbox, score, blob) in &prepared {
+                            let tx_ok = (|| -> Result<(), String> {
+                                for (bbox, score, emb, blob) in &prepared {
                                     let bbox_json = serde_json::json!({
                                         "x": bbox[0],
                                         "y": bbox[1],
@@ -383,13 +393,17 @@ pub fn spawn_face_scan(
                                         "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, thumb_path, is_manual, is_ignored, model_profile)
                                          VALUES (?1, NULL, ?2, ?3, ?4, NULL, 0, 0, ?5)",
                                         params![item.id, bbox_json, score, blob, &active_profile],
-                                    )?;
-                                    inserted_ids.push((conn.last_insert_rowid(), *bbox));
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    let face_id = conn.last_insert_rowid();
+                                    let _ = cluster::assign_new_face_to_cluster(&conn, face_id, emb, &strictness)?;
+                                    inserted_ids.push((face_id, *bbox));
                                 }
                                 conn.execute(
                                     "UPDATE media_items SET face_scan_status = 1 WHERE id = ?1",
                                     params![item.id],
-                                )?;
+                                )
+                                .map_err(|e| e.to_string())?;
                                 Ok(())
                             })();
                             if tx_ok.is_ok() {
@@ -456,4 +470,186 @@ pub fn spawn_face_scan(
     });
 
     Ok(())
+}
+
+/// Performs synchronous on-demand face detection, alignment, ArcFace embedding, thumbnail crop,
+/// and incremental clustering for a single static image (called inside `spawn_blocking`).
+pub fn scan_single_media_face(
+    state: &Arc<AppState>,
+    media_id: i64,
+) -> Result<SingleMediaFaceScanResult, String> {
+    let (full_path, ext, media_type, size, mtime, scan_status, raw_custom_exe, heic_custom_exe) = {
+        let conn = state.open_read_conn()?;
+        let row: Option<(String, String, String, i64, i64, i32)> = conn
+            .query_row(
+                "SELECT full_path, ext, media_type, size, mtime, face_scan_status
+                 FROM media_items WHERE id = ?1",
+                params![media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? as i32)),
+            )
+            .ok();
+        let Some((fp, ext, mtype, sz, mt, status)) = row else {
+            return Err("找不到指定的媒體項目".to_string());
+        };
+        let raw_exe = plugins::get_plugin_executable_path(&conn, "decoder-raw");
+        let heic_exe = plugins::get_plugin_executable_path(&conn, "decoder-heic");
+        (fp, ext, mtype, sz, mt, status, raw_exe, heic_exe)
+    };
+
+    if media_type != "image" {
+        return Err("即時人臉偵測僅支援靜態照片".to_string());
+    }
+
+    if scan_status == 1 || scan_status == 2 {
+        let conn = state.open_read_conn()?;
+        let faces = queries::list_media_faces(&conn, media_id)?;
+        return Ok(SingleMediaFaceScanResult {
+            face_scan_status: scan_status,
+            faces,
+            newly_scanned: false,
+        });
+    }
+
+    let active_profile = state.current_active_model_profile();
+    if active_profile.is_empty() {
+        return Err("尚未安裝作用中的人臉辨識模型，請先前往「設定 → AI 與硬體」下載模型".to_string());
+    }
+    let models_dir = state.current_models_dir();
+    let (det_path, rec_path) = models::verify_installed_model(&models_dir, &active_profile)
+        .map_err(|_| "尚未安裝作用中的人臉辨識模型，請先前往「設定 → AI 與硬體」下載模型".to_string())?;
+
+    let configured_mode = state.current_ai_hardware_mode();
+    let cpu_threads = state.ai_cpu_threads.load(Ordering::SeqCst).clamp(1, 8);
+    let cache_dir = state.current_cache_dir();
+
+    let img = pipeline::load_image_for_face_scan(
+        &cache_dir,
+        &full_path,
+        &ext,
+        mtime,
+        size,
+        raw_custom_exe.as_deref(),
+        heic_custom_exe.as_deref(),
+    )?;
+
+    let detector = ScrfdDetector::load(&det_path, &configured_mode, cpu_threads)
+        .map_err(|e| format!("載入偵測模型失敗：{}", e))?;
+    let detected = detector
+        .detect(&img)
+        .map_err(|e| format!("人臉偵測失敗：{}", e))?;
+
+    if detected.is_empty() {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "UPDATE media_items SET face_scan_status = 2 WHERE id = ?1",
+            params![media_id],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(SingleMediaFaceScanResult {
+            face_scan_status: 2,
+            faces: Vec::new(),
+            newly_scanned: true,
+        });
+    }
+
+    let recognizer = ArcFaceRecognizer::load(&rec_path, detector.active_provider, cpu_threads)
+        .map_err(|e| format!("載入辨識模型失敗：{}", e))?;
+
+    let mut prepared: Vec<([f32; 4], f32, Vec<f32>, Vec<u8>)> = Vec::with_capacity(detected.len());
+    for face in &detected {
+        let aligned = pipeline::align_face_112(&img, &face.keypoints);
+        if let Ok(emb) = recognizer.extract_embedding(&aligned) {
+            let blob = pipeline::embedding_to_le_bytes(&emb);
+            prepared.push((face.bbox, face.score, emb, blob));
+        }
+    }
+
+    if prepared.is_empty() {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = conn.execute(
+            "UPDATE media_items SET face_scan_status = 3 WHERE id = ?1",
+            params![media_id],
+        );
+        return Err("無法從偵測到的人臉提取特徵向量".to_string());
+    }
+
+    let strictness = state.current_cluster_strictness();
+    let mut inserted_ids: Vec<(i64, [f32; 4])> = Vec::with_capacity(prepared.len());
+    {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("開始單張人臉寫入交易失敗：{}", e))?;
+        let tx_res = (|| -> Result<(), String> {
+            // Remove any stale automatic rows from a previously failed scan attempt
+            conn.execute(
+                "DELETE FROM faces WHERE media_id = ?1 AND is_manual = 0 AND is_ignored = 0",
+                params![media_id],
+            )
+            .map_err(|e| e.to_string())?;
+            for (bbox, score, emb, blob) in &prepared {
+                let bbox_json = serde_json::json!({
+                    "x": bbox[0],
+                    "y": bbox[1],
+                    "w": bbox[2],
+                    "h": bbox[3],
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, thumb_path, is_manual, is_ignored, model_profile)
+                     VALUES (?1, NULL, ?2, ?3, ?4, NULL, 0, 0, ?5)",
+                    params![media_id, bbox_json, score, blob, &active_profile],
+                )
+                .map_err(|e| e.to_string())?;
+                let face_id = conn.last_insert_rowid();
+                let _ = cluster::assign_new_face_to_cluster(&conn, face_id, emb, &strictness)?;
+                inserted_ids.push((face_id, *bbox));
+            }
+            conn.execute(
+                "UPDATE media_items SET face_scan_status = 1 WHERE id = ?1",
+                params![media_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| format!("提交單張人臉寫入失敗：{}", e))?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+
+    let mut thumb_updates: Vec<(i64, String)> = Vec::new();
+    for (face_id, bbox) in inserted_ids {
+        if let Ok(rel) = pipeline::generate_face_thumb_webp(
+            &state.face_thumbs_dir,
+            &img,
+            &bbox,
+            face_id,
+        ) {
+            thumb_updates.push((face_id, rel));
+        }
+    }
+    if !thumb_updates.is_empty() {
+        if let Ok(conn) = state.db.lock() {
+            for (face_id, rel) in thumb_updates {
+                let _ = conn.execute(
+                    "UPDATE faces SET thumb_path = ?2 WHERE id = ?1",
+                    params![face_id, rel],
+                );
+            }
+        }
+    }
+
+    let conn = state.open_read_conn()?;
+    let faces = queries::list_media_faces(&conn, media_id)?;
+    Ok(SingleMediaFaceScanResult {
+        face_scan_status: 1,
+        faces,
+        newly_scanned: true,
+    })
 }

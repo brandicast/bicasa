@@ -182,6 +182,7 @@ pub struct AppState {
     pub ai_cpu_threads: AtomicU32,
     pub ai_pause_on_browse: AtomicBool,
     pub ai_active_model_profile: RwLock<String>,
+    pub ai_cluster_strictness: RwLock<String>,
     pub model_download_cancel: Arc<AtomicBool>,
     pub model_download_running: Arc<AtomicBool>,
     pub face_scan_running: Arc<AtomicBool>,
@@ -189,6 +190,10 @@ pub struct AppState {
     pub face_scan_cancel: Arc<AtomicBool>,
     pub face_scan_done_mtx: Arc<Mutex<bool>>,
     pub face_scan_done_cv: Arc<Condvar>,
+    pub batch_export_running: Arc<AtomicBool>,
+    pub batch_export_cancel: Arc<AtomicBool>,
+    pub batch_export_done_mtx: Arc<Mutex<bool>>,
+    pub batch_export_done_cv: Arc<Condvar>,
     pub last_browse_activity_ms: Arc<AtomicU64>,
     pub cached_ai_status: Mutex<Option<AiProviderStatus>>,
 }
@@ -281,6 +286,11 @@ impl AppState {
             .flatten()
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let ai_cluster_strictness = db::queries::get_setting(&conn, "ai_cluster_strictness")
+            .ok()
+            .flatten()
+            .map(|s| crate::ai::cluster::normalize_strictness(&s).to_string())
+            .unwrap_or_else(|| "balanced".to_string());
 
         Ok(Self {
             db_path,
@@ -310,6 +320,7 @@ impl AppState {
             ai_cpu_threads: AtomicU32::new(ai_cpu_threads),
             ai_pause_on_browse: AtomicBool::new(ai_pause_on_browse),
             ai_active_model_profile: RwLock::new(ai_active_model_profile),
+            ai_cluster_strictness: RwLock::new(ai_cluster_strictness),
             model_download_cancel: Arc::new(AtomicBool::new(false)),
             model_download_running: Arc::new(AtomicBool::new(false)),
             face_scan_running: Arc::new(AtomicBool::new(false)),
@@ -317,6 +328,10 @@ impl AppState {
             face_scan_cancel: Arc::new(AtomicBool::new(false)),
             face_scan_done_mtx: Arc::new(Mutex::new(true)),
             face_scan_done_cv: Arc::new(Condvar::new()),
+            batch_export_running: Arc::new(AtomicBool::new(false)),
+            batch_export_cancel: Arc::new(AtomicBool::new(false)),
+            batch_export_done_mtx: Arc::new(Mutex::new(true)),
+            batch_export_done_cv: Arc::new(Condvar::new()),
             last_browse_activity_ms: Arc::new(AtomicU64::new(0)),
             cached_ai_status: Mutex::new(None),
         })
@@ -364,6 +379,7 @@ impl AppState {
             ai_cpu_threads: AtomicU32::new(runtime::default_cpu_threads()),
             ai_pause_on_browse: AtomicBool::new(true),
             ai_active_model_profile: RwLock::new(String::new()),
+            ai_cluster_strictness: RwLock::new("balanced".to_string()),
             model_download_cancel: Arc::new(AtomicBool::new(false)),
             model_download_running: Arc::new(AtomicBool::new(false)),
             face_scan_running: Arc::new(AtomicBool::new(false)),
@@ -371,6 +387,10 @@ impl AppState {
             face_scan_cancel: Arc::new(AtomicBool::new(false)),
             face_scan_done_mtx: Arc::new(Mutex::new(true)),
             face_scan_done_cv: Arc::new(Condvar::new()),
+            batch_export_running: Arc::new(AtomicBool::new(false)),
+            batch_export_cancel: Arc::new(AtomicBool::new(false)),
+            batch_export_done_mtx: Arc::new(Mutex::new(true)),
+            batch_export_done_cv: Arc::new(Condvar::new()),
             last_browse_activity_ms: Arc::new(AtomicU64::new(0)),
             cached_ai_status: Mutex::new(None),
         })
@@ -393,6 +413,28 @@ impl AppState {
     pub fn set_active_model_profile_mem(&self, profile_id: &str) {
         if let Ok(mut guard) = self.ai_active_model_profile.write() {
             *guard = profile_id.to_string();
+        }
+    }
+
+    pub fn current_cluster_strictness(&self) -> String {
+        self.ai_cluster_strictness
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "balanced".to_string())
+    }
+
+    pub fn set_cluster_strictness_mem(&self, strictness: &str) {
+        if let Ok(mut guard) = self.ai_cluster_strictness.write() {
+            *guard = crate::ai::cluster::normalize_strictness(strictness).to_string();
+        }
+    }
+
+    pub fn stop_and_wait_batch_export(&self, timeout: Duration) {
+        self.batch_export_cancel.store(true, AtomicOrdering::SeqCst);
+        if let Ok(guard) = self.batch_export_done_mtx.lock() {
+            let _ = self
+                .batch_export_done_cv
+                .wait_timeout_while(guard, timeout, |done| !*done);
         }
     }
 

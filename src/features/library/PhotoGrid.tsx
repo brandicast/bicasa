@@ -1,12 +1,19 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { ChevronDown, ChevronUp, Crop, Folder, Heart, Loader2, Play, RefreshCw, RotateCcw } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, Crop, Folder, Heart, Image as ImageIcon, Loader2, Pencil, Play, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
-import { backend } from '@/lib/backend'
+import { backend, bicasaFaceUrl } from '@/lib/backend'
 import { cn, formatDuration, getExtensionLabel, hasCropChanges, isSpecialMediaExt } from '@/lib/utils'
 import { MAX_MEDIA_LOAD_LIMIT, useBicasaStore } from '@/stores/useBicasaStore'
-import type { MediaItem } from '@/types/bicasa'
+import type { MediaItem, PersonFaceThumb } from '@/types/bicasa'
 
 const SUBFOLDER_COLLAPSE_THRESHOLD = 16
 
@@ -82,6 +89,11 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const [headerOffset, setHeaderOffset] = useState(0)
   const [subfoldersExpanded, setSubfoldersExpanded] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ item: MediaItem; x: number; y: number } | null>(null)
+  const [coverPickerOpen, setCoverPickerOpen] = useState(false)
+  const [coverCandidates, setCoverCandidates] = useState<PersonFaceThumb[]>([])
+  const [coverLoading, setCoverLoading] = useState(false)
+  const [isRenamingPerson, setIsRenamingPerson] = useState(false)
+  const [personNameDraft, setPersonNameDraft] = useState('')
 
   const gridColumns = useBicasaStore((s) => s.gridColumns)
   const showFilenames = useBicasaStore((s) => s.showFilenames)
@@ -90,6 +102,11 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const activeView = useBicasaStore((s) => s.activeView)
   const activeFolderId = useBicasaStore((s) => s.activeFolderId)
   const activePersonId = useBicasaStore((s) => s.activePersonId)
+  const personFilterIds = useBicasaStore((s) => s.personFilterIds)
+  const personFilterMode = useBicasaStore((s) => s.personFilterMode)
+  const setPersonFilterMode = useBicasaStore((s) => s.setPersonFilterMode)
+  const setPersonCoverFace = useBicasaStore((s) => s.setPersonCoverFace)
+  const renamePerson = useBicasaStore((s) => s.renamePerson)
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const folders = useBicasaStore((s) => s.folders)
   const libraryRoots = useBicasaStore((s) => s.libraryRoots)
@@ -109,7 +126,6 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const openLightbox = useBicasaStore((s) => s.openLightbox)
   const toggleFavorite = useBicasaStore((s) => s.toggleFavorite)
   const setSavedGridScrollOffset = useBicasaStore((s) => s.setSavedGridScrollOffset)
-  const navigateToPeople = useBicasaStore((s) => s.navigateToPeople)
   const navigateToFolder = useBicasaStore((s) => s.navigateToFolder)
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
   const scanFolderSubtreeNow = useBicasaStore((s) => s.scanFolderSubtreeNow)
@@ -136,6 +152,11 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   useEffect(() => {
     setSubfoldersExpanded(false)
   }, [activeFolderId])
+
+  useEffect(() => {
+    setIsRenamingPerson(false)
+    setPersonNameDraft('')
+  }, [activePersonId])
 
   useEffect(() => {
     const el = scrollRef.current
@@ -217,6 +238,33 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       ? persons.find((p) => p.id === activePersonId)
       : null
 
+  const filterPersons =
+    activeView === 'people-filter'
+      ? personFilterIds
+          .map((id) => persons.find((p) => p.id === id))
+          .filter((p): p is NonNullable<typeof p> => Boolean(p))
+      : []
+
+  const openCoverPicker = () => {
+    if (!activePerson || backendMode !== 'tauri') return
+    setCoverPickerOpen(true)
+    setCoverLoading(true)
+    void backend
+      .listPersonFaces(Number(activePerson.id), 80)
+      .then((rows) => {
+        setCoverCandidates(
+          rows.map((r) => ({
+            faceId: String(r.faceId),
+            mediaId: String(r.mediaId),
+            confidence: r.confidence,
+            thumbUrl: bicasaFaceUrl(r.faceId),
+          })),
+        )
+      })
+      .catch(() => setCoverCandidates([]))
+      .finally(() => setCoverLoading(false))
+  }
+
   const activeFolder = activeView === 'folder' ? folders[activeFolderId] ?? null : null
   const childFolders = useMemo(() => {
     if (!activeFolder) return []
@@ -283,30 +331,149 @@ export function PhotoGrid({ items }: PhotoGridProps) {
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
       {/* Optional Person Album mini-header */}
       {activePerson && (
-        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/55 px-4 py-2.5">
-          <div className="flex items-center gap-3">
-            <img
-              src={activePerson.coverAvatarUrl}
-              alt={activePerson.name}
-              className="h-10 w-10 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
-            />
-            <div>
-              <div className="text-[14px] font-semibold text-[var(--text-primary)]">
-                {activePerson.name}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/55 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-3">
+            {activePerson.coverAvatarUrl ? (
+              <img
+                src={activePerson.coverAvatarUrl}
+                alt={activePerson.name}
+                className="h-10 w-10 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
+              />
+            ) : (
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--bg-surface)] text-[11px] text-[var(--text-muted)]">
+                人
               </div>
+            )}
+            <div className="min-w-0">
+              {isRenamingPerson ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    renamePerson(activePerson.id, personNameDraft)
+                    setIsRenamingPerson(false)
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    id="album-person-rename-input"
+                    name="albumPersonName"
+                    autoFocus
+                    value={personNameDraft}
+                    onChange={(e) => setPersonNameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setIsRenamingPerson(false)
+                      }
+                    }}
+                    placeholder="輸入姓名（留空恢復未命名）"
+                    className="h-7 w-48 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-[13px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--accent)] outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
+                    title="儲存名稱"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPersonNameDraft(activePerson.isUnnamed ? '' : activePerson.name)
+                    setIsRenamingPerson(true)
+                  }}
+                  title={activePerson.isUnnamed ? '點擊直接命名' : '點擊重新命名'}
+                  className={cn(
+                    'group/title inline-flex max-w-full items-center gap-1.5 text-[14px] font-semibold cursor-text',
+                    activePerson.isUnnamed
+                      ? 'italic text-[var(--text-secondary)] underline decoration-[var(--border-strong)] decoration-dashed underline-offset-4 hover:text-[var(--text-primary)]'
+                      : 'text-[var(--text-primary)] hover:text-[var(--accent-text)]',
+                  )}
+                >
+                  <span className="truncate">{activePerson.name}</span>
+                  <Pencil className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-60 transition-opacity group-hover/title:opacity-100" />
+                </button>
+              )}
               <div className="tabular-nums text-[11px] text-[var(--text-secondary)]">
-                共找到 {items.length} 個包含此人物的項目
+                共找到 {items.length.toLocaleString()} 個包含此人物的項目
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={navigateToPeople}
-            className="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-          >
-            <RotateCcw className="h-3 w-3" />
-            返回人物牆
-          </button>
+          <div className="flex items-center gap-2">
+            {backendMode === 'tauri' && (
+              <button
+                type="button"
+                onClick={openCoverPicker}
+                className="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <ImageIcon className="h-3 w-3" />
+                更換封面頭像
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Optional Multi-Person AND/OR Filter Header */}
+      {activeView === 'people-filter' && filterPersons.length > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/55 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex -space-x-2 shrink-0">
+              {filterPersons.slice(0, 5).map((p) =>
+                p.coverAvatarUrl ? (
+                  <img
+                    key={p.id}
+                    src={p.coverAvatarUrl}
+                    alt={p.name}
+                    className="h-8 w-8 rounded-full object-cover ring-2 ring-[var(--bg-sidebar)]"
+                  />
+                ) : null,
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+                {filterPersons
+                  .map((p) => p.name)
+                  .join(personFilterMode === 'and' ? ' ∩ ' : ' ∪ ')}
+              </div>
+              <div className="tabular-nums text-[11px] text-[var(--text-secondary)]">
+                {personFilterMode === 'and' ? '交集（合照）' : '聯集（任一人）'} · 共{' '}
+                {items.length.toLocaleString()} 個項目
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="flex items-center rounded-[7px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+              <button
+                type="button"
+                onClick={() => setPersonFilterMode('and')}
+                className={cn(
+                  'rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                  personFilterMode === 'and'
+                    ? 'bg-[var(--accent)] text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                AND · 合照
+              </button>
+              <button
+                type="button"
+                onClick={() => setPersonFilterMode('or')}
+                className={cn(
+                  'rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                  personFilterMode === 'or'
+                    ? 'bg-[var(--accent)] text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                OR · 任一人
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -572,7 +739,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                           <ThumbnailImage
                             src={prioritizedThumbUrl}
                             alt={item.filename}
-                            hasFaces={item.faces.length > 0}
+                            hasFaces={item.faceScanStatus === 1 || item.faces.length > 0}
                             editedStyle={editedStyle}
                           />
 
@@ -596,7 +763,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                             className={cn(
                               'absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 backdrop-blur-sm transition-opacity duration-120 cursor-pointer',
                               item.isFavorite
-                                ? 'opacity-100 text-rose-400'
+                                ? 'opacity-100 text-[var(--danger)]'
                                 : 'opacity-0 text-white/80 hover:text-white group-hover:opacity-100',
                             )}
                             aria-label="切換收藏"
@@ -686,6 +853,59 @@ export function PhotoGrid({ items }: PhotoGridProps) {
           onClose={() => setContextMenu(null)}
         />
       )}
+
+      {/* Cover Avatar Picker Dialog */}
+      <Dialog open={coverPickerOpen} onOpenChange={setCoverPickerOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>更換「{activePerson?.name}」封面頭像</DialogTitle>
+            <DialogDescription>
+              選擇一張清晰的人臉作為人物牆代表頭像。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="px-5 pb-5">
+            {coverLoading ? (
+              <div className="flex items-center justify-center py-10 text-[12px] text-[var(--text-muted)]">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--accent)]" />
+                載入人臉頭像中…
+              </div>
+            ) : coverCandidates.length === 0 ? (
+              <div className="py-10 text-center text-[12px] text-[var(--text-muted)]">
+                目前沒有可用的頭像。
+              </div>
+            ) : (
+              <div className="grid max-h-72 grid-cols-4 gap-3 overflow-y-auto p-1 sm:grid-cols-5">
+                {coverCandidates.map((cand) => {
+                  const isCurrent = activePerson?.coverFaceId === cand.faceId
+                  return (
+                    <button
+                      key={cand.faceId}
+                      type="button"
+                      onClick={() => {
+                        if (activePerson) {
+                          void setPersonCoverFace(activePerson.id, cand.faceId)
+                        }
+                        setCoverPickerOpen(false)
+                      }}
+                      className={cn(
+                        'relative aspect-square overflow-hidden rounded-full bg-[var(--bg-canvas)] ring-2 transition-transform hover:scale-105 cursor-pointer',
+                        isCurrent ? 'ring-[var(--accent)]' : 'ring-[var(--border-subtle)] hover:ring-[var(--accent)]/60',
+                      )}
+                      title={`信心度 ${Math.round(cand.confidence * 100)}%`}
+                    >
+                      <img
+                        src={cand.thumbUrl}
+                        alt="候選頭像"
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

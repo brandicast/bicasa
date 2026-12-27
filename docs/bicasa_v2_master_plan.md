@@ -256,3 +256,4 @@ bicasa/
   - 更多 `EditPlugin`：亮度／對比／飽和度／色溫／旋轉／一鍵 AI 放大（Real-ESRGAN ONNX）。
   - `SemanticSearchProvider`：本機 CLIP / SigLIP 自然語言搜圖。
   - `LlmQueryProvider`：串接本機 Ollama / LM Studio 或 OpenAI-compatible API 實現 LLM 智慧搜圖與自動標籤。
+  - `Faces-book 進階整理體驗（待辦）`：在單人相簿縮圖牆右鍵選單新增「將此照片移出『XXX』」（並可延伸支援縮圖牆多選批次移出誤判照片），減少逐張進入 Lightbox 修正的成本。

@@ -540,7 +540,7 @@ export const INITIAL_PLUGINS: PluginManifest[] = [
   },
   {
     id: 'search-faces',
-    name: 'Faces-book 人臉搜尋',
+    name: 'AI 人臉辨識與搜尋',
     version: '0.3.0-preview',
     category: 'search',
     description: 'SCRFD + ArcFace ONNX（DirectML 自動降級 CPU），跨資料夾找尋相同人物。',
@@ -549,17 +549,5 @@ export const INITIAL_PLUGINS: PluginManifest[] = [
     phaseLabel: 'Phase 3',
     capabilities: ['人臉分群', '人物篩選', 'DirectML/CPU'],
     healthStatus: 'healthy',
-  },
-  {
-    id: 'search-semantic',
-    name: '語意與 LLM 智慧搜圖',
-    version: '0.1.0-plan',
-    category: 'search',
-    description: '預留 CLIP/SigLIP 向量與本機 Ollama / LM Studio 自然語言查詢介面。',
-    enabled: false,
-    installed: false,
-    phaseLabel: 'Phase 4',
-    capabilities: ['CLIP 向量', 'sqlite-vec', 'Ollama / OpenAI 相容'],
-    healthStatus: 'planned',
   },
 ]

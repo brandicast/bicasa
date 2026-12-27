@@ -2,11 +2,15 @@ export type MediaType = 'image' | 'video'
 
 export type SortOption = 'date-desc' | 'date-asc' | 'name-asc' | 'size-desc'
 
-export type ActiveView = 'all' | 'favorites' | 'people' | 'folder' | 'person-detail'
+export type ActiveView = 'all' | 'favorites' | 'people' | 'folder' | 'person-detail' | 'people-filter'
 
 export type SettingsTab = 'general' | 'storage' | 'plugins' | 'ai' | 'appearance'
 
 export type HardwareMode = 'directml' | 'cpu'
+
+export type ClusterStrictness = 'strict' | 'balanced' | 'loose'
+
+export type PersonFilterMode = 'and' | 'or'
 
 export type AspectPreset = 'free' | 'original' | '1:1' | '4:3' | '3:2' | '16:9'
 
@@ -60,10 +64,13 @@ export interface FaceBbox {
 export interface FaceDetection {
   id: string
   personId: string | null
+  personName?: string | null
+  personIsUnnamed?: boolean | null
   bbox: FaceBbox
   confidence: number
   thumbUrl?: string
   modelProfile?: string | null
+  isManual?: boolean
 }
 
 export interface Person {
@@ -71,8 +78,56 @@ export interface Person {
   name: string
   isUnnamed: boolean
   isHidden: boolean
+  coverFaceId?: string | null
   coverAvatarUrl: string
   accentTone: string
+  faceCount?: number
+  photoCount?: number
+  createdAt?: string
+}
+
+export interface ClusterStats {
+  totalFaces: number
+  assignedFaces: number
+  personCount: number
+  strictness: ClusterStrictness
+  threshold: number
+  elapsedMs: number
+}
+
+export interface PersonFaceThumb {
+  faceId: string
+  mediaId: string
+  confidence: number
+  thumbUrl: string
+}
+
+export interface BatchExportPreview {
+  totalFiles: number
+  totalBytes: number
+  editedCount: number
+  spansMultipleRoots: boolean
+  sampleOutputPaths: string[]
+  targetValid: boolean
+  targetError: string | null
+  targetFreeBytes: number | null
+  hasEnoughSpace: boolean
+}
+
+export interface BatchExportProgress {
+  running: boolean
+  done: boolean
+  cancelled: boolean
+  processed: number
+  total: number
+  exported: number
+  skipped: number
+  failed: number
+  bytesWritten: number
+  totalBytes: number
+  currentFilename: string
+  targetDir: string
+  errors: string[]
 }
 
 export interface CropRecipe {
@@ -101,6 +156,7 @@ export interface MediaItem {
   takenAt: string
   exif?: ExifInfo
   isFavorite: boolean
+  faceScanStatus?: 0 | 1 | 2 | 3
   faces: FaceDetection[]
   thumbUrl: string
   fullUrl: string

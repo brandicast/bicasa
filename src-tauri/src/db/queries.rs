@@ -77,6 +77,7 @@ pub struct MediaItemDto {
     pub exif_json: Option<String>,
     pub is_favorite: bool,
     pub edit_recipe_json: Option<String>,
+    pub face_scan_status: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -516,6 +517,7 @@ fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItemDto> {
         exif_json: row.get(13)?,
         is_favorite: row.get::<_, i64>(14)? != 0,
         edit_recipe_json: row.get(15)?,
+        face_scan_status: row.get::<_, Option<i64>>(16)?.unwrap_or(0) as i32,
     })
 }
 
@@ -531,7 +533,7 @@ pub fn list_media(
     let select_prefix = "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
                                 m.decoder_plugin_id, m.size, m.mtime, m.width, m.height,
                                 m.duration_ms, m.taken_at, m.exif_json, m.is_favorite,
-                                r.steps_json
+                                r.steps_json, m.face_scan_status
                          FROM media_items m
                          LEFT JOIN edit_recipes r ON r.media_id = m.id";
 
@@ -675,7 +677,7 @@ pub fn search_media_fts(
                 "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
                         m.decoder_plugin_id, m.size, m.mtime, m.width, m.height,
                         m.duration_ms, m.taken_at, m.exif_json, m.is_favorite,
-                        r.steps_json
+                        r.steps_json, m.face_scan_status
                  FROM media_fts
                  JOIN media_items m ON m.id = CAST(media_fts.media_id AS INTEGER)
                  LEFT JOIN edit_recipes r ON r.media_id = m.id
@@ -700,7 +702,7 @@ pub fn search_media_fts(
             "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
                     m.decoder_plugin_id, m.size, m.mtime, m.width, m.height,
                     m.duration_ms, m.taken_at, m.exif_json, m.is_favorite,
-                    r.steps_json
+                    r.steps_json, m.face_scan_status
              FROM media_items m
              LEFT JOIN edit_recipes r ON r.media_id = m.id
              WHERE m.filename LIKE ?1
@@ -733,10 +735,43 @@ pub struct MediaFaceDto {
     pub id: i64,
     pub media_id: i64,
     pub person_id: Option<i64>,
+    pub person_name: Option<String>,
+    pub person_is_unnamed: Option<bool>,
     pub bbox: FaceBboxDto,
     pub confidence: f32,
     pub thumb_path: Option<String>,
     pub model_profile: Option<String>,
+    pub is_manual: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonDto {
+    pub id: i64,
+    pub name: String,
+    pub is_unnamed: bool,
+    pub is_hidden: bool,
+    pub cover_face_id: Option<i64>,
+    pub cover_avatar_url: String,
+    pub face_count: i64,
+    pub photo_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonFaceThumbDto {
+    pub face_id: i64,
+    pub media_id: i64,
+    pub confidence: f32,
+    pub thumb_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonMediaQueryResult {
+    pub items: Vec<MediaItemDto>,
+    pub total_count: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -762,16 +797,18 @@ pub struct FaceScanTarget {
 pub fn list_media_faces(conn: &Connection, media_id: i64) -> Result<Vec<MediaFaceDto>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, media_id, person_id, bbox_json, confidence, thumb_path, model_profile
-             FROM faces
-             WHERE media_id = ?1 AND is_ignored = 0
-             ORDER BY confidence DESC, id ASC",
+            "SELECT f.id, f.media_id, f.person_id, p.name, p.is_unnamed, f.bbox_json,
+                    f.confidence, f.thumb_path, f.model_profile, f.is_manual
+             FROM faces f
+             LEFT JOIN persons p ON p.id = f.person_id
+             WHERE f.media_id = ?1 AND f.is_ignored = 0
+             ORDER BY f.confidence DESC, f.id ASC",
         )
         .map_err(|e| format!("Failed to prepare list_media_faces: {}", e))?;
 
     let iter = stmt
         .query_map(params![media_id], |row| {
-            let bbox_json: String = row.get(3)?;
+            let bbox_json: String = row.get(5)?;
             let bbox = serde_json::from_str::<FaceBboxDto>(&bbox_json).unwrap_or(FaceBboxDto {
                 x: 0.0,
                 y: 0.0,
@@ -782,15 +819,625 @@ pub fn list_media_faces(conn: &Connection, media_id: i64) -> Result<Vec<MediaFac
                 id: row.get(0)?,
                 media_id: row.get(1)?,
                 person_id: row.get(2)?,
+                person_name: row.get(3)?,
+                person_is_unnamed: row.get::<_, Option<i64>>(4)?.map(|v| v != 0),
                 bbox,
-                confidence: row.get(4)?,
-                thumb_path: row.get(5)?,
-                model_profile: row.get(6)?,
+                confidence: row.get(6)?,
+                thumb_path: row.get(7)?,
+                model_profile: row.get(8)?,
+                is_manual: row.get::<_, i64>(9)? != 0,
             })
         })
         .map_err(|e| format!("Failed to query list_media_faces: {}", e))?;
 
     iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn map_person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonDto> {
+    let id: i64 = row.get(0)?;
+    let cover_face_id: Option<i64> = row.get(4)?;
+    let cover_avatar_url = cover_face_id
+        .map(|fid| format!("bicasa://face/{}", fid))
+        .unwrap_or_default();
+    Ok(PersonDto {
+        id,
+        name: row.get(1)?,
+        is_unnamed: row.get::<_, i64>(2)? != 0,
+        is_hidden: row.get::<_, i64>(3)? != 0,
+        cover_face_id,
+        cover_avatar_url,
+        face_count: row.get(5)?,
+        photo_count: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+pub fn list_persons(conn: &Connection, include_hidden: bool) -> Result<Vec<PersonDto>, String> {
+    let hidden_clause = if include_hidden {
+        ""
+    } else {
+        "AND p.is_hidden = 0"
+    };
+    let sql = format!(
+        "SELECT p.id, p.name, p.is_unnamed, p.is_hidden,
+                COALESCE(
+                    (SELECT f2.id FROM faces f2 WHERE f2.id = p.cover_face_id AND f2.person_id = p.id AND f2.is_ignored = 0 LIMIT 1),
+                    (SELECT f3.id FROM faces f3 WHERE f3.person_id = p.id AND f3.is_ignored = 0 ORDER BY f3.confidence DESC, f3.id ASC LIMIT 1)
+                ) AS effective_cover_id,
+                COUNT(f.id) AS face_count,
+                COUNT(DISTINCT f.media_id) AS photo_count,
+                p.created_at
+         FROM persons p
+         JOIN faces f ON f.person_id = p.id AND f.is_ignored = 0
+         WHERE 1 = 1 {}
+         GROUP BY p.id
+         HAVING COUNT(f.id) > 0
+         ORDER BY p.is_unnamed ASC, photo_count DESC, p.id ASC",
+        hidden_clause
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Failed to prepare list_persons: {}", e))?;
+    let iter = stmt
+        .query_map([], map_person_row)
+        .map_err(|e| format!("Failed to query list_persons: {}", e))?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn get_person_by_id(conn: &Connection, person_id: i64) -> Result<Option<PersonDto>, String> {
+    conn.query_row(
+        "SELECT p.id, p.name, p.is_unnamed, p.is_hidden,
+                COALESCE(
+                    (SELECT f2.id FROM faces f2 WHERE f2.id = p.cover_face_id AND f2.person_id = p.id AND f2.is_ignored = 0 LIMIT 1),
+                    (SELECT f3.id FROM faces f3 WHERE f3.person_id = p.id AND f3.is_ignored = 0 ORDER BY f3.confidence DESC, f3.id ASC LIMIT 1)
+                ) AS effective_cover_id,
+                (SELECT COUNT(*) FROM faces f WHERE f.person_id = p.id AND f.is_ignored = 0) AS face_count,
+                (SELECT COUNT(DISTINCT f.media_id) FROM faces f WHERE f.person_id = p.id AND f.is_ignored = 0) AS photo_count,
+                p.created_at
+         FROM persons p
+         WHERE p.id = ?1",
+        params![person_id],
+        map_person_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to load person {}: {}", person_id, e))
+}
+
+pub fn search_persons(conn: &Connection, query: &str, limit: u32) -> Result<Vec<PersonDto>, String> {
+    let trimmed = query.trim();
+    let lim = limit.clamp(1, 100) as i64;
+    if trimmed.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.name, p.is_unnamed, p.is_hidden,
+                        COALESCE(
+                            (SELECT f2.id FROM faces f2 WHERE f2.id = p.cover_face_id AND f2.person_id = p.id AND f2.is_ignored = 0 LIMIT 1),
+                            (SELECT f3.id FROM faces f3 WHERE f3.person_id = p.id AND f3.is_ignored = 0 ORDER BY f3.confidence DESC, f3.id ASC LIMIT 1)
+                        ) AS effective_cover_id,
+                        COUNT(f.id) AS face_count,
+                        COUNT(DISTINCT f.media_id) AS photo_count,
+                        p.created_at
+                 FROM persons p
+                 JOIN faces f ON f.person_id = p.id AND f.is_ignored = 0
+                 WHERE p.is_hidden = 0
+                 GROUP BY p.id
+                 HAVING COUNT(f.id) > 0
+                 ORDER BY p.is_unnamed ASC, photo_count DESC, p.id ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(params![lim], map_person_row)
+            .map_err(|e| e.to_string())?;
+        return iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
+    }
+
+    let escaped = trimmed
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{}%", escaped);
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.name, p.is_unnamed, p.is_hidden,
+                    COALESCE(
+                        (SELECT f2.id FROM faces f2 WHERE f2.id = p.cover_face_id AND f2.person_id = p.id AND f2.is_ignored = 0 LIMIT 1),
+                        (SELECT f3.id FROM faces f3 WHERE f3.person_id = p.id AND f3.is_ignored = 0 ORDER BY f3.confidence DESC, f3.id ASC LIMIT 1)
+                    ) AS effective_cover_id,
+                    COUNT(f.id) AS face_count,
+                    COUNT(DISTINCT f.media_id) AS photo_count,
+                    p.created_at
+             FROM persons p
+             JOIN faces f ON f.person_id = p.id AND f.is_ignored = 0
+             WHERE p.is_hidden = 0 AND p.name LIKE ?1 ESCAPE '\\'
+             GROUP BY p.id
+             HAVING COUNT(f.id) > 0
+             ORDER BY p.is_unnamed ASC, photo_count DESC, p.id ASC
+             LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let iter = stmt
+        .query_map(params![pattern, lim], map_person_row)
+        .map_err(|e| e.to_string())?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn list_person_faces(
+    conn: &Connection,
+    person_id: i64,
+    limit: u32,
+) -> Result<Vec<PersonFaceThumbDto>, String> {
+    let lim = limit.clamp(1, 200) as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, media_id, confidence, thumb_path
+             FROM faces
+             WHERE person_id = ?1 AND is_ignored = 0
+             ORDER BY confidence DESC, id ASC
+             LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let iter = stmt
+        .query_map(params![person_id, lim], |row| {
+            Ok(PersonFaceThumbDto {
+                face_id: row.get(0)?,
+                media_id: row.get(1)?,
+                confidence: row.get(2)?,
+                thumb_path: row.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn rename_person(conn: &Connection, person_id: i64, name: &str) -> Result<PersonDto, String> {
+    let trimmed = name.trim();
+    let (next_name, is_unnamed) = if trimmed.is_empty() {
+        (format!("未命名人物 #{}", person_id), 1i64)
+    } else {
+        (trimmed.to_string(), 0i64)
+    };
+    let changed = conn
+        .execute(
+            "UPDATE persons SET name = ?2, is_unnamed = ?3 WHERE id = ?1",
+            params![person_id, next_name, is_unnamed],
+        )
+        .map_err(|e| format!("更新人物名稱失敗：{}", e))?;
+    if changed == 0 {
+        return Err("找不到指定的人物".to_string());
+    }
+    get_person_by_id(conn, person_id)?.ok_or_else(|| "找不到指定的人物".to_string())
+}
+
+pub fn merge_persons(
+    conn: &Connection,
+    source_id: i64,
+    target_id: i64,
+) -> Result<PersonDto, String> {
+    if source_id == target_id {
+        return Err("無法將同一位人物合併給自己".to_string());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("開始合併人物交易失敗：{}", e))?;
+
+    let tx_res = (|| -> Result<(), String> {
+        let src_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM persons WHERE id = ?1)",
+                params![source_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?
+            != 0;
+        let dst_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM persons WHERE id = ?1)",
+                params![target_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?
+            != 0;
+        if !src_exists || !dst_exists {
+            return Err("來源或目標人物不存在".to_string());
+        }
+
+        // Move non-ignored faces and mark as manual so reclustering keeps the user's merge
+        conn.execute(
+            "UPDATE faces SET person_id = ?2, is_manual = 1 WHERE person_id = ?1 AND is_ignored = 0",
+            params![source_id, target_id],
+        )
+        .map_err(|e| format!("轉移人臉失敗：{}", e))?;
+        // Ensure any ignored faces referencing source are detached before deleting source
+        conn.execute(
+            "UPDATE faces SET person_id = NULL WHERE person_id = ?1 AND is_ignored = 1",
+            params![source_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM persons WHERE id = ?1", params![source_id])
+            .map_err(|e| format!("刪除來源人物失敗：{}", e))?;
+        crate::ai::cluster::refresh_person_centroid_and_cover(conn, target_id)?;
+        Ok(())
+    })();
+
+    match tx_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("提交合併人物交易失敗：{}", e))?;
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    }
+
+    get_person_by_id(conn, target_id)?.ok_or_else(|| "找不到合併後的目標人物".to_string())
+}
+
+pub fn toggle_hide_person(
+    conn: &Connection,
+    person_id: i64,
+    is_hidden: bool,
+) -> Result<(), String> {
+    let changed = conn
+        .execute(
+            "UPDATE persons SET is_hidden = ?2 WHERE id = ?1",
+            params![person_id, if is_hidden { 1 } else { 0 }],
+        )
+        .map_err(|e| format!("更新人物隱藏狀態失敗：{}", e))?;
+    if changed == 0 {
+        return Err("找不到指定的人物".to_string());
+    }
+    Ok(())
+}
+
+pub fn set_person_cover_face(
+    conn: &Connection,
+    person_id: i64,
+    face_id: i64,
+) -> Result<(), String> {
+    let valid: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM faces WHERE id = ?1 AND person_id = ?2 AND is_ignored = 0",
+            params![face_id, person_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("驗證封面人臉失敗：{}", e))?;
+    if valid == 0 {
+        return Err("所選頭像不屬於此人物或已被忽略".to_string());
+    }
+    conn.execute(
+        "UPDATE persons SET cover_face_id = ?2 WHERE id = ?1",
+        params![person_id, face_id],
+    )
+    .map_err(|e| format!("更新人物封面失敗：{}", e))?;
+    Ok(())
+}
+
+pub fn assign_face_to_person(
+    conn: &Connection,
+    face_id: i64,
+    target_person_id: Option<i64>,
+    new_name: Option<&str>,
+) -> Result<i64, String> {
+    let cleaned_name = new_name.map(str::trim).filter(|s| !s.is_empty());
+    if target_person_id.is_none() && cleaned_name.is_none() {
+        return Err("請選擇既有人物或輸入新人物名稱".to_string());
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("開始指派人臉交易失敗：{}", e))?;
+
+    let tx_res = (|| -> Result<i64, String> {
+        let face_row: Option<(Option<i64>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT person_id, embedding FROM faces WHERE id = ?1",
+                params![face_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((old_person_id, emb_blob)) = face_row else {
+            return Err("找不到指定的人臉".to_string());
+        };
+
+        let resolved_pid = if let Some(tid) = target_person_id {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM persons WHERE id = ?1",
+                    params![tid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if exists == 0 {
+                return Err("目標人物不存在".to_string());
+            }
+            tid
+        } else {
+            let name = cleaned_name.unwrap();
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+                 VALUES (?1, ?2, 0, ?3, 0, ?4)",
+                params![name, face_id, now, emb_blob],
+            )
+            .map_err(|e| format!("建立新人物失敗：{}", e))?;
+            conn.last_insert_rowid()
+        };
+
+        conn.execute(
+            "UPDATE faces SET person_id = ?2, is_manual = 1, is_ignored = 0 WHERE id = ?1",
+            params![face_id, resolved_pid],
+        )
+        .map_err(|e| format!("更新人臉歸屬失敗：{}", e))?;
+
+        crate::ai::cluster::refresh_person_centroid_and_cover(conn, resolved_pid)?;
+        if let Some(old_pid) = old_person_id {
+            if old_pid != resolved_pid {
+                crate::ai::cluster::refresh_person_centroid_and_cover(conn, old_pid)?;
+                crate::ai::cluster::cleanup_person_if_empty_unnamed(conn, old_pid)?;
+            }
+        }
+        Ok(resolved_pid)
+    })();
+
+    match tx_res {
+        Ok(pid) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("提交指派人臉交易失敗：{}", e))?;
+            Ok(pid)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn unassign_face(conn: &Connection, face_id: i64) -> Result<i64, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("開始拆出人臉交易失敗：{}", e))?;
+
+    let tx_res = (|| -> Result<i64, String> {
+        let face_row: Option<(Option<i64>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT person_id, embedding FROM faces WHERE id = ?1",
+                params![face_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((old_person_id, emb_blob)) = face_row else {
+            return Err("找不到指定的人臉".to_string());
+        };
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+             VALUES ('未命名人物', ?1, 0, ?2, 1, ?3)",
+            params![face_id, now, emb_blob],
+        )
+        .map_err(|e| format!("建立獨立未命名人物失敗：{}", e))?;
+        let new_pid = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE persons SET name = ?2 WHERE id = ?1",
+            params![new_pid, format!("未命名人物 #{}", new_pid)],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE faces SET person_id = ?2, is_manual = 1, is_ignored = 0 WHERE id = ?1",
+            params![face_id, new_pid],
+        )
+        .map_err(|e| format!("更新拆出人臉失敗：{}", e))?;
+
+        if let Some(old_pid) = old_person_id {
+            crate::ai::cluster::refresh_person_centroid_and_cover(conn, old_pid)?;
+            crate::ai::cluster::cleanup_person_if_empty_unnamed(conn, old_pid)?;
+        }
+        Ok(new_pid)
+    })();
+
+    match tx_res {
+        Ok(pid) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("提交拆出人臉交易失敗：{}", e))?;
+            Ok(pid)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn ignore_face(conn: &Connection, face_id: i64, ignored: bool) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("開始忽略人臉交易失敗：{}", e))?;
+
+    let tx_res = (|| -> Result<(), String> {
+        let old_person_id: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT person_id FROM faces WHERE id = ?1",
+                params![face_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(old_pid_opt) = old_person_id else {
+            return Err("找不到指定的人臉".to_string());
+        };
+
+        if ignored {
+            conn.execute(
+                "UPDATE faces SET is_ignored = 1, person_id = NULL, is_manual = 1 WHERE id = ?1",
+                params![face_id],
+            )
+            .map_err(|e| format!("標記忽略人臉失敗：{}", e))?;
+            if let Some(old_pid) = old_pid_opt {
+                crate::ai::cluster::refresh_person_centroid_and_cover(conn, old_pid)?;
+                crate::ai::cluster::cleanup_person_if_empty_unnamed(conn, old_pid)?;
+            }
+        } else {
+            conn.execute(
+                "UPDATE faces SET is_ignored = 0, is_manual = 0 WHERE id = ?1",
+                params![face_id],
+            )
+            .map_err(|e| format!("還原忽略人臉失敗：{}", e))?;
+        }
+        Ok(())
+    })();
+
+    match tx_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("提交忽略人臉交易失敗：{}", e))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+fn dedup_person_ids(ids: &[i64]) -> Vec<i64> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+pub fn count_media_by_persons(
+    conn: &Connection,
+    person_ids: &[i64],
+    mode: &str,
+) -> Result<u64, String> {
+    let uniq = dedup_person_ids(person_ids);
+    if uniq.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(uniq.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let is_and = mode.trim().eq_ignore_ascii_case("and");
+    let sql = if is_and {
+        format!(
+            "SELECT COUNT(*) FROM (
+                SELECT f.media_id
+                FROM faces f
+                WHERE f.is_ignored = 0 AND f.person_id IN ({})
+                GROUP BY f.media_id
+                HAVING COUNT(DISTINCT f.person_id) = ?
+             )",
+            placeholders
+        )
+    } else {
+        format!(
+            "SELECT COUNT(DISTINCT f.media_id)
+             FROM faces f
+             WHERE f.is_ignored = 0 AND f.person_id IN ({})",
+            placeholders
+        )
+    };
+
+    let mut params_vec: Vec<rusqlite::types::Value> = uniq
+        .iter()
+        .map(|&id| rusqlite::types::Value::Integer(id))
+        .collect();
+    if is_and {
+        params_vec.push(rusqlite::types::Value::Integer(uniq.len() as i64));
+    }
+
+    let cnt: i64 = conn
+        .query_row(&sql, rusqlite::params_from_iter(params_vec), |r| r.get(0))
+        .map_err(|e| format!("統計人物篩選張數失敗：{}", e))?;
+    Ok(cnt.max(0) as u64)
+}
+
+pub fn query_media_by_persons(
+    conn: &Connection,
+    person_ids: &[i64],
+    mode: &str,
+    sort_by: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<PersonMediaQueryResult, String> {
+    let uniq = dedup_person_ids(person_ids);
+    if uniq.is_empty() {
+        return Ok(PersonMediaQueryResult {
+            items: Vec::new(),
+            total_count: 0,
+        });
+    }
+
+    let total_count = count_media_by_persons(conn, &uniq, mode)?;
+    if total_count == 0 {
+        return Ok(PersonMediaQueryResult {
+            items: Vec::new(),
+            total_count: 0,
+        });
+    }
+
+    let placeholders = std::iter::repeat("?")
+        .take(uniq.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let is_and = mode.trim().eq_ignore_ascii_case("and");
+    let order = order_clause(sort_by);
+    let sub_query = if is_and {
+        format!(
+            "SELECT f.media_id
+             FROM faces f
+             WHERE f.is_ignored = 0 AND f.person_id IN ({})
+             GROUP BY f.media_id
+             HAVING COUNT(DISTINCT f.person_id) = ?",
+            placeholders
+        )
+    } else {
+        format!(
+            "SELECT DISTINCT f.media_id
+             FROM faces f
+             WHERE f.is_ignored = 0 AND f.person_id IN ({})",
+            placeholders
+        )
+    };
+
+    let sql = format!(
+        "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
+                m.decoder_plugin_id, m.size, m.mtime, m.width, m.height,
+                m.duration_ms, m.taken_at, m.exif_json, m.is_favorite,
+                r.steps_json, m.face_scan_status
+         FROM media_items m
+         LEFT JOIN edit_recipes r ON r.media_id = m.id
+         WHERE m.id IN ({})
+         ORDER BY {}
+         LIMIT ? OFFSET ?",
+        sub_query, order
+    );
+
+    let mut params_vec: Vec<rusqlite::types::Value> = uniq
+        .iter()
+        .map(|&id| rusqlite::types::Value::Integer(id))
+        .collect();
+    if is_and {
+        params_vec.push(rusqlite::types::Value::Integer(uniq.len() as i64));
+    }
+    params_vec.push(rusqlite::types::Value::Integer(limit.clamp(1, 20000) as i64));
+    params_vec.push(rusqlite::types::Value::Integer(offset as i64));
+
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let iter = stmt
+        .query_map(rusqlite::params_from_iter(params_vec), map_media_row)
+        .map_err(|e| e.to_string())?;
+    let items = iter
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(PersonMediaQueryResult { items, total_count })
 }
 
 pub fn get_face_scan_counts(conn: &Connection) -> Result<FaceScanCountsDto, String> {
@@ -1099,6 +1746,201 @@ mod tests {
         if let Some(parent) = dir.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn person_crud_merge_assign_unassign_ignore_and_cover() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Photos', 'Photos', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Photos', 'C:\\\\Photos')",
+            params![rid],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+
+        let mut mids = Vec::new();
+        for i in 0..4 {
+            conn.execute(
+                "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at, face_scan_status)
+                 VALUES (?1, ?2, ?3, '.jpg', 'image', 100, 100, '2026-01-01', 1)",
+                params![fid, format!("C:\\\\Photos\\\\p{}.jpg", i), format!("p{}.jpg", i)],
+            )
+            .unwrap();
+            mids.push(conn.last_insert_rowid());
+        }
+
+        let unit = |axis: usize| -> Vec<u8> {
+            let mut v = vec![0.0f32; 512];
+            v[axis] = 1.0;
+            crate::ai::pipeline::embedding_to_le_bytes(&v)
+        };
+
+        // Create two unnamed persons with 2 faces total
+        conn.execute(
+            "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+             VALUES ('未命名人物 #1', NULL, 0, '2026-01-01', 1, ?1)",
+            params![unit(0)],
+        )
+        .unwrap();
+        let p1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+             VALUES ('未命名人物 #2', NULL, 0, '2026-01-01', 1, ?1)",
+            params![unit(1)],
+        )
+        .unwrap();
+        let p2 = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, is_manual, is_ignored)
+             VALUES (?1, ?2, '{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2}', 0.95, ?3, 0, 0)",
+            params![mids[0], p1, unit(0)],
+        )
+        .unwrap();
+        let f1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, is_manual, is_ignored)
+             VALUES (?1, ?2, '{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2}', 0.92, ?3, 0, 0)",
+            params![mids[1], p2, unit(1)],
+        )
+        .unwrap();
+        let f2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, is_manual, is_ignored)
+             VALUES (?1, ?2, '{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2}', 0.88, ?3, 0, 0)",
+            params![mids[2], p2, unit(1)],
+        )
+        .unwrap();
+        let f3 = conn.last_insert_rowid();
+
+        // Rename p1
+        let renamed = rename_person(&conn, p1, " 姊姊 ").unwrap();
+        assert_eq!(renamed.name, "姊姊");
+        assert!(!renamed.is_unnamed);
+
+        // Cannot merge into self
+        assert!(merge_persons(&conn, p1, p1).is_err());
+
+        // Merge p2 into p1
+        let merged = merge_persons(&conn, p2, p1).unwrap();
+        assert_eq!(merged.id, p1);
+        assert_eq!(merged.face_count, 3);
+        assert_eq!(merged.photo_count, 3);
+        assert!(get_person_by_id(&conn, p2).unwrap().is_none());
+
+        // Invalid cover face rejected; valid cover face accepted
+        let foreign_pid = unassign_face(&conn, f3).unwrap();
+        assert!(set_person_cover_face(&conn, p1, f3).is_err());
+        set_person_cover_face(&conn, p1, f2).unwrap();
+        assert_eq!(get_person_by_id(&conn, p1).unwrap().unwrap().cover_face_id, Some(f2));
+
+        // Ignore f2 (which was p1's cover) -> p1 cover must auto-repair to f1
+        ignore_face(&conn, f2, true).unwrap();
+        let p1_after = get_person_by_id(&conn, p1).unwrap().unwrap();
+        assert_eq!(p1_after.face_count, 1);
+        assert_eq!(p1_after.cover_face_id, Some(f1));
+
+        // Assign f3 to a brand new named person "妹妹" -> old unnamed foreign_pid should be cleaned up
+        let mei_id = assign_face_to_person(&conn, f3, None, Some("妹妹")).unwrap();
+        assert_ne!(mei_id, foreign_pid);
+        assert!(get_person_by_id(&conn, foreign_pid).unwrap().is_none());
+        let mei = get_person_by_id(&conn, mei_id).unwrap().unwrap();
+        assert_eq!(mei.name, "妹妹");
+        assert!(!mei.is_unnamed);
+        assert_eq!(mei.cover_face_id, Some(f3));
+
+        // List persons orders named first
+        let list = list_persons(&conn, false).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "姊姊");
+        assert_eq!(list[1].name, "妹妹");
+
+        // search_persons must escape LIKE wildcards (% and _)
+        assert!(search_persons(&conn, "%", 10).unwrap().is_empty());
+        assert!(search_persons(&conn, "_", 10).unwrap().is_empty());
+        assert_eq!(search_persons(&conn, "姊", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn query_media_by_persons_and_or_and_ignored_exclusion() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Photos', 'Photos', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Photos', 'C:\\\\Photos')",
+            params![rid],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+
+        let mut mids = Vec::new();
+        for i in 0..4 {
+            conn.execute(
+                "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+                 VALUES (?1, ?2, ?3, '.jpg', 'image', 100, 100, ?4, '2026-01-01')",
+                params![
+                    fid,
+                    format!("C:\\\\Photos\\\\m{}.jpg", i),
+                    format!("m{}.jpg", i),
+                    format!("2026-01-0{}T12:00:00Z", i + 1)
+                ],
+            )
+            .unwrap();
+            mids.push(conn.last_insert_rowid());
+        }
+
+        conn.execute("INSERT INTO persons (name, is_unnamed, created_at) VALUES ('A', 0, '2026-01-01')", []).unwrap();
+        let pa = conn.last_insert_rowid();
+        conn.execute("INSERT INTO persons (name, is_unnamed, created_at) VALUES ('B', 0, '2026-01-01')", []).unwrap();
+        let pb = conn.last_insert_rowid();
+
+        let add_face = |mid: i64, pid: i64, ignored: bool| {
+            conn.execute(
+                "INSERT INTO faces (media_id, person_id, bbox_json, confidence, is_manual, is_ignored)
+                 VALUES (?1, ?2, '{\"x\":0,\"y\":0,\"w\":0.1,\"h\":0.1}', 0.9, 0, ?3)",
+                params![mid, pid, if ignored { 1 } else { 0 }],
+            )
+            .unwrap();
+        };
+
+        // m0: A only
+        add_face(mids[0], pa, false);
+        // m1: A + B (group photo)
+        add_face(mids[1], pa, false);
+        add_face(mids[1], pb, false);
+        // m2: B only (plus an ignored face of A!)
+        add_face(mids[2], pb, false);
+        add_face(mids[2], pa, true);
+        // m3: neither (ignored A only)
+        add_face(mids[3], pa, true);
+
+        // AND must return ONLY m1 (m2's A is ignored!)
+        assert_eq!(count_media_by_persons(&conn, &[pa, pb], "and").unwrap(), 1);
+        let and_res = query_media_by_persons(&conn, &[pa, pb, pa], "and", "date-desc", 100, 0).unwrap();
+        assert_eq!(and_res.total_count, 1);
+        assert_eq!(and_res.items.len(), 1);
+        assert_eq!(and_res.items[0].id, mids[1]);
+
+        // OR must return m0, m1, m2 (m3 excluded because ignored)
+        assert_eq!(count_media_by_persons(&conn, &[pa, pb], "or").unwrap(), 3);
+        let or_res = query_media_by_persons(&conn, &[pa, pb], "or", "date-asc", 100, 0).unwrap();
+        assert_eq!(or_res.total_count, 3);
+        let or_ids: Vec<i64> = or_res.items.iter().map(|m| m.id).collect();
+        assert_eq!(or_ids, vec![mids[0], mids[1], mids[2]]);
+
+        // Empty list returns empty
+        assert_eq!(count_media_by_persons(&conn, &[], "and").unwrap(), 0);
+        assert!(query_media_by_persons(&conn, &[], "or", "date-desc", 10, 0).unwrap().items.is_empty());
     }
 }
 

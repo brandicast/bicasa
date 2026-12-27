@@ -4,6 +4,10 @@ import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialo
 import type {
   AiModelProfile,
   AiProviderStatus,
+  BatchExportPreview,
+  BatchExportProgress,
+  ClusterStats,
+  ClusterStrictness,
   CropRecipe,
   ExifInfo,
   FaceBbox,
@@ -13,6 +17,8 @@ import type {
   LibraryRoot,
   MediaItem,
   ModelDownloadProgress,
+  Person,
+  PersonFilterMode,
   PluginManifest,
   SortOption,
   StorageOverview,
@@ -72,6 +78,7 @@ export interface BackendMediaItem {
   exifJson: string | null
   isFavorite: boolean
   editRecipeJson: string | null
+  faceScanStatus: number
 }
 
 export interface CacheSettings {
@@ -130,10 +137,43 @@ export interface BackendMediaFace {
   id: number
   mediaId: number
   personId: number | null
+  personName: string | null
+  personIsUnnamed: boolean | null
   bbox: FaceBbox
   confidence: number
   thumbPath: string | null
   modelProfile: string | null
+  isManual: boolean
+}
+
+export interface BackendPerson {
+  id: number
+  name: string
+  isUnnamed: boolean
+  isHidden: boolean
+  coverFaceId: number | null
+  coverAvatarUrl: string
+  faceCount: number
+  photoCount: number
+  createdAt: string
+}
+
+export interface BackendPersonFaceThumb {
+  faceId: number
+  mediaId: number
+  confidence: number
+  thumbPath: string | null
+}
+
+export interface BackendPersonMediaQueryResult {
+  items: BackendMediaItem[]
+  totalCount: number
+}
+
+export interface BackendSingleMediaFaceScanResult {
+  faceScanStatus: number
+  faces: BackendMediaFace[]
+  newlyScanned: boolean
 }
 
 export function isTauriRuntime(): boolean {
@@ -213,6 +253,21 @@ export function mapFolderToUi(f: BackendFolder, existingChildrenIds: string[] = 
   }
 }
 
+export function mapPersonToUi(p: BackendPerson): Person {
+  return {
+    id: String(p.id),
+    name: p.name,
+    isUnnamed: p.isUnnamed,
+    isHidden: p.isHidden,
+    coverFaceId: p.coverFaceId != null ? String(p.coverFaceId) : null,
+    coverAvatarUrl: p.coverFaceId != null ? bicasaFaceUrl(p.coverFaceId) : '',
+    accentTone: 'var(--accent)',
+    faceCount: p.faceCount,
+    photoCount: p.photoCount,
+    createdAt: p.createdAt,
+  }
+}
+
 export function mapMediaToUi(m: BackendMediaItem): {
   item: MediaItem
   recipe: CropRecipe | null
@@ -251,6 +306,7 @@ export function mapMediaToUi(m: BackendMediaItem): {
       takenAt: m.takenAt,
       exif,
       isFavorite: m.isFavorite,
+      faceScanStatus: (m.faceScanStatus ?? 0) as 0 | 1 | 2 | 3,
       faces: [],
       thumbUrl: bicasaThumbUrl(m.id, m.mtime, 384, undefined, rev),
       fullUrl: bicasaMediaUrl(m.id, m.mtime, rev),
@@ -416,4 +472,71 @@ export const backend = {
     listen<ModelDownloadProgress>('bicasa://ai-model-download', (ev) => handler(ev.payload)),
   onFaceScanProgress: (handler: (payload: FaceScanProgress) => void): Promise<UnlistenFn> =>
     listen<FaceScanProgress>('bicasa://face-scan-progress', (ev) => handler(ev.payload)),
+  // Phase 3B: Faces-book Clustering, Person CRUD, AND/OR Filtering & Batch Export
+  getClusterStrictness: () => invoke<ClusterStrictness>('get_cluster_strictness'),
+  setClusterStrictness: (strictness: ClusterStrictness) =>
+    invoke<ClusterStrictness>('set_cluster_strictness', { strictness }),
+  clusterUnassignedFaces: () => invoke<ClusterStats>('cluster_unassigned_faces'),
+  reclusterFaces: (strictness?: ClusterStrictness) =>
+    invoke<ClusterStats>('recluster_faces', { strictness: strictness ?? null }),
+  listPersons: (includeHidden: boolean) =>
+    invoke<BackendPerson[]>('list_persons', { includeHidden }),
+  searchPersons: (query: string, limit = 20) =>
+    invoke<BackendPerson[]>('search_persons', { query, limit }),
+  listPersonFaces: (personId: number, limit = 80) =>
+    invoke<BackendPersonFaceThumb[]>('list_person_faces', { personId, limit }),
+  renamePerson: (personId: number, name: string) =>
+    invoke<BackendPerson>('rename_person', { personId, name }),
+  mergePersons: (sourceId: number, targetId: number) =>
+    invoke<BackendPerson>('merge_persons', { sourceId, targetId }),
+  toggleHidePerson: (personId: number, isHidden: boolean) =>
+    invoke<void>('toggle_hide_person', { personId, isHidden }),
+  setPersonCoverFace: (personId: number, faceId: number) =>
+    invoke<void>('set_person_cover_face', { personId, faceId }),
+  assignFaceToPerson: (params: {
+    faceId: number
+    targetPersonId?: number | null
+    newName?: string | null
+  }) =>
+    invoke<number>('assign_face_to_person', {
+      faceId: params.faceId,
+      targetPersonId: params.targetPersonId ?? null,
+      newName: params.newName ?? null,
+    }),
+  unassignFace: (faceId: number) => invoke<number>('unassign_face', { faceId }),
+  ignoreFace: (faceId: number, ignored: boolean) =>
+    invoke<void>('ignore_face', { faceId, ignored }),
+  queryMediaByPersons: (params: {
+    personIds: number[]
+    mode: PersonFilterMode
+    sortBy?: SortOption
+    limit?: number
+    offset?: number
+  }) =>
+    invoke<BackendPersonMediaQueryResult>('query_media_by_persons', {
+      personIds: params.personIds,
+      mode: params.mode,
+      sortBy: params.sortBy ?? 'date-desc',
+      limit: params.limit ?? 5000,
+      offset: params.offset ?? 0,
+    }),
+  countMediaByPersons: (personIds: number[], mode: PersonFilterMode) =>
+    invoke<number>('count_media_by_persons', { personIds, mode }),
+  scanSingleMediaFace: (mediaId: number) =>
+    invoke<BackendSingleMediaFaceScanResult>('scan_single_media_face', { mediaId }),
+  previewBatchExport: (mediaIds: number[], targetDir?: string | null) =>
+    invoke<BatchExportPreview>('preview_batch_export', {
+      mediaIds,
+      targetDir: targetDir ?? null,
+    }),
+  startBatchExport: (params: {
+    mediaIds: number[]
+    targetDir: string
+    applyCropRecipes: boolean
+    conflictMode: 'skip' | 'rename'
+  }) => invoke<void>('start_batch_export', params),
+  cancelBatchExport: () => invoke<void>('cancel_batch_export'),
+  openExportFolder: (path: string) => invoke<void>('open_export_folder', { path }),
+  onBatchExportProgress: (handler: (payload: BatchExportProgress) => void): Promise<UnlistenFn> =>
+    listen<BatchExportProgress>('bicasa://batch-export-progress', (ev) => handler(ev.payload)),
 }

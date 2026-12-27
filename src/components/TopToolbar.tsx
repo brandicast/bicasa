@@ -3,8 +3,10 @@ import {
   ArrowUpDown,
   ChevronRight,
   FileText,
+  FolderOutput,
   Heart,
   Info,
+  Loader2,
   PanelLeft,
   ScanFace,
   Search,
@@ -26,6 +28,7 @@ import type { SortOption } from '@/types/bicasa'
 interface TopToolbarProps {
   zoomPercent: number
   onResetZoom: () => void
+  visibleIds: string[]
 }
 
 const SORT_LABELS: Record<SortOption, string> = {
@@ -35,7 +38,7 @@ const SORT_LABELS: Record<SortOption, string> = {
   'size-desc': '檔案大小（大到小）',
 }
 
-export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
+export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarProps) {
   const leftSidebarOpen = useBicasaStore((s) => s.leftSidebarOpen)
   const rightInspectorOpen = useBicasaStore((s) => s.rightInspectorOpen)
   const toggleLeftSidebar = useBicasaStore((s) => s.toggleLeftSidebar)
@@ -44,6 +47,8 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
   const activeView = useBicasaStore((s) => s.activeView)
   const activeFolderId = useBicasaStore((s) => s.activeFolderId)
   const activePersonId = useBicasaStore((s) => s.activePersonId)
+  const personFilterIds = useBicasaStore((s) => s.personFilterIds)
+  const personFilterMode = useBicasaStore((s) => s.personFilterMode)
   const folders = useBicasaStore((s) => s.folders)
   const persons = useBicasaStore((s) => s.persons)
 
@@ -57,6 +62,7 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const isCropMode = useBicasaStore((s) => s.isCropMode)
   const showFaceOverlay = useBicasaStore((s) => s.showFaceOverlay)
+  const isScanningSingleFace = useBicasaStore((s) => s.isScanningSingleFace)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
 
   const navigateToAll = useBicasaStore((s) => s.navigateToAll)
@@ -67,6 +73,7 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
   const toggleFaceOverlay = useBicasaStore((s) => s.toggleFaceOverlay)
   const toggleFavorite = useBicasaStore((s) => s.toggleFavorite)
   const enterCropMode = useBicasaStore((s) => s.enterCropMode)
+  const openBatchExport = useBicasaStore((s) => s.openBatchExport)
   const setSearchOpen = useBicasaStore((s) => s.setSearchOpen)
 
   const lightboxItem = lightboxMediaId
@@ -87,6 +94,28 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
     ? persons.find((p) => p.id === activePersonId) ?? null
     : null
 
+  const filterPersons = personFilterIds
+    .map((id) => persons.find((p) => p.id === id))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p))
+  const filterTitle = filterPersons
+    .map((p) => p.name)
+    .join(personFilterMode === 'and' ? ' ∩ ' : ' ∪ ')
+  const filterSuffix = personFilterMode === 'and' ? '（合照）' : '（任一人）'
+
+  const canBatchExport =
+    !lightboxItem &&
+    visibleIds.length > 0 &&
+    (activeView === 'person-detail' ||
+      activeView === 'people-filter' ||
+      activeView === 'favorites')
+
+  const exportScopeTitle =
+    activeView === 'favorites'
+      ? '收藏'
+      : activeView === 'person-detail'
+        ? activePerson?.name ?? '人物相簿'
+        : `${filterTitle}${filterSuffix}`
+
   return (
     <header className="chrome-select-none z-20 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-toolbar)] px-3 backdrop-blur-md">
       {/* Left: Sidebar toggle + Breadcrumbs */}
@@ -106,7 +135,7 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
           <TooltipContent>左側邊欄（[）</TooltipContent>
         </Tooltip>
 
-        {lightboxItem && (
+        {lightboxItem ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -121,7 +150,22 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
             </TooltipTrigger>
             <TooltipContent>{isCropMode ? '退出編輯（Esc）' : '返回網格（Esc）'}</TooltipContent>
           </Tooltip>
-        )}
+        ) : (activeView === 'person-detail' || activeView === 'people-filter') ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={navigateToPeople}
+                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>返回</span>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>返回人物牆（Esc）</TooltipContent>
+          </Tooltip>
+        ) : null}
 
         <nav className="flex min-w-0 items-center gap-1 text-[13px] font-medium">
           {lightboxItem ? (
@@ -150,6 +194,25 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
               </button>
               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
               <span className="truncate text-[var(--text-primary)]">{activePerson?.name ?? '未知人物'}</span>
+            </div>
+          ) : activeView === 'people-filter' ? (
+            <div className="flex min-w-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={navigateToPeople}
+                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                人物
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span className="truncate text-[var(--text-primary)]">
+                {filterTitle || '多選篩選'}
+                {filterTitle && (
+                  <span className="ml-1 text-[11px] font-normal text-[var(--text-secondary)]">
+                    {filterSuffix}
+                  </span>
+                )}
+              </span>
             </div>
           ) : (
             <div className="flex min-w-0 items-center gap-0.5">
@@ -220,13 +283,20 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
                     variant="ghost"
                     size="icon-sm"
                     onClick={toggleFaceOverlay}
+                    disabled={isScanningSingleFace}
                     className={cn(showFaceOverlay && 'bg-[var(--accent-soft)] text-[var(--accent-text)]')}
                     aria-label="顯示或隱藏人臉框"
                   >
-                    <ScanFace className="h-4 w-4" />
+                    {isScanningSingleFace ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                    ) : (
+                      <ScanFace className="h-4 w-4" />
+                    )}
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>人臉框（O）</TooltipContent>
+                <TooltipContent>
+                  {isScanningSingleFace ? '正在偵測此照片人臉…' : '人臉框（O）'}
+                </TooltipContent>
               </Tooltip>
             )}
 
@@ -236,7 +306,7 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
                   variant="ghost"
                   size="icon-sm"
                   onClick={() => toggleFavorite(lightboxItem.id)}
-                  className={cn(lightboxItem.isFavorite && 'text-rose-400 hover:text-rose-300')}
+                  className={cn(lightboxItem.isFavorite && 'text-[var(--danger-text)] hover:text-[var(--danger-text)]')}
                   aria-label="切換收藏"
                 >
                   <Heart className={cn('h-4 w-4', lightboxItem.isFavorite && 'fill-current')} />
@@ -294,6 +364,18 @@ export function TopToolbar({ zoomPercent, onResetZoom }: TopToolbarProps) {
           </>
         ) : (
           <>
+            {canBatchExport && (
+              <Button
+                variant="default"
+                size="sm"
+                onClick={() => openBatchExport(exportScopeTitle, visibleIds)}
+                className="gap-1.5"
+              >
+                <FolderOutput className="h-3.5 w-3.5" />
+                <span>匯出結果…</span>
+              </Button>
+            )}
+
             {activeView !== 'people' && (
               <>
                 {/* Thumbnail size slider: left = small (10 cols), right = large (3 cols) */}

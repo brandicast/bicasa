@@ -6,10 +6,11 @@ import {
   Crop,
   FolderOpen,
   Heart,
+  Loader2,
   PanelRightClose,
   RotateCcw,
+  ScanFace,
   SlidersHorizontal,
-  Sparkles,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -40,6 +41,8 @@ export function MetadataInspector() {
   const toggleFavorite = useBicasaStore((s) => s.toggleFavorite)
   const navigateToPersonDetail = useBicasaStore((s) => s.navigateToPersonDetail)
   const renamePerson = useBicasaStore((s) => s.renamePerson)
+  const scanSingleMediaFace = useBicasaStore((s) => s.scanSingleMediaFace)
+  const isScanningSingleFace = useBicasaStore((s) => s.isScanningSingleFace)
   const resetCropRecipe = useBicasaStore((s) => s.resetCropRecipe)
   const enterCropMode = useBicasaStore((s) => s.enterCropMode)
   const revealInExplorer = useBicasaStore((s) => s.revealInExplorer)
@@ -131,7 +134,7 @@ export function MetadataInspector() {
                   onClick={() => toggleFavorite(item.id)}
                   className={cn(
                     'absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/55 backdrop-blur-sm transition-colors cursor-pointer',
-                    item.isFavorite ? 'text-rose-400' : 'text-white/80 hover:text-white',
+                    item.isFavorite ? 'text-[var(--danger)]' : 'text-white/80 hover:text-white',
                   )}
                   aria-label="切換收藏"
                 >
@@ -197,8 +200,8 @@ export function MetadataInspector() {
                       className={cn(
                         'rounded px-1.5 py-0.5 text-[10px] font-medium',
                         decoderPlugin.enabled
-                          ? 'bg-emerald-500/15 text-emerald-400'
-                          : 'bg-amber-500/15 text-amber-400',
+                          ? 'bg-[var(--success-soft)] text-[var(--success-text)]'
+                          : 'bg-[var(--warning-soft)] text-[var(--warning-text)]',
                       )}
                     >
                       {decoderPlugin.enabled ? '外掛已啟用' : '外掛停用中'}
@@ -265,7 +268,7 @@ export function MetadataInspector() {
             )}
 
             {/* Detected Faces */}
-            {item.faces.length > 0 && (
+            {item.faces.length > 0 ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
@@ -277,8 +280,10 @@ export function MetadataInspector() {
                     const person = face.personId
                       ? persons.find((p) => p.id === face.personId)
                       : undefined
+                    const displayName = person?.name ?? face.personName ?? '未分類人臉'
+                    const isUnnamed = person ? person.isUnnamed : Boolean(face.personIsUnnamed ?? true)
                     const isEditing = person ? editingPersonId === person.id : false
-                    const avatarSrc = person?.coverAvatarUrl ?? face.thumbUrl
+                    const avatarSrc = face.thumbUrl ?? person?.coverAvatarUrl
                     return (
                       <div
                         key={face.id}
@@ -287,7 +292,7 @@ export function MetadataInspector() {
                         {avatarSrc ? (
                           <img
                             src={avatarSrc}
-                            alt={person?.name ?? '未分類人臉'}
+                            alt={displayName}
                             className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
                           />
                         ) : (
@@ -311,6 +316,13 @@ export function MetadataInspector() {
                                 autoFocus
                                 value={nameDraft}
                                 onChange={(e) => setNameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+                                    setEditingPersonId(null)
+                                  }
+                                }}
                                 className="h-6 min-w-0 flex-1 rounded bg-[var(--bg-canvas)] px-1.5 text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--accent)] outline-none"
                               />
                               <button
@@ -327,7 +339,7 @@ export function MetadataInspector() {
                                 onClick={() => navigateToPersonDetail(person.id)}
                                 className="block truncate text-[12px] font-medium text-[var(--text-primary)] hover:text-[var(--accent-text)] cursor-pointer"
                               >
-                                {person.name}
+                                {displayName}
                               </button>
                               <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
                                 信心度 {Math.round(face.confidence * 100)}%
@@ -336,7 +348,7 @@ export function MetadataInspector() {
                           ) : (
                             <>
                               <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                                未分類人臉
+                                {displayName}
                               </div>
                               <span className="tabular-nums text-[10px] text-[var(--text-muted)]">
                                 信心度 {Math.round(face.confidence * 100)}%
@@ -349,11 +361,11 @@ export function MetadataInspector() {
                             type="button"
                             onClick={() => {
                               setEditingPersonId(person.id)
-                              setNameDraft(person.isUnnamed ? '' : person.name)
+                              setNameDraft(isUnnamed ? '' : person.name)
                             }}
                             className="rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
-                            {person.isUnnamed ? '命名' : '改名'}
+                            {isUnnamed ? '命名' : '改名'}
                           </button>
                         )}
                       </div>
@@ -361,7 +373,27 @@ export function MetadataInspector() {
                   })}
                 </div>
               </div>
-            )}
+            ) : backendMode === 'tauri' &&
+              item.mediaType === 'image' &&
+              (item.faceScanStatus === 0 || item.faceScanStatus === 3 || item.faceScanStatus === undefined) ? (
+              <div className="flex items-center justify-between rounded-[10px] border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-[12px] text-[var(--text-muted)]">
+                <span>尚未偵測人臉</span>
+                <Button
+                  variant="default"
+                  size="sm"
+                  disabled={isScanningSingleFace}
+                  onClick={() => void scanSingleMediaFace(item.id)}
+                  className="gap-1.5"
+                >
+                  {isScanningSingleFace ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  ) : (
+                    <ScanFace className="h-3.5 w-3.5" />
+                  )}
+                  <span>偵測人臉</span>
+                </Button>
+              </div>
+            ) : null}
 
             {/* Non-destructive Edit History */}
             {item.mediaType === 'image' && (
@@ -409,22 +441,6 @@ export function MetadataInspector() {
                 )}
               </div>
             )}
-
-            {/* Reserved Phase 4 Tags & AI Caption */}
-            <div className="rounded-[10px] border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 p-3 space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                <Sparkles className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span>標籤與 AI 描述</span>
-                <span className="ml-auto rounded bg-[var(--bg-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                  Phase 4 預留
-                </span>
-              </div>
-              <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                {item.aiCaptionPlaceholder
-                  ? `預留欄位：${item.aiCaptionPlaceholder}`
-                  : '已於資料庫 schema 預留 media_annotations 與向量欄位，日後可接入本機 Ollama / CLIP。'}
-              </p>
-            </div>
           </div>
         )}
       </div>
