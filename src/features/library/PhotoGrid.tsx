@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Check, ChevronDown, ChevronUp, Crop, Folder, Heart, Image as ImageIcon, Loader2, Pencil, Play, RefreshCw } from 'lucide-react'
+import { ChevronDown, ChevronUp, Crop, Folder, Heart, Image as ImageIcon, Loader2, Pencil, Play, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
+import { PersonNameCombobox } from '@/features/people/PersonNameCombobox'
 import { useT } from '@/i18n'
 import { localizePersonName } from '@/i18n/localizeBackend'
 import { backend, bicasaFaceUrl } from '@/lib/backend'
@@ -34,12 +35,10 @@ function appendPriority(url: string, priority: number): string {
 function ThumbnailImage({
   src,
   alt,
-  hasFaces,
   editedStyle,
 }: {
   src: string
   alt: string
-  hasFaces: boolean
   editedStyle?: React.CSSProperties
 }) {
   const imgRef = useRef<HTMLImageElement>(null)
@@ -72,8 +71,7 @@ function ThumbnailImage({
         onLoad={() => setLoadedSrc(src)}
         onError={() => setLoadedSrc(src)}
         className={cn(
-          'h-full w-full object-cover transition-[opacity,transform] duration-150 ease-out group-hover:scale-[1.015]',
-          hasFaces ? 'object-[50%_24%]' : 'object-center',
+          'h-full w-full object-cover object-center transition-[opacity,transform] duration-150 ease-out group-hover:scale-[1.015]',
           loaded ? 'opacity-100' : 'opacity-0',
         )}
         style={editedStyle}
@@ -88,6 +86,8 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const headerContainerRef = useRef<HTMLDivElement>(null)
   const dragPendingRef = useRef<{ id: string; startX: number; startY: number } | null>(null)
   const lastBrowseNotifyRef = useRef(0)
+  const lastScrollSaveRef = useRef(0)
+  const pendingScrollRestoreRef = useRef<number | null>(null)
   const [containerWidth, setContainerWidth] = useState(960)
   const [headerOffset, setHeaderOffset] = useState(0)
   const [subfoldersExpanded, setSubfoldersExpanded] = useState(false)
@@ -123,6 +123,7 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const gentleBgIndex = useBicasaStore((s) => s.gentleBgIndex)
   const scanProgress = useBicasaStore((s) => s.scanProgress)
   const mediaLoadLimit = useBicasaStore((s) => s.mediaLoadLimit)
+  const isLoadingMedia = useBicasaStore((s) => s.isLoadingMedia)
 
   const setSelectedMediaId = useBicasaStore((s) => s.setSelectedMediaId)
   const setGridColumns = useBicasaStore((s) => s.setGridColumns)
@@ -164,10 +165,26 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
-    el.scrollTop = 0
-    virtualizer.scrollToOffset(0)
+    const targetOffset = useBicasaStore.getState().savedGridScrollOffset
+    pendingScrollRestoreRef.current = targetOffset > 0 ? targetOffset : null
+    el.scrollTop = targetOffset
+    virtualizer.scrollToOffset(targetOffset)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeView, activeFolderId, activePersonId])
+
+  useEffect(() => {
+    const targetOffset = pendingScrollRestoreRef.current
+    if (targetOffset === null || isLoadingMedia || items.length === 0) return
+    const rafId = window.requestAnimationFrame(() => {
+      const el = scrollRef.current
+      if (!el) return
+      el.scrollTop = targetOffset
+      virtualizer.scrollToOffset(targetOffset)
+      pendingScrollRestoreRef.current = null
+    })
+    return () => window.cancelAnimationFrame(rafId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items.length, isLoadingMedia])
 
   // Ctrl/Cmd + Wheel zooms thumbnail size (linked to top toolbar slider) without browser zoom
   useEffect(() => {
@@ -351,38 +368,35 @@ export function PhotoGrid({ items }: PhotoGridProps) {
             )}
             <div className="min-w-0">
               {isRenamingPerson ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    renamePerson(activePerson.id, personNameDraft)
+                <PersonNameCombobox
+                  inputId="album-person-rename-input"
+                  inputName="albumPersonName"
+                  value={personNameDraft}
+                  onChange={setPersonNameDraft}
+                  excludePersonId={activePerson.id}
+                  allowEmptySubmit={!activePerson.isUnnamed}
+                  createRowMode="name"
+                  dropdownMode="portal"
+                  autoCancelOnBlur
+                  autoFocus
+                  placeholder={t('grid.personNamePlaceholder')}
+                  submitTitle={t('grid.saveNameTitle')}
+                  className="w-52"
+                  onSubmitText={(val) => {
+                    const trimmed = val.trim()
+                    if (trimmed || !activePerson.isUnnamed) {
+                      if (activePerson.isUnnamed || trimmed !== activePerson.name) {
+                        renamePerson(activePerson.id, trimmed)
+                      }
+                    }
                     setIsRenamingPerson(false)
                   }}
-                  className="flex items-center gap-1.5"
-                >
-                  <input
-                    id="album-person-rename-input"
-                    name="albumPersonName"
-                    autoFocus
-                    value={personNameDraft}
-                    onChange={(e) => setPersonNameDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        setIsRenamingPerson(false)
-                      }
-                    }}
-                    placeholder={t('grid.personNamePlaceholder')}
-                    className="h-7 w-48 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-[13px] font-medium text-[var(--text-primary)] ring-1 ring-[var(--accent)] outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
-                    title={t('grid.saveNameTitle')}
-                  >
-                    <Check className="h-3.5 w-3.5" />
-                  </button>
-                </form>
+                  onSelectPerson={(cand) => {
+                    renamePerson(activePerson.id, cand.name, { preferredTargetId: cand.id })
+                    setIsRenamingPerson(false)
+                  }}
+                  onCancel={() => setIsRenamingPerson(false)}
+                />
               ) : (
                 <button
                   type="button"
@@ -489,9 +503,13 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       {/* Virtualized Grid Viewport */}
       <div
         ref={scrollRef}
-        onScroll={() => {
+        onScroll={(e) => {
+          const now = Date.now()
+          if (now - lastScrollSaveRef.current >= 120) {
+            lastScrollSaveRef.current = now
+            setSavedGridScrollOffset(e.currentTarget.scrollTop)
+          }
           if (backendMode === 'tauri' && pauseAiOnBrowse) {
-            const now = Date.now()
             if (now - lastBrowseNotifyRef.current >= 500) {
               lastBrowseNotifyRef.current = now
               void backend.notifyUserBrowsingActivity().catch(() => {})
@@ -760,7 +778,6 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                           <ThumbnailImage
                             src={prioritizedThumbUrl}
                             alt={item.filename}
-                            hasFaces={item.faceScanStatus === 1 || item.faces.length > 0}
                             editedStyle={editedStyle}
                           />
 

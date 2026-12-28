@@ -263,7 +263,7 @@ bicasa/
   - 提供中英雙語翻譯與貢獻指南 `docs/TRANSLATING.md`（含 AI 翻譯提示詞範本，供使用者或 AI 翻譯後直接本地匯入或提交 GitHub PR）。
   - 完成前端全元件文案、日期格式與後端外掛／模型／未命名人物／常見錯誤訊息本地化。
 
-### Phase 3D — 統一快取與 AI 儲存目錄重構
+### Phase 3D — 統一快取與 AI 儲存目錄重構（已完成 · `v0.3.0-phase3d`）
 - **目標**：將原本分散的縮圖快取目錄、AI 模型目錄與固定人臉頭像目錄，收斂為單一可自訂「快取與 AI 資料目錄（`storage_dir`）」，同時維持 `bicasa.db` 輕量固定於 `%LOCALAPPDATA%\Bicasa\`，並為 Phase 4A 語意向量預留獨立 `semantic/` 子目錄。
 - **交付內容**：
   - 後端 `AppState` 整合為單一 `storage_dir`（自動建立並管理 `cache/`、`face_thumbs/`、`models/`），將 `set_cache_dir` + `set_ai_models_dir` 合併為單一 `set_storage_dir(path, migrate_existing)`（免重啟熱切換、禁止 NAS/UNC 與路徑重疊），並保持既有舊設定（`cache_dir` / `ai_models_dir`）向下相容。
@@ -287,3 +287,8 @@ bicasa/
 ### Phase 5 — 公開發布強化（延後執行）
 - **目標**：於核心功能穩定後，收尾 `docs/RELEASE_READINESS_AUDIT.md` 中其餘公開發布項目。
 - **範圍**：嚴格 CSP 與 CORS 收斂（`H-05`）、補齊 `LICENSE` / `THIRD_PARTY_NOTICES.md` / `README.md` / `PRIVACY.md` / `SECURITY.md`（`H-06`）、Tree-shake `src/mocks/*`（`M-02`）、完整多尺寸 `icon.ico` 與 NSIS 安裝包設定（`M-03`）、圖示原創性確認與 `dirs` 版本統一（`L-03` / `L-04`）。
+
+### 待排程 Backlog（Phase 4A 完成後再議）
+1. **團體合照高解析重掃（2×2 重疊切片 Tiling）**：於單張照片手動觸發，直讀原圖（最大邊 `2560px`）執行「全圖 + 2×2 重疊 20% 切片」共 5 塊偵測並以 NMS 去重；透過 IoU 比對保留既有標記，僅補插漏偵測的小臉，完全不影響日常整庫掃描速度與 DB Schema。
+2. **嬰兒／跨年齡人臉辨識體驗強化**：提供 Picasa 風格「尋找可能是『XXX』的候選臉」（約 `0.32–0.49` 相似度區間批次確認），以及單人多原型特徵向量（Multi-prototype embeddings）。
+3. **安全匯出資料庫備份（選配）**：自動執行 SQLite WAL checkpoint 後匯出完整單檔備份，取代手動開啟內部目錄操作 `bicasa.db`。

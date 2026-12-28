@@ -18,6 +18,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { PersonNameCombobox } from '@/features/people/PersonNameCombobox'
 import { useT } from '@/i18n'
 import { localizePersonName } from '@/i18n/localizeBackend'
 import { backend } from '@/lib/backend'
@@ -138,6 +139,16 @@ export function PeopleView() {
   const pendingImages = faceScanCounts?.pendingImages ?? 0
   const totalFaces = faceScanCounts?.totalFaces ?? 0
   const isSelecting = multiSelectMode || selectedPersonIds.length > 0
+
+  useEffect(() => {
+    if (multiSelectMode) {
+      setEditingId(null)
+      return
+    }
+    if (editingId && !visiblePersons.some((p) => p.id === editingId)) {
+      setEditingId(null)
+    }
+  }, [multiSelectMode, editingId, visiblePersons])
 
   // Restore scroll position once per mount when persons list is rendered
   useLayoutEffect(() => {
@@ -535,37 +546,37 @@ export function PeopleView() {
                   </button>
 
                   {isEditing ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault()
-                        renamePerson(person.id, nameDraft)
+                    <PersonNameCombobox
+                      inputId={`person-rename-${person.id}`}
+                      inputName="personName"
+                      value={nameDraft}
+                      onChange={setNameDraft}
+                      excludePersonId={person.id}
+                      photoCountMap={photoCountByPerson}
+                      allowEmptySubmit={!person.isUnnamed}
+                      createRowMode="name"
+                      dropdownMode="portal"
+                      autoCancelOnBlur
+                      autoFocus
+                      centeredInput
+                      placeholder={t('people.nameInputPlaceholder')}
+                      submitTitle={t('grid.saveNameTitle')}
+                      className="w-full"
+                      onSubmitText={(val) => {
+                        const trimmed = val.trim()
+                        if (trimmed || !person.isUnnamed) {
+                          if (person.isUnnamed || trimmed !== person.name) {
+                            renamePerson(person.id, trimmed)
+                          }
+                        }
                         setEditingId(null)
                       }}
-                      className="flex w-full items-center gap-1"
-                    >
-                      <input
-                        id={`person-rename-${person.id}`}
-                        name="personName"
-                        autoFocus
-                        value={nameDraft}
-                        onChange={(e) => setNameDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            setEditingId(null)
-                          }
-                        }}
-                        placeholder={t('people.nameInputPlaceholder')}
-                        className="h-7 min-w-0 flex-1 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-center text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--accent)] outline-none"
-                      />
-                      <button
-                        type="submit"
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                      </button>
-                    </form>
+                      onSelectPerson={(cand) => {
+                        renamePerson(person.id, cand.name, { preferredTargetId: cand.id })
+                        setEditingId(null)
+                      }}
+                      onCancel={() => setEditingId(null)}
+                    />
                   ) : person.isUnnamed ? (
                     <button
                       type="button"

@@ -63,7 +63,7 @@ export function useGlobalShortcuts({
           return
         }
         if (s.activeView === 'person-detail' || s.activeView === 'people-filter') {
-          s.navigateToPeople()
+          s.navigateBackFromPersonView()
           return
         }
         return

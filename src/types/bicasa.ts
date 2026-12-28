@@ -316,3 +316,16 @@ export interface CustomLocalePack {
   strings: Record<string, string>
   coverage: number
 }
+
+export interface PersonReturnContext {
+  view: ActiveView
+  folderId: string
+  personId: string | null
+  personFilterIds: string[]
+  personFilterMode: PersonFilterMode
+  scrollOffset: number
+  lightboxMediaId: string | null
+  selectedMediaId: string | null
+  mediaLoadLimit: number
+  label?: string
+}

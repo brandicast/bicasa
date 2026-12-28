@@ -52,6 +52,7 @@ import { cn, formatFileSize } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type {
   AiModelProfile,
+  LibraryRoot,
   PluginCategory,
   SettingsTab,
   StorageMigrationProgress,
@@ -187,6 +188,7 @@ export function SettingsModal() {
   })()
 
   const [newRootPath, setNewRootPath] = useState('')
+  const [newlyAddedRoot, setNewlyAddedRoot] = useState<LibraryRoot | null>(null)
   const [storagePathDraft, setStoragePathDraft] = useState(
     storageOverview?.storageDir ?? '%LOCALAPPDATA%\\Bicasa',
   )
@@ -419,10 +421,13 @@ export function SettingsModal() {
                 </div>
 
                 <form
-                  onSubmit={(e) => {
+                  onSubmit={async (e) => {
                     e.preventDefault()
-                    void addLibraryRoot(newRootPath)
-                    setNewRootPath('')
+                    const added = await addLibraryRoot(newRootPath)
+                    if (added) {
+                      setNewRootPath('')
+                      setNewlyAddedRoot(added)
+                    }
                   }}
                   className="flex gap-2"
                 >
@@ -1836,6 +1841,76 @@ export function SettingsModal() {
           </div>
         </Tabs>
       </DialogContent>
+
+      {/* Choose Indexing Mode After Adding Library Root */}
+      <Dialog
+        open={Boolean(newlyAddedRoot)}
+        onOpenChange={(o) => !o && setNewlyAddedRoot(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('settings.indexModeDialogTitle')}</DialogTitle>
+            <DialogDescription className="break-all">
+              {t('settings.indexModeDialogDesc', { path: newlyAddedRoot?.path ?? '' })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="px-5 pb-5 space-y-3.5">
+            <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              {t('settings.indexModeDialogBody')}
+            </p>
+            <div className="flex flex-col gap-2">
+              <Button
+                variant="primary"
+                className="h-auto w-full flex-col items-start gap-0.5 py-2.5 text-left"
+                onClick={async () => {
+                  if (!gentleBgIndex) {
+                    await setGentleBgIndex(true)
+                  } else {
+                    pushToast(t('toast.gentleIndexOn'), 'info')
+                  }
+                  setNewlyAddedRoot(null)
+                }}
+              >
+                <span className="text-[12px] font-medium">
+                  {t('settings.indexModeGentleBtn')}
+                </span>
+                <span className="text-[11px] font-normal opacity-85">
+                  {t('settings.indexModeGentleDesc')}
+                </span>
+              </Button>
+              <Button
+                variant="default"
+                className="h-auto w-full flex-col items-start gap-0.5 py-2.5 text-left"
+                onClick={() => {
+                  const target = newlyAddedRoot
+                  setNewlyAddedRoot(null)
+                  if (target) {
+                    startIndexRoot(target.id)
+                    pushToast(t('toast.scanStartBg', { path: target.path }), 'info')
+                  }
+                }}
+              >
+                <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {t('settings.indexModeFastBtn')}
+                </span>
+                <span className="text-[11px] font-normal text-[var(--text-secondary)]">
+                  {t('settings.indexModeFastDesc')}
+                </span>
+              </Button>
+              <Button
+                variant="ghost"
+                className="w-full"
+                onClick={() => setNewlyAddedRoot(null)}
+              >
+                {t('settings.indexModeManualBtn')}
+              </Button>
+            </div>
+            <p className="border-t border-[var(--border-subtle)] pt-3 text-[11px] leading-relaxed text-[var(--text-muted)]">
+              {t('settings.indexModeAiNote')}
+            </p>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Unified Storage Directory Migration Confirmation Modal */}
       <Dialog

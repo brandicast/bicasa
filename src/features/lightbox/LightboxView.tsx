@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
-  Check,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
@@ -18,8 +17,10 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { MediaContextMenu } from '@/components/MediaContextMenu'
+import { projectFaceBbox } from '@/features/lightbox/faceProjection'
+import { PersonNameCombobox } from '@/features/people/PersonNameCombobox'
 import { useT } from '@/i18n'
-import { localizeFaceLabel, localizePersonName, localizePlugin } from '@/i18n/localizeBackend'
+import { localizeFaceLabel, localizePlugin } from '@/i18n/localizeBackend'
 import { backend, withUrlParam } from '@/lib/backend'
 import { cn, formatDuration, formatFileSize, getExtensionLabel, hasCropChanges, isLegacyVideoExt } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
@@ -426,6 +427,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const showFaceOverlay = useBicasaStore((s) => s.showFaceOverlay)
   const isScanningSingleFace = useBicasaStore((s) => s.isScanningSingleFace)
   const persons = useBicasaStore((s) => s.persons)
+  const mediaItems = useBicasaStore((s) => s.mediaItems)
   const plugins = useBicasaStore((s) => s.plugins)
   const editRecipes = useBicasaStore((s) => s.editRecipes)
 
@@ -444,8 +446,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const [activeFacePopoverId, setActiveFacePopoverId] = useState<string | null>(null)
   const [popoverPos, setPopoverPos] = useState<{ left: number; top: number } | null>(null)
   const [faceNameDraft, setFaceNameDraft] = useState('')
-  const [reassignSearch, setReassignSearch] = useState('')
-  const [showReassignList, setShowReassignList] = useState(false)
+  const [faceActionScope, setFaceActionScope] = useState<'group' | 'single'>('group')
   const [isDragging, setIsDragging] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
 
@@ -453,9 +454,20 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const visibleIds = items.map((m) => m.id)
   const recipe = item ? editRecipes[item.id] : undefined
   const isEdited = hasCropChanges(recipe)
+  const canShowFaceOverlay = showFaceOverlay && (backendMode === 'tauri' || !isEdited)
+  const projectedFaces =
+    item && canShowFaceOverlay
+      ? item.faces.flatMap((face) => {
+          const bbox =
+            backendMode === 'tauri' && isEdited && recipe
+              ? projectFaceBbox(face.bbox, recipe, item.width, item.height)
+              : face.bbox
+          return bbox ? [{ face, bbox }] : []
+        })
+      : []
   const activeFace =
-    item && showFaceOverlay && !isEdited
-      ? (item.faces.find((f) => f.id === activeFacePopoverId) ?? null)
+    canShowFaceOverlay
+      ? (projectedFaces.find((entry) => entry.face.id === activeFacePopoverId)?.face ?? null)
       : null
 
   // Keep latest zoom/pan/item in refs for non-passive native wheel listener
@@ -471,8 +483,8 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     setZoom(1)
     setPan({ x: 0, y: 0 })
     setActiveFacePopoverId(null)
-    setShowReassignList(false)
-    setReassignSearch('')
+    setFaceNameDraft('')
+    setFaceActionScope('group')
     setIsDragging(false)
     dragStartRef.current = null
   }, [lightboxMediaId, setZoom, setPan])
@@ -486,14 +498,14 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     activeBtn?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
   }, [lightboxMediaId])
 
-  // Clear face popover state immediately if overlay is hidden or photo becomes edited
+  // Clear face popover state immediately if overlay cannot be shown or active face disappears (e.g. cropped out)
   useEffect(() => {
-    if (!showFaceOverlay || isEdited) {
+    if (!canShowFaceOverlay || (activeFacePopoverId !== null && !activeFace)) {
       setActiveFacePopoverId(null)
-      setShowReassignList(false)
-      setReassignSearch('')
+      setFaceNameDraft('')
+      setFaceActionScope('group')
     }
-  }, [showFaceOverlay, isEdited])
+  }, [canShowFaceOverlay, activeFacePopoverId, activeFace])
 
   // Capture-phase Esc closes active face popover before exiting Lightbox
   useEffect(() => {
@@ -505,8 +517,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
       e.preventDefault()
       e.stopPropagation()
       setActiveFacePopoverId(null)
-      setShowReassignList(false)
-      setReassignSearch('')
+      setFaceNameDraft('')
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
@@ -521,8 +532,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
       const target = e.target as HTMLElement | null
       if (target?.closest('[data-face-popover]') || target?.closest('[data-face-box]')) return
       setActiveFacePopoverId(null)
-      setShowReassignList(false)
-      setReassignSearch('')
+      setFaceNameDraft('')
     }
     window.addEventListener('pointerdown', onPointerDown)
     return () => window.removeEventListener('pointerdown', onPointerDown)
@@ -539,8 +549,8 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
       const popEl = popoverRef.current
       if (!anchorEl || !popEl) return
       const rect = anchorEl.getBoundingClientRect()
-      const popW = popEl.offsetWidth || 240
-      const popH = popEl.offsetHeight || 260
+      const popW = popEl.offsetWidth || 256
+      const popH = popEl.offsetHeight || 280
       const margin = 12
       const topMin = 56
       const preferredTop = rect.bottom + 28
@@ -572,7 +582,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
       window.removeEventListener('resize', updatePosition)
       ro?.disconnect()
     }
-  }, [activeFace, showReassignList, reassignSearch, zoom, pan.x, pan.y, persons.length])
+  }, [activeFace, faceActionScope, faceNameDraft, zoom, pan.x, pan.y, persons.length])
 
   // Non-passive cursor-centered wheel zoom (prevents WebView2 browser zoom/scroll leaks)
   useEffect(() => {
@@ -618,8 +628,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
       !target.closest('[data-face-box]')
     ) {
       setActiveFacePopoverId(null)
-      setShowReassignList(false)
-      setReassignSearch('')
+      setFaceNameDraft('')
       if (!target.closest('button') && !target.closest('[role="menu"]')) {
         return
       }
@@ -686,14 +695,14 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     ? localizeFaceLabel(activePerson, activeFace, t)
     : ''
   const activeConfPercent = activeFace ? Math.round(activeFace.confidence * 100) : 0
-  const reassignCandidates = activeFace
-    ? persons.filter((p) => {
-        if (p.id === activeFace.personId) return false
-        const q = reassignSearch.trim().toLowerCase()
-        const localName = localizePersonName(p.name, p.isUnnamed, t).toLowerCase()
-        return !q || p.name.toLowerCase().includes(q) || localName.includes(q)
-      })
-    : []
+  const activePersonCount = activePerson
+    ? backendMode === 'tauri'
+      ? (activePerson.photoCount ?? activePerson.faceCount ?? 1)
+      : Math.max(
+          1,
+          mediaItems.filter((m) => m.faces.some((f) => f.personId === activePerson.id)).length,
+        )
+    : 0
 
   return (
     <div className="relative flex h-full min-h-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
@@ -800,9 +809,9 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
               />
 
               {/* Pure HTML/SVG Face Detection Overlay */}
-              {showFaceOverlay && !isEdited && item.faces.length > 0 && (
+              {canShowFaceOverlay && projectedFaces.length > 0 && (
                 <div className="pointer-events-none absolute inset-0">
-                  {item.faces.map((face) => {
+                  {projectedFaces.map(({ face, bbox }) => {
                     const person = face.personId
                       ? persons.find((p) => p.id === face.personId)
                       : undefined
@@ -814,10 +823,10 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                         key={face.id}
                         className="pointer-events-auto absolute"
                         style={{
-                          left: `${face.bbox.x * 100}%`,
-                          top: `${face.bbox.y * 100}%`,
-                          width: `${face.bbox.w * 100}%`,
-                          height: `${face.bbox.h * 100}%`,
+                          left: `${bbox.x * 100}%`,
+                          top: `${bbox.y * 100}%`,
+                          width: `${bbox.w * 100}%`,
+                          height: `${bbox.h * 100}%`,
                         }}
                       >
                         <button
@@ -831,14 +840,16 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                             e.stopPropagation()
                             if (isOpen) {
                               setActiveFacePopoverId(null)
-                              setShowReassignList(false)
+                              setFaceNameDraft('')
                             } else {
+                              const defaultScope: 'group' | 'single' = person
+                                ? person.isUnnamed
+                                  ? 'group'
+                                  : 'single'
+                                : 'single'
                               setActiveFacePopoverId(face.id)
-                              setShowReassignList(false)
-                              setReassignSearch('')
-                              setFaceNameDraft(
-                                person && !person.isUnnamed ? person.name : '',
-                              )
+                              setFaceActionScope(defaultScope)
+                              setFaceNameDraft('')
                             }
                           }}
                           className={cn(
@@ -871,7 +882,6 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
             {/* Subtle corner scan trigger when Face Overlay is ON and current photo has not been scanned yet */}
             {showFaceOverlay &&
               backendMode === 'tauri' &&
-              !isEdited &&
               item.faces.length === 0 &&
               (item.faceScanStatus === 0 || item.faceScanStatus === 3 || item.faceScanStatus === undefined) && (
                 <button
@@ -943,11 +953,11 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
             ref={popoverRef}
             data-face-popover="true"
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-40 w-60 max-h-[calc(100vh-68px)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-3 shadow-2xl backdrop-blur-md space-y-2"
+            className="fixed z-40 w-64 max-h-[calc(100vh-68px)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]/95 p-3 shadow-2xl backdrop-blur-md space-y-2.5"
             style={
               popoverPos
                 ? { left: popoverPos.left, top: popoverPos.top }
-                : { left: -9999, top: -9999, visibility: 'hidden' }
+                : { left: -9999, top: -9999, opacity: 0, pointerEvents: 'none' }
             }
           >
             {/* Header with thumbnail + confidence */}
@@ -971,114 +981,128 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
               </div>
             </div>
 
-            {/* Inline rename or create new person */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                if (activePerson) {
-                  renamePerson(activePerson.id, faceNameDraft)
-                } else if (faceNameDraft.trim()) {
-                  void assignFaceToPerson(item.id, activeFace.id, {
-                    newName: faceNameDraft.trim(),
-                  })
+            {/* Scope switch when face belongs to a person */}
+            {activePerson && (
+              <div className="grid grid-cols-2 gap-1 rounded-[7px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setFaceActionScope('group')
+                    if (!activePerson.isUnnamed && faceNameDraft === '') {
+                      setFaceNameDraft(activePerson.name)
+                    }
+                  }}
+                  className={cn(
+                    'truncate rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                    faceActionScope === 'group'
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {t('lightbox.faceScopeGroup', { count: activePersonCount })}
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setFaceActionScope('single')
+                    if (!activePerson.isUnnamed && faceNameDraft === activePerson.name) {
+                      setFaceNameDraft('')
+                    }
+                  }}
+                  className={cn(
+                    'truncate rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                    faceActionScope === 'single'
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {t('lightbox.faceScopeSingle')}
+                </button>
+              </div>
+            )}
+
+            {/* Unified Smart Person Name Combobox */}
+            <PersonNameCombobox
+              key={`${activeFace.id}-${faceActionScope}`}
+              inputId="face-rename-input"
+              inputName="faceName"
+              value={faceNameDraft}
+              onChange={setFaceNameDraft}
+              excludePersonId={activePerson?.id ?? null}
+              dropdownMode="inline"
+              autoCancelOnBlur={false}
+              autoFocus
+              focusReady={Boolean(popoverPos)}
+              allowEmptySubmit={Boolean(activePerson && faceActionScope === 'group' && !activePerson.isUnnamed)}
+              createRowMode={activePerson && faceActionScope === 'group' ? 'name' : 'create'}
+              placeholder={
+                !activePerson
+                  ? t('lightbox.faceNewNamePlaceholder')
+                  : faceActionScope === 'group'
+                    ? t('lightbox.faceInputPlaceholderGroup')
+                    : t('lightbox.faceInputPlaceholderSingle')
+              }
+              submitTitle={
+                activePerson && faceActionScope === 'group'
+                  ? t('lightbox.faceSaveNameTitle')
+                  : t('lightbox.faceCreateAssignTitle')
+              }
+              onSelectPerson={(cand) => {
+                if (activePerson && faceActionScope === 'group') {
+                  renamePerson(activePerson.id, cand.name, { preferredTargetId: cand.id })
+                } else {
+                  void assignFaceToPerson(item.id, activeFace.id, { personId: cand.id })
                 }
                 setActiveFacePopoverId(null)
+                setFaceNameDraft('')
               }}
-              className="flex items-center gap-1"
-            >
-              <input
-                id="face-rename-input"
-                name="faceName"
-                autoFocus
-                value={faceNameDraft}
-                onChange={(e) => setFaceNameDraft(e.target.value)}
-                placeholder={
-                  activePerson
-                    ? t('lightbox.faceRenamePlaceholder')
-                    : t('lightbox.faceNewNamePlaceholder')
+              onSubmitText={(raw) => {
+                const trimmed = raw.trim()
+                if (activePerson && faceActionScope === 'group') {
+                  if (!trimmed && activePerson.isUnnamed) {
+                    setActiveFacePopoverId(null)
+                    setFaceNameDraft('')
+                    return
+                  }
+                  if (!activePerson.isUnnamed && trimmed === activePerson.name) {
+                    setActiveFacePopoverId(null)
+                    setFaceNameDraft('')
+                    return
+                  }
+                  renamePerson(activePerson.id, trimmed)
+                } else {
+                  if (!trimmed) return
+                  if (
+                    activePerson &&
+                    !activePerson.isUnnamed &&
+                    activePerson.name.trim().toLowerCase() === trimmed.toLowerCase()
+                  ) {
+                    setActiveFacePopoverId(null)
+                    setFaceNameDraft('')
+                    return
+                  }
+                  const exactMatch = persons.find(
+                    (p) =>
+                      !p.isUnnamed &&
+                      p.id !== activeFace.personId &&
+                      p.name.trim().toLowerCase() === trimmed.toLowerCase(),
+                  )
+                  if (exactMatch) {
+                    void assignFaceToPerson(item.id, activeFace.id, { personId: exactMatch.id })
+                  } else {
+                    void assignFaceToPerson(item.id, activeFace.id, { newName: trimmed })
+                  }
                 }
-                className="h-7 min-w-0 flex-1 rounded-[5px] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] focus:ring-[var(--accent)] outline-none"
-              />
-              <button
-                type="submit"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] bg-[var(--accent)] text-white cursor-pointer"
-                title={
-                  activePerson
-                    ? t('lightbox.faceSaveNameTitle')
-                    : t('lightbox.faceCreateAssignTitle')
-                }
-              >
-                <Check className="h-3.5 w-3.5" />
-              </button>
-            </form>
-
-            {/* Reassign to existing person picker */}
-            <div className="space-y-1">
-              <button
-                type="button"
-                onClick={() => setShowReassignList((v) => !v)}
-                className="w-full rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                {showReassignList
-                  ? t('lightbox.faceHideReassign')
-                  : t('lightbox.faceShowReassign')}
-              </button>
-              {showReassignList && (
-                <div className="space-y-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5">
-                  <input
-                    id="face-reassign-search"
-                    name="faceReassignSearch"
-                    value={reassignSearch}
-                    onChange={(e) => setReassignSearch(e.target.value)}
-                    placeholder={t('lightbox.faceReassignPlaceholder')}
-                    className="h-6 w-full rounded bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-primary)] outline-none"
-                  />
-                  <div className="max-h-32 overflow-y-auto overscroll-contain space-y-0.5">
-                    {reassignCandidates.map((cand) => {
-                      const candLabel = localizePersonName(cand.name, cand.isUnnamed, t)
-                      return (
-                        <button
-                          key={cand.id}
-                          type="button"
-                          onClick={() => {
-                            void assignFaceToPerson(item.id, activeFace.id, {
-                              personId: cand.id,
-                            })
-                            setActiveFacePopoverId(null)
-                          }}
-                          className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-                        >
-                          {cand.coverAvatarUrl ? (
-                            <img
-                              src={cand.coverAvatarUrl}
-                              alt={candLabel}
-                              className="h-5 w-5 shrink-0 rounded-full object-cover"
-                            />
-                          ) : (
-                            <span className="h-5 w-5 shrink-0 rounded-full bg-[var(--bg-surface)]" />
-                          )}
-                          <span className="truncate">{candLabel}</span>
-                        </button>
-                      )
-                    })}
-                    {reassignSearch.trim() && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void assignFaceToPerson(item.id, activeFace.id, {
-                            newName: reassignSearch.trim(),
-                          })
-                          setActiveFacePopoverId(null)
-                        }}
-                        className="w-full rounded px-1.5 py-1 text-left text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
-                      >
-                        {t('lightbox.faceCreateNewPerson', { name: reassignSearch.trim() })}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
+                setActiveFacePopoverId(null)
+                setFaceNameDraft('')
+              }}
+              onCancel={() => {
+                setActiveFacePopoverId(null)
+                setFaceNameDraft('')
+              }}
+            />
 
             {/* Navigation & Correction Actions */}
             <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">

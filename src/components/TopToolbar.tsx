@@ -51,6 +51,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
   const activePersonId = useBicasaStore((s) => s.activePersonId)
   const personFilterIds = useBicasaStore((s) => s.personFilterIds)
   const personFilterMode = useBicasaStore((s) => s.personFilterMode)
+  const personReturnStack = useBicasaStore((s) => s.personReturnStack)
   const folders = useBicasaStore((s) => s.folders)
   const persons = useBicasaStore((s) => s.persons)
 
@@ -70,6 +71,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
   const navigateToAll = useBicasaStore((s) => s.navigateToAll)
   const navigateToFolder = useBicasaStore((s) => s.navigateToFolder)
   const navigateToPeople = useBicasaStore((s) => s.navigateToPeople)
+  const navigateBackFromPersonView = useBicasaStore((s) => s.navigateBackFromPersonView)
   const closeLightbox = useBicasaStore((s) => s.closeLightbox)
   const exitCropMode = useBicasaStore((s) => s.exitCropMode)
   const toggleFaceOverlay = useBicasaStore((s) => s.toggleFaceOverlay)
@@ -108,6 +110,37 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
     .join(personFilterMode === 'and' ? ' ∩ ' : ' ∪ ')
   const filterSuffix =
     personFilterMode === 'and' ? t('toolbar.filterSuffixAnd') : t('toolbar.filterSuffixOr')
+
+  const prevReturn = personReturnStack[personReturnStack.length - 1] ?? null
+  const personBackTooltip = (() => {
+    if (!prevReturn) return t('toolbar.backToPeopleTooltip')
+    switch (prevReturn.view) {
+      case 'all':
+        return t('toolbar.backToAllTooltip')
+      case 'favorites':
+        return t('toolbar.backToFavoritesTooltip')
+      case 'folder': {
+        const name = folders[prevReturn.folderId]?.name || prevReturn.label || t('toolbar.library')
+        return t('toolbar.backToTargetTooltip', { name })
+      }
+      case 'person-detail': {
+        const p = prevReturn.personId
+          ? persons.find((x) => x.id === prevReturn.personId)
+          : undefined
+        const name = p
+          ? localizePersonName(p.name, p.isUnnamed, t)
+          : (prevReturn.label || t('toolbar.peopleShort'))
+        return t('toolbar.backToTargetTooltip', { name })
+      }
+      case 'people-filter':
+        return t('toolbar.backToTargetTooltip', {
+          name: prevReturn.label || t('toolbar.multiSelectFilter'),
+        })
+      case 'people':
+      default:
+        return t('toolbar.backToPeopleTooltip')
+    }
+  })()
 
   const canBatchExport =
     !lightboxItem &&
@@ -167,14 +200,14 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={navigateToPeople}
+                onClick={navigateBackFromPersonView}
                 className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>{t('common.back')}</span>
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{t('toolbar.backToPeopleTooltip')}</TooltipContent>
+            <TooltipContent>{personBackTooltip}</TooltipContent>
           </Tooltip>
         ) : null}
 

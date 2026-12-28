@@ -18,6 +18,7 @@ import type {
   ModelDownloadProgress,
   Person,
   PersonFilterMode,
+  PersonReturnContext,
   PluginManifest,
   SettingsTab,
   SortOption,
@@ -140,6 +141,7 @@ interface BicasaState {
   personFilterMode: PersonFilterMode
   personFilterIds: string[]
   personFilterTotalCount: number
+  personReturnStack: PersonReturnContext[]
   batchExportOpen: boolean
   batchExportTitle: string
   batchExportMediaIds: string[]
@@ -235,6 +237,7 @@ interface BicasaState {
   navigateToFolder: (folderId: string) => void
   navigateToPersonDetail: (personId: string) => void
   navigateToPeopleFilter: (personIds: string[], mode: PersonFilterMode) => void
+  navigateBackFromPersonView: () => void
   toggleSelectPersonId: (personId: string) => void
   clearSelectedPersonIds: () => void
   setPersonFilterMode: (mode: PersonFilterMode) => void
@@ -271,7 +274,7 @@ interface BicasaState {
   renamePerson: (
     personId: string,
     newName: string,
-    options?: { allowDuplicate?: boolean },
+    options?: { allowDuplicate?: boolean; preferredTargetId?: string },
   ) => void
   clearPendingRenameMerge: () => void
   confirmPendingRenameMerge: () => void
@@ -301,7 +304,7 @@ interface BicasaState {
   commitCacheLimitGb: (gb: number) => Promise<void>
   setStorageDirPath: (path: string | null, migrateExisting?: boolean) => Promise<boolean>
   clearCacheNow: () => Promise<void>
-  addLibraryRoot: (path: string) => Promise<void>
+  addLibraryRoot: (path: string) => Promise<LibraryRoot | null>
   removeLibraryRoot: (rootId: string) => Promise<void>
   saveOriginalCopy: (mediaId: string) => Promise<void>
   copyImageToClipboard: (mediaId: string) => Promise<void>
@@ -490,6 +493,7 @@ export const useBicasaStore = create<BicasaState>()(
       personFilterMode: 'and',
       personFilterIds: [],
       personFilterTotalCount: 0,
+      personReturnStack: [],
       batchExportOpen: false,
       batchExportTitle: '',
       batchExportMediaIds: [],
@@ -1195,6 +1199,30 @@ export const useBicasaStore = create<BicasaState>()(
           const stats = await backend.reclusterFaces(target)
           set({ clusterStrictness: stats.strictness })
           await get().refreshPersons()
+          const validIds = new Set(get().persons.map((p) => p.id))
+          set((s) => ({
+            personReturnStack: s.personReturnStack.flatMap((entry) => {
+              if (entry.view === 'person-detail') {
+                return entry.personId && validIds.has(entry.personId) ? [entry] : []
+              }
+              if (entry.view === 'people-filter') {
+                const nextIds = entry.personFilterIds.filter((id) => validIds.has(id))
+                if (nextIds.length === 0) return []
+                if (nextIds.length === 1) {
+                  return [
+                    {
+                      ...entry,
+                      view: 'person-detail',
+                      personId: nextIds[0],
+                      personFilterIds: [],
+                    },
+                  ]
+                }
+                return [{ ...entry, personFilterIds: nextIds }]
+              }
+              return [entry]
+            }),
+          }))
           if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
             await get().reloadMediaForCurrentView()
           }
@@ -1301,12 +1329,22 @@ export const useBicasaStore = create<BicasaState>()(
         if (get().backendMode !== 'tauri') return
         try {
           const models = await backend.removeAiModel(profileId, clearFaceData)
-          set({
+          set((s) => ({
             aiModels: models,
             mediaItems: clearFaceData
-              ? get().mediaItems.map((m) => ({ ...m, faces: [] }))
-              : get().mediaItems,
-          })
+              ? s.mediaItems.map((m) => ({ ...m, faces: [] }))
+              : s.mediaItems,
+            ...(clearFaceData
+              ? {
+                  persons: [],
+                  selectedPersonIds: [],
+                  personFilterIds: [],
+                  personReturnStack: s.personReturnStack.filter(
+                    (e) => e.view !== 'person-detail' && e.view !== 'people-filter',
+                  ),
+                }
+              : {}),
+          }))
           get().pushToast(
             clearFaceData
               ? t('toast.modelRemoveCleared', { id: profileId })
@@ -1327,12 +1365,22 @@ export const useBicasaStore = create<BicasaState>()(
         if (get().backendMode !== 'tauri') return
         try {
           const models = await backend.switchAiModel(targetProfileId, confirmClearData)
-          set({
+          set((s) => ({
             aiModels: models,
             mediaItems: confirmClearData
-              ? get().mediaItems.map((m) => ({ ...m, faces: [] }))
-              : get().mediaItems,
-          })
+              ? s.mediaItems.map((m) => ({ ...m, faces: [] }))
+              : s.mediaItems,
+            ...(confirmClearData
+              ? {
+                  persons: [],
+                  selectedPersonIds: [],
+                  personFilterIds: [],
+                  personReturnStack: s.personReturnStack.filter(
+                    (e) => e.view !== 'person-detail' && e.view !== 'people-filter',
+                  ),
+                }
+              : {}),
+          }))
           get().pushToast(
             confirmClearData
               ? t('toast.modelSwitchCleared', { id: targetProfileId })
@@ -1397,6 +1445,12 @@ export const useBicasaStore = create<BicasaState>()(
             const mb = (result / (1024 * 1024)).toFixed(1)
             set((s) => ({
               mediaItems: s.mediaItems.map((m) => ({ ...m, faces: [] })),
+              persons: [],
+              selectedPersonIds: [],
+              personFilterIds: [],
+              personReturnStack: s.personReturnStack.filter(
+                (e) => e.view !== 'person-detail' && e.view !== 'people-filter',
+              ),
             }))
             get().pushToast(t('toast.resetFacesAll', { mb }), 'success')
           }
@@ -1590,6 +1644,7 @@ export const useBicasaStore = create<BicasaState>()(
           selectedMediaId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
+          personReturnStack: [],
         })
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
@@ -1607,6 +1662,7 @@ export const useBicasaStore = create<BicasaState>()(
           selectedMediaId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
+          personReturnStack: [],
         })
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
@@ -1621,6 +1677,7 @@ export const useBicasaStore = create<BicasaState>()(
           lightboxMediaId: null,
           isCropMode: false,
           selectedPhotoFolderTrail: [],
+          personReturnStack: [],
         })
       },
       navigateToFolder: (folderId) => {
@@ -1636,6 +1693,7 @@ export const useBicasaStore = create<BicasaState>()(
           selectedMediaId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
+          personReturnStack: [],
           expandedFolders: s.expandedFolders.includes(folderId)
             ? s.expandedFolders
             : [...s.expandedFolders, folderId],
@@ -1693,10 +1751,47 @@ export const useBicasaStore = create<BicasaState>()(
         }
       },
       navigateToPersonDetail: (personId) => {
-        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        const cur = get()
+        if (
+          cur.activeView === 'person-detail' &&
+          cur.activePersonId === personId &&
+          cur.lightboxMediaId === null
+        ) {
+          return
+        }
+        const returnLabel =
+          cur.activeView === 'folder'
+            ? cur.folders[cur.activeFolderId]?.name
+            : cur.activeView === 'person-detail' && cur.activePersonId
+              ? (() => {
+                  const p = cur.persons.find((x) => x.id === cur.activePersonId)
+                  return p ? localizePersonName(p.name, p.isUnnamed) : undefined
+                })()
+              : cur.activeView === 'people-filter'
+                ? cur.personFilterIds
+                    .map((id) => {
+                      const p = cur.persons.find((x) => x.id === id)
+                      return p ? localizePersonName(p.name, p.isUnnamed) : ''
+                    })
+                    .filter(Boolean)
+                    .join(cur.personFilterMode === 'and' ? ' ∩ ' : ' ∪ ') || undefined
+                : undefined
+        const returnEntry: PersonReturnContext = {
+          view: cur.activeView,
+          folderId: cur.activeFolderId,
+          personId: cur.activePersonId,
+          personFilterIds: [...cur.personFilterIds],
+          personFilterMode: cur.personFilterMode,
+          scrollOffset: cur.savedGridScrollOffset,
+          lightboxMediaId: cur.lightboxMediaId,
+          selectedMediaId: cur.selectedMediaId,
+          mediaLoadLimit: cur.mediaLoadLimit,
+          label: returnLabel,
+        }
+        if (cur.backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
         trailRequestSeq += 1
         mediaLoadSeq += 1
-        set({
+        set((s) => ({
           activeView: 'person-detail',
           activePersonId: personId,
           lightboxMediaId: null,
@@ -1706,22 +1801,60 @@ export const useBicasaStore = create<BicasaState>()(
           selectedMediaId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
-        })
+          personReturnStack: [...s.personReturnStack.slice(-9), returnEntry],
+        }))
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
         }
       },
       navigateToPeopleFilter: (personIds, mode) => {
-        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
-        trailRequestSeq += 1
-        mediaLoadSeq += 1
         const uniq = Array.from(new Set(personIds))
         if (uniq.length === 0) return
         if (uniq.length === 1) {
           get().navigateToPersonDetail(uniq[0])
           return
         }
-        set({
+        const cur = get()
+        const sameFilter =
+          cur.activeView === 'people-filter' &&
+          cur.lightboxMediaId === null &&
+          cur.personFilterMode === mode &&
+          cur.personFilterIds.length === uniq.length &&
+          cur.personFilterIds.every((id, i) => id === uniq[i])
+        if (sameFilter) return
+        const returnLabel =
+          cur.activeView === 'folder'
+            ? cur.folders[cur.activeFolderId]?.name
+            : cur.activeView === 'person-detail' && cur.activePersonId
+              ? (() => {
+                  const p = cur.persons.find((x) => x.id === cur.activePersonId)
+                  return p ? localizePersonName(p.name, p.isUnnamed) : undefined
+                })()
+              : cur.activeView === 'people-filter'
+                ? cur.personFilterIds
+                    .map((id) => {
+                      const p = cur.persons.find((x) => x.id === id)
+                      return p ? localizePersonName(p.name, p.isUnnamed) : ''
+                    })
+                    .filter(Boolean)
+                    .join(cur.personFilterMode === 'and' ? ' ∩ ' : ' ∪ ') || undefined
+                : undefined
+        const returnEntry: PersonReturnContext = {
+          view: cur.activeView,
+          folderId: cur.activeFolderId,
+          personId: cur.activePersonId,
+          personFilterIds: [...cur.personFilterIds],
+          personFilterMode: cur.personFilterMode,
+          scrollOffset: cur.savedGridScrollOffset,
+          lightboxMediaId: cur.lightboxMediaId,
+          selectedMediaId: cur.selectedMediaId,
+          mediaLoadLimit: cur.mediaLoadLimit,
+          label: returnLabel,
+        }
+        if (cur.backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        mediaLoadSeq += 1
+        set((s) => ({
           activeView: 'people-filter',
           personFilterIds: uniq,
           personFilterMode: mode,
@@ -1733,9 +1866,52 @@ export const useBicasaStore = create<BicasaState>()(
           selectedMediaId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
-        })
+          personReturnStack: [...s.personReturnStack.slice(-9), returnEntry],
+        }))
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
+        }
+      },
+      navigateBackFromPersonView: () => {
+        const cur = get()
+        if (cur.personReturnStack.length === 0) {
+          get().navigateToPeople()
+          return
+        }
+        const entry = cur.personReturnStack[cur.personReturnStack.length - 1]
+        const nextStack = cur.personReturnStack.slice(0, -1)
+        if (cur.backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        mediaLoadSeq += 1
+        set({
+          activeView: entry.view,
+          activeFolderId: entry.folderId,
+          activePersonId: entry.personId,
+          personFilterIds: entry.personFilterIds,
+          personFilterMode: entry.personFilterMode,
+          savedGridScrollOffset: entry.scrollOffset,
+          selectedMediaId: entry.selectedMediaId,
+          userSelectedInView: entry.selectedMediaId !== null,
+          lightboxMediaId: entry.lightboxMediaId,
+          isCropMode: false,
+          mediaLoadLimit: entry.mediaLoadLimit,
+          personReturnStack: nextStack,
+        })
+        if (entry.view === 'people') return
+        if (get().backendMode === 'tauri') {
+          void get()
+            .reloadMediaForCurrentView()
+            .then(() => {
+              const s = get()
+              const focusId = s.lightboxMediaId ?? s.selectedMediaId
+              if (focusId && s.mediaItems.some((m) => m.id === focusId)) {
+                s.syncSelectedPhotoFolderTrail(focusId)
+              } else {
+                s.syncSelectedPhotoFolderTrail(null)
+              }
+            })
+        } else {
+          get().syncSelectedPhotoFolderTrail(entry.lightboxMediaId ?? entry.selectedMediaId)
         }
       },
       toggleSelectPersonId: (personId) =>
@@ -2282,12 +2458,25 @@ export const useBicasaStore = create<BicasaState>()(
       renamePerson: (personId, newName, options) => {
         const trimmed = newName.trim()
         if (trimmed && !options?.allowDuplicate) {
-          const matched = get().persons.find(
-            (p) =>
-              p.id !== personId &&
-              !p.isUnnamed &&
-              p.name.trim().toLowerCase() === trimmed.toLowerCase(),
-          )
+          const allPersons = get().persons
+          const lower = trimmed.toLowerCase()
+          const preferred = options?.preferredTargetId
+            ? allPersons.find(
+                (p) =>
+                  p.id === options.preferredTargetId &&
+                  p.id !== personId &&
+                  !p.isUnnamed &&
+                  p.name.trim().toLowerCase() === lower,
+              )
+            : undefined
+          const matched =
+            preferred ??
+            allPersons.find(
+              (p) =>
+                p.id !== personId &&
+                !p.isUnnamed &&
+                p.name.trim().toLowerCase() === lower,
+            )
           if (matched) {
             set({
               pendingRenameMerge: {
@@ -2374,6 +2563,15 @@ export const useBicasaStore = create<BicasaState>()(
                   ),
                 ),
                 activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
+                personReturnStack: s.personReturnStack.map((entry) => ({
+                  ...entry,
+                  personId: entry.personId === sourceId ? targetId : entry.personId,
+                  personFilterIds: Array.from(
+                    new Set(
+                      entry.personFilterIds.map((id) => (id === sourceId ? targetId : id)),
+                    ),
+                  ),
+                })),
               }))
               if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
                 await get().reloadMediaForCurrentView()
@@ -2410,6 +2608,15 @@ export const useBicasaStore = create<BicasaState>()(
             new Set(s.personFilterIds.map((id) => (id === sourceId ? targetId : id))),
           ),
           activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
+          personReturnStack: s.personReturnStack.map((entry) => ({
+            ...entry,
+            personId: entry.personId === sourceId ? targetId : entry.personId,
+            personFilterIds: Array.from(
+              new Set(
+                entry.personFilterIds.map((id) => (id === sourceId ? targetId : id)),
+              ),
+            ),
+          })),
         }))
         get().pushToast(
           t('toast.personMerged', {
@@ -2774,23 +2981,21 @@ export const useBicasaStore = create<BicasaState>()(
       },
       addLibraryRoot: async (path) => {
         const trimmed = path.trim()
-        if (!trimmed) return
+        if (!trimmed) return null
         if (get().backendMode !== 'tauri') {
+          const newRoot: LibraryRoot = {
+            id: `root-${Date.now()}`,
+            path: trimmed,
+            label: trimmed,
+            enabled: true,
+            folderCount: 0,
+            mediaCount: 0,
+          }
           set((s) => ({
-            libraryRoots: [
-              ...s.libraryRoots,
-              {
-                id: `root-${Date.now()}`,
-                path: trimmed,
-                label: trimmed,
-                enabled: true,
-                folderCount: 0,
-                mediaCount: 0,
-              },
-            ],
+            libraryRoots: [...s.libraryRoots, newRoot],
           }))
           get().pushToast(t('toast.rootAddedMock', { path: trimmed }), 'success')
-          return
+          return newRoot
         }
         try {
           const added = await backend.addLibraryRoot(trimmed)
@@ -2798,20 +3003,23 @@ export const useBicasaStore = create<BicasaState>()(
             backend.getLibraryRoots(),
             backend.getFolderChildren(null, false),
           ])
-          let folderMap = { ...get().folders }
+          const folderMap = { ...get().folders }
           for (const rf of rootFolders) {
             const rfId = String(rf.id)
             if (!folderMap[rfId]) {
               folderMap[rfId] = mapFolderToUi(rf, [])
             }
           }
-          set({ libraryRoots: roots.map(mapRootToUi), folders: folderMap })
+          const mappedRoots = roots.map(mapRootToUi)
+          set({ libraryRoots: mappedRoots, folders: folderMap })
           get().pushToast(t('toast.rootAdded', { path: added.path }), 'success')
           if (added.rootFolderId != null) {
             get().navigateToFolder(String(added.rootFolderId))
           }
+          return mappedRoots.find((r) => r.id === String(added.id)) ?? mapRootToUi(added)
         } catch (err) {
           get().pushToast(t('toast.rootAddFailed', { error: localizeBackendError(err) }), 'error')
+          return null
         }
       },
       removeLibraryRoot: async (rootId) => {
@@ -2831,6 +3039,7 @@ export const useBicasaStore = create<BicasaState>()(
             folders: nextFolders,
             activeView: 'all',
             activeFolderId: '',
+            personReturnStack: [],
           })
           await get().reloadMediaForCurrentView()
           get().pushToast(t('toast.rootRemoved'), 'info')

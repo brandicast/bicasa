@@ -1,7 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Camera,
-  Check,
   Copy,
   Crop,
   FolderOpen,
@@ -14,6 +13,7 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { PersonNameCombobox } from '@/features/people/PersonNameCombobox'
 import { useT } from '@/i18n'
 import { localizeFaceLabel } from '@/i18n/localizeBackend'
 import {
@@ -57,6 +57,11 @@ export function MetadataInspector() {
   // Crop mode renders its own panel in CropEditor instead of MetadataInspector
   const isVisible = open && !isCropMode
   const activeId = lightboxMediaId ?? selectedMediaId
+
+  useEffect(() => {
+    setEditingPersonId(null)
+    setNameDraft('')
+  }, [activeId])
   const item = activeId ? mediaItems.find((m) => m.id === activeId) ?? null : null
   const recipe = item ? editRecipes[item.id] : undefined
   const isEdited = hasCropChanges(recipe)
@@ -305,36 +310,35 @@ export function MetadataInspector() {
                         )}
                         <div className="min-w-0 flex-1">
                           {person && isEditing ? (
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault()
-                                renamePerson(person.id, nameDraft)
+                            <PersonNameCombobox
+                              inputId="inspector-rename-input"
+                              inputName="personName"
+                              value={nameDraft}
+                              onChange={setNameDraft}
+                              excludePersonId={person.id}
+                              allowEmptySubmit={!isUnnamed}
+                              createRowMode="name"
+                              dropdownMode="portal"
+                              autoCancelOnBlur
+                              autoFocus
+                              compact
+                              placeholder={t('people.nameInputPlaceholder')}
+                              submitTitle={t('grid.saveNameTitle')}
+                              onSubmitText={(val) => {
+                                const trimmed = val.trim()
+                                if (trimmed || !isUnnamed) {
+                                  if (isUnnamed || trimmed !== person.name) {
+                                    renamePerson(person.id, trimmed)
+                                  }
+                                }
                                 setEditingPersonId(null)
                               }}
-                              className="flex items-center gap-1"
-                            >
-                              <input
-                                id="inspector-rename-input"
-                                name="personName"
-                                autoFocus
-                                value={nameDraft}
-                                onChange={(e) => setNameDraft(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Escape') {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    setEditingPersonId(null)
-                                  }
-                                }}
-                                className="h-6 min-w-0 flex-1 rounded bg-[var(--bg-canvas)] px-1.5 text-[12px] text-[var(--text-primary)] ring-1 ring-[var(--accent)] outline-none"
-                              />
-                              <button
-                                type="submit"
-                                className="flex h-6 w-6 items-center justify-center rounded bg-[var(--accent)] text-white cursor-pointer"
-                              >
-                                <Check className="h-3 w-3" />
-                              </button>
-                            </form>
+                              onSelectPerson={(cand) => {
+                                renamePerson(person.id, cand.name, { preferredTargetId: cand.id })
+                                setEditingPersonId(null)
+                              }}
+                              onCancel={() => setEditingPersonId(null)}
+                            />
                           ) : person ? (
                             <>
                               <button
