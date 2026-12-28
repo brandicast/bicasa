@@ -55,14 +55,6 @@ import {
   type GentleIndexStatusPayload,
   type ScanProgressPayload,
 } from '@/lib/backend'
-import {
-  INITIAL_EDIT_RECIPES,
-  INITIAL_FOLDERS,
-  INITIAL_LIBRARY_ROOTS,
-  INITIAL_MEDIA_ITEMS,
-  INITIAL_PERSONS,
-  INITIAL_PLUGINS,
-} from '@/mocks/mockData'
 
 export const MAX_MEDIA_LOAD_LIMIT = 20000
 
@@ -88,6 +80,7 @@ let mediaLoadSeq = 0
 interface BicasaState {
   // Runtime mode
   backendMode: 'mock' | 'tauri'
+  appVersion: string
   isInitializing: boolean
   isLoadingMedia: boolean
   scanProgress: ScanProgressPayload | null
@@ -444,6 +437,7 @@ export const useBicasaStore = create<BicasaState>()(
   persist(
     (set, get) => ({
       backendMode: START_IN_TAURI ? 'tauri' : 'mock',
+      appVersion: '',
       isInitializing: START_IN_TAURI,
       isLoadingMedia: false,
       scanProgress: null,
@@ -487,7 +481,7 @@ export const useBicasaStore = create<BicasaState>()(
       isScanningSingleFace: false,
 
       activeView: 'all',
-      activeFolderId: START_IN_TAURI ? '' : 'folder-root',
+      activeFolderId: '',
       activePersonId: null,
       selectedPersonIds: [],
       personFilterMode: 'and',
@@ -499,12 +493,10 @@ export const useBicasaStore = create<BicasaState>()(
       batchExportMediaIds: [],
       batchExportProgress: null,
       pendingRenameMerge: null,
-      expandedFolders: START_IN_TAURI ? [] : ['folder-root', 'folder-2026'],
-      lazyLoadedFolders: START_IN_TAURI ? [] : ['folder-root', 'folder-2026'],
+      expandedFolders: [],
+      lazyLoadedFolders: [],
       refreshingFolderId: null,
-      selectedMediaId: START_IN_TAURI
-        ? null
-        : ([...INITIAL_MEDIA_ITEMS].sort((a, b) => b.takenAt.localeCompare(a.takenAt))[0]?.id ?? null),
+      selectedMediaId: null,
       selectedPhotoFolderTrail: [],
       treeRevealNonce: 0,
       userSelectedInView: false,
@@ -522,16 +514,37 @@ export const useBicasaStore = create<BicasaState>()(
       settingsOpen: false,
       settingsTab: 'general',
 
-      libraryRoots: START_IN_TAURI ? [] : INITIAL_LIBRARY_ROOTS,
-      folders: START_IN_TAURI ? {} : INITIAL_FOLDERS,
-      mediaItems: START_IN_TAURI ? [] : INITIAL_MEDIA_ITEMS,
-      persons: START_IN_TAURI ? [] : INITIAL_PERSONS,
-      editRecipes: START_IN_TAURI ? {} : INITIAL_EDIT_RECIPES,
-      plugins: START_IN_TAURI ? [] : INITIAL_PLUGINS,
+      libraryRoots: [],
+      folders: {},
+      mediaItems: [],
+      persons: [],
+      editRecipes: {},
+      plugins: [],
       toasts: [],
 
       initApp: async () => {
-        if (!isTauriRuntime()) return
+        if (!isTauriRuntime()) {
+          if (import.meta.env.DEV && get().mediaItems.length === 0) {
+            const mock = await import('@/mocks/mockData')
+            const newestId =
+              [...mock.INITIAL_MEDIA_ITEMS].sort((a, b) =>
+                b.takenAt.localeCompare(a.takenAt),
+              )[0]?.id ?? null
+            set({
+              activeFolderId: 'folder-root',
+              expandedFolders: ['folder-root', 'folder-2026'],
+              lazyLoadedFolders: ['folder-root', 'folder-2026'],
+              selectedMediaId: newestId,
+              libraryRoots: mock.INITIAL_LIBRARY_ROOTS,
+              folders: mock.INITIAL_FOLDERS,
+              mediaItems: mock.INITIAL_MEDIA_ITEMS,
+              persons: mock.INITIAL_PERSONS,
+              editRecipes: mock.INITIAL_EDIT_RECIPES,
+              plugins: mock.INITIAL_PLUGINS,
+            })
+          }
+          return
+        }
         if (initAppInFlight) return initAppInFlight
 
         const seq = ++initAppSeq
@@ -771,13 +784,15 @@ export const useBicasaStore = create<BicasaState>()(
             // Load custom external locales early so persisted custom language applies right on boot
             await get().refreshCustomLocales(false)
 
-            const [rootsRaw, rootFoldersRaw, cache, realPlugins, gentleEnabled] = await Promise.all([
-              backend.getLibraryRoots(),
-              backend.getFolderChildren(null, false),
-              backend.getCacheSettings(),
-              backend.getPlugins(),
-              backend.getGentleBgIndex(),
-            ])
+            const [runtimeInfo, rootsRaw, rootFoldersRaw, cache, realPlugins, gentleEnabled] =
+              await Promise.all([
+                backend.getRuntimeInfo().catch(() => null),
+                backend.getLibraryRoots(),
+                backend.getFolderChildren(null, false),
+                backend.getCacheSettings(),
+                backend.getPlugins(),
+                backend.getGentleBgIndex(),
+              ])
 
             let folderMap: Record<string, FolderNode> = {}
             const expanded: string[] = []
@@ -796,6 +811,7 @@ export const useBicasaStore = create<BicasaState>()(
             const firstRootFolderId = rootFoldersRaw[0] ? String(rootFoldersRaw[0].id) : ''
 
             set({
+              appVersion: runtimeInfo?.appVersion ?? '',
               libraryRoots: rootsRaw.map(mapRootToUi),
               folders: folderMap,
               persons: [], // Real AI faces land in Phase 3

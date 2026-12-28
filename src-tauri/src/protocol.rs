@@ -27,16 +27,56 @@ fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
-fn error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(msg.as_bytes().to_vec())
-        .unwrap()
+pub(crate) fn allowed_cors_origin(origin_header: Option<&str>) -> Option<&'static str> {
+    let origin = origin_header?.trim();
+    if origin.eq_ignore_ascii_case("http://tauri.localhost") {
+        return Some("http://tauri.localhost");
+    }
+    if origin.eq_ignore_ascii_case("https://tauri.localhost") {
+        return Some("https://tauri.localhost");
+    }
+    if cfg!(debug_assertions) {
+        if origin.eq_ignore_ascii_case("http://localhost:1420") {
+            return Some("http://localhost:1420");
+        }
+        if origin.eq_ignore_ascii_case("http://127.0.0.1:1420") {
+            return Some("http://127.0.0.1:1420");
+        }
+    }
+    None
 }
 
-fn placeholder_svg(label: &str, is_video: bool) -> Response<Vec<u8>> {
+fn apply_cors_headers(
+    mut builder: http::response::Builder,
+    allowed_origin: Option<&'static str>,
+) -> http::response::Builder {
+    builder = builder.header(header::VARY, "Origin");
+    if let Some(origin) = allowed_origin {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    builder
+}
+
+fn error_response(
+    status: StatusCode,
+    msg: &str,
+    cors_origin: Option<&'static str>,
+) -> Response<Vec<u8>> {
+    apply_cors_headers(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+        cors_origin,
+    )
+    .body(msg.as_bytes().to_vec())
+    .unwrap()
+}
+
+fn placeholder_svg(
+    label: &str,
+    is_video: bool,
+    cors_origin: Option<&'static str>,
+) -> Response<Vec<u8>> {
     let icon = if is_video {
         r##"<polygon points="184,126 184,166 218,146" fill="#f4f4f5" opacity="0.82"/>"##
     } else {
@@ -49,13 +89,15 @@ fn placeholder_svg(label: &str, is_video: bool) -> Response<Vec<u8>> {
           <text x="192" y="196" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="600" fill="#a1a1aa">{label}</text>
         </svg>"##
     );
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(svg.into_bytes())
-        .unwrap()
+    apply_cors_headers(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store"),
+        cors_origin,
+    )
+    .body(svg.into_bytes())
+    .unwrap()
 }
 
 fn parse_range_header(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -98,46 +140,55 @@ async fn serve_file_with_range(
     content_type: &'static str,
     range_header: Option<String>,
     is_head: bool,
+    cors_origin: Option<&'static str>,
 ) -> Response<Vec<u8>> {
     tokio::task::spawn_blocking(move || -> Response<Vec<u8>> {
         let Ok(mut file) = File::open(&fp) else {
-            return error_response(StatusCode::NOT_FOUND, "File not found");
+            return error_response(StatusCode::NOT_FOUND, "File not found", cors_origin);
         };
         let Ok(meta) = file.metadata() else {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Metadata error");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Metadata error",
+                cors_origin,
+            );
         };
         let total_len = meta.len();
 
         if is_head {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type)
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_LENGTH, total_len.to_string())
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header(
-                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                    "Content-Range, Accept-Ranges, Content-Length",
-                )
-                .body(Vec::new())
-                .unwrap();
+            return apply_cors_headers(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, total_len.to_string())
+                    .header(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        "Content-Range, Accept-Ranges, Content-Length",
+                    ),
+                cors_origin,
+            )
+            .body(Vec::new())
+            .unwrap();
         }
 
         let effective_range = match range_header {
             Some(ref rh) => match parse_range_header(rh, total_len) {
                 Some(range) => Some(range),
                 None => {
-                    return Response::builder()
-                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                        .header(header::CONTENT_RANGE, format!("bytes */{}", total_len))
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .header(
-                            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                            "Content-Range, Accept-Ranges, Content-Length",
-                        )
-                        .body(Vec::new())
-                        .unwrap();
+                    return apply_cors_headers(
+                        Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::CONTENT_RANGE, format!("bytes */{}", total_len))
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(
+                                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                                "Content-Range, Accept-Ranges, Content-Length",
+                            ),
+                        cors_origin,
+                    )
+                    .body(Vec::new())
+                    .unwrap();
                 }
             },
             None if content_type.starts_with("video/") && total_len > 0 => {
@@ -150,22 +201,24 @@ async fn serve_file_with_range(
             let chunk_len = end - start + 1;
             let mut buf = vec![0u8; chunk_len as usize];
             if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
-                return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, content_type)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(
-                        header::CONTENT_RANGE,
-                        format!("bytes {}-{}/{}", start, end, total_len),
-                    )
-                    .header(header::CONTENT_LENGTH, chunk_len.to_string())
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .header(
-                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                        "Content-Range, Accept-Ranges, Content-Length",
-                    )
-                    .body(buf)
-                    .unwrap();
+                return apply_cors_headers(
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {}-{}/{}", start, end, total_len),
+                        )
+                        .header(header::CONTENT_LENGTH, chunk_len.to_string())
+                        .header(
+                            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            "Content-Range, Accept-Ranges, Content-Length",
+                        ),
+                    cors_origin,
+                )
+                .body(buf)
+                .unwrap();
             }
         }
 
@@ -173,29 +226,38 @@ async fn serve_file_with_range(
             return error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "File exceeds maximum full-response limit",
+                cors_origin,
             );
         }
 
         let mut buf = Vec::with_capacity(total_len as usize);
         if file.read_to_end(&mut buf).is_err() {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Read error");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Read error", cors_origin);
         }
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, total_len.to_string())
-            .header(header::CACHE_CONTROL, "public, max-age=3600")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                "Content-Range, Accept-Ranges, Content-Length",
-            )
-            .body(buf)
-            .unwrap()
+        apply_cors_headers(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, total_len.to_string())
+                .header(header::CACHE_CONTROL, "public, max-age=3600")
+                .header(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    "Content-Range, Accept-Ranges, Content-Length",
+                ),
+            cors_origin,
+        )
+        .body(buf)
+        .unwrap()
     })
     .await
-    .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+    .unwrap_or_else(|e| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+            cors_origin,
+        )
+    })
 }
 
 pub fn handle_bicasa_request<R: tauri::Runtime>(
@@ -213,11 +275,20 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let cors_origin = allowed_cors_origin(
+        req.headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+    );
 
     tauri::async_runtime::spawn(async move {
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
         if parts.len() != 2 {
-            responder.respond(error_response(StatusCode::NOT_FOUND, "Invalid bicasa:// route"));
+            responder.respond(error_response(
+                StatusCode::NOT_FOUND,
+                "Invalid bicasa:// route",
+                cors_origin,
+            ));
             return;
         }
         let kind = parts[0];
@@ -226,15 +297,27 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
         if kind == "face" {
             let id_str = parts[1];
             if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
-                responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid face id"));
+                responder.respond(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid face id",
+                    cors_origin,
+                ));
                 return;
             }
             let Ok(face_id) = id_str.parse::<u64>() else {
-                responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid face id"));
+                responder.respond(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid face id",
+                    cors_origin,
+                ));
                 return;
             };
             if face_id == 0 {
-                responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid face id"));
+                responder.respond(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid face id",
+                    cors_origin,
+                ));
                 return;
             }
             let prefix = format!("{:02x}", face_id % 256);
@@ -244,19 +327,22 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                 .join(format!("{}.webp", face_id));
             match tokio::fs::read(&fp).await {
                 Ok(bytes) => {
-                    let resp = Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/webp")
-                        .header(header::CACHE_CONTROL, "public, max-age=86400")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .body(bytes)
-                        .unwrap();
+                    let resp = apply_cors_headers(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/webp")
+                            .header(header::CACHE_CONTROL, "public, max-age=86400"),
+                        cors_origin,
+                    )
+                    .body(bytes)
+                    .unwrap();
                     responder.respond(resp);
                 }
                 Err(_) => {
                     responder.respond(error_response(
                         StatusCode::NOT_FOUND,
                         "Face thumbnail not found",
+                        cors_origin,
                     ));
                 }
             }
@@ -264,7 +350,11 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
         }
 
         let Ok(media_id) = parts[1].parse::<i64>() else {
-            responder.respond(error_response(StatusCode::BAD_REQUEST, "Invalid media id"));
+            responder.respond(error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid media id",
+                cors_origin,
+            ));
             return;
         };
 
@@ -273,17 +363,29 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
 
         let (row, recipe_json, decoder_enabled, ffmpeg_exe, raw_custom_exe, heic_custom_exe) = {
             let Ok(conn) = state.open_read_conn() else {
-                responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"));
+                responder.respond(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DB error",
+                    cors_origin,
+                ));
                 return;
             };
             let row = match queries::get_media_protocol_row(&conn, media_id) {
                 Ok(Some(r)) => r,
                 Ok(None) => {
-                    responder.respond(error_response(StatusCode::NOT_FOUND, "Media not found"));
+                    responder.respond(error_response(
+                        StatusCode::NOT_FOUND,
+                        "Media not found",
+                        cors_origin,
+                    ));
                     return;
                 }
                 Err(e) => {
-                    responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e));
+                    responder.respond(error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &e,
+                        cors_origin,
+                    ));
                     return;
                 }
             };
@@ -319,7 +421,7 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
             // Respect plugin enable/disable state for special decoders & videos
             if !decoder_enabled || (row.media_type == "video" && ffmpeg_exe.is_none()) {
                 let label = row.ext.trim_start_matches('.').to_uppercase();
-                responder.respond(placeholder_svg(&label, row.media_type == "video"));
+                responder.respond(placeholder_svg(&label, row.media_type == "video", cors_origin));
                 return;
             }
 
@@ -340,18 +442,24 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
             .await
             {
                 Ok(bytes) => {
-                    let resp = Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/webp")
-                        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .body(bytes)
-                        .unwrap();
+                    let resp = apply_cors_headers(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/webp")
+                            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                        cors_origin,
+                    )
+                    .body(bytes)
+                    .unwrap();
                     responder.respond(resp);
                 }
                 Err(_) => {
                     let label = row.ext.trim_start_matches('.').to_uppercase();
-                    responder.respond(placeholder_svg(&label, row.media_type == "video"));
+                    responder.respond(placeholder_svg(
+                        &label,
+                        row.media_type == "video",
+                        cors_origin,
+                    ));
                 }
             }
             return;
@@ -362,6 +470,7 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                 responder.respond(error_response(
                     StatusCode::PRECONDITION_FAILED,
                     "Required decoder plugin is disabled",
+                    cors_origin,
                 ));
                 return;
             }
@@ -374,6 +483,7 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                     responder.respond(error_response(
                         StatusCode::PRECONDITION_FAILED,
                         "FFmpeg plugin unavailable",
+                        cors_origin,
                     ));
                     return;
                 };
@@ -392,11 +502,16 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                             "video/mp4",
                             range_header,
                             is_head,
+                            cors_origin,
                         )
                         .await;
                         responder.respond(resp);
                     }
-                    Err(e) => responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+                    Err(e) => responder.respond(error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &e,
+                        cors_origin,
+                    )),
                 }
                 return;
             }
@@ -430,16 +545,22 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                         } else {
                             "public, max-age=86400"
                         };
-                        let resp = Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, "image/jpeg")
-                            .header(header::CACHE_CONTROL, cache_hdr)
-                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                            .body(bytes)
-                            .unwrap();
+                        let resp = apply_cors_headers(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "image/jpeg")
+                                .header(header::CACHE_CONTROL, cache_hdr),
+                            cors_origin,
+                        )
+                        .body(bytes)
+                        .unwrap();
                         responder.respond(resp);
                     }
-                    Err(e) => responder.respond(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+                    Err(e) => responder.respond(error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &e,
+                        cors_origin,
+                    )),
                 }
                 return;
             }
@@ -449,13 +570,18 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                 mime_for_ext(ext_lower),
                 range_header,
                 is_head,
+                cors_origin,
             )
             .await;
             responder.respond(resp);
             return;
         }
 
-        responder.respond(error_response(StatusCode::NOT_FOUND, "Unknown route"));
+        responder.respond(error_response(
+            StatusCode::NOT_FOUND,
+            "Unknown route",
+            cors_origin,
+        ));
     });
 }
 
@@ -481,6 +607,82 @@ mod tests {
         assert_eq!(parse_range_header("bytes=500-100", total), None);
         assert_eq!(parse_range_header("bytes=0-10", 0), None);
         assert_eq!(parse_range_header("invalid", total), None);
+    }
+
+    #[test]
+    fn allowed_cors_origin_enforces_whitelist() {
+        assert_eq!(
+            allowed_cors_origin(Some("http://tauri.localhost")),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("HTTPS://TAURI.LOCALHOST")),
+            Some("https://tauri.localhost")
+        );
+        assert_eq!(allowed_cors_origin(Some("https://evil.example")), None);
+        assert_eq!(
+            allowed_cors_origin(Some("http://tauri.localhost.evil.com")),
+            None
+        );
+        assert_eq!(allowed_cors_origin(Some("null")), None);
+        assert_eq!(allowed_cors_origin(None), None);
+
+        let dev_expected = if cfg!(debug_assertions) {
+            Some("http://localhost:1420")
+        } else {
+            None
+        };
+        assert_eq!(
+            allowed_cors_origin(Some("http://localhost:1420")),
+            dev_expected
+        );
+        let dev_expected_ip = if cfg!(debug_assertions) {
+            Some("http://127.0.0.1:1420")
+        } else {
+            None
+        };
+        assert_eq!(
+            allowed_cors_origin(Some("http://127.0.0.1:1420")),
+            dev_expected_ip
+        );
+
+        let ok_resp = error_response(
+            StatusCode::BAD_REQUEST,
+            "bad",
+            allowed_cors_origin(Some("http://tauri.localhost")),
+        );
+        assert_eq!(
+            ok_resp.headers().get(header::VARY).unwrap().to_str().unwrap(),
+            "Origin"
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "http://tauri.localhost"
+        );
+
+        let blocked_resp = error_response(
+            StatusCode::BAD_REQUEST,
+            "bad",
+            allowed_cors_origin(Some("https://evil.example")),
+        );
+        assert_eq!(
+            blocked_resp
+                .headers()
+                .get(header::VARY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Origin"
+        );
+        assert!(blocked_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
     }
 
     #[test]
@@ -515,20 +717,43 @@ mod tests {
                 "image/jpeg",
                 None,
                 false,
+                Some("http://tauri.localhost"),
             )
             .await;
             assert_eq!(img_resp.status(), StatusCode::OK);
             assert_eq!(img_resp.body().len(), 1024);
+            assert_eq!(
+                img_resp
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "http://tauri.localhost"
+            );
+            assert_eq!(
+                img_resp.headers().get(header::VARY).unwrap().to_str().unwrap(),
+                "Origin"
+            );
 
             let vid_resp = serve_file_with_range(
                 vid_path.to_string_lossy().to_string(),
                 "video/mp4",
                 None,
                 false,
+                None,
             )
             .await;
             assert_eq!(vid_resp.status(), StatusCode::PARTIAL_CONTENT);
             assert_eq!(vid_resp.body().len() as u64, MAX_RANGE_CHUNK);
+            assert!(vid_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none());
+            assert_eq!(
+                vid_resp.headers().get(header::VARY).unwrap().to_str().unwrap(),
+                "Origin"
+            );
             assert_eq!(
                 vid_resp.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
                 format!("bytes 0-{}/{}", MAX_RANGE_CHUNK - 1, vid_len)
@@ -564,6 +789,7 @@ mod tests {
                     "video/mp4",
                     Some(bad_range.to_string()),
                     false,
+                    None,
                 )
                 .await;
                 assert_eq!(
@@ -609,6 +835,7 @@ mod tests {
                 "image/jpeg",
                 None,
                 false,
+                None,
             )
             .await;
             assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);

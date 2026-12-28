@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Bicasa",
-  "version": "0.3.0",
-  "identifier": "com.brandicast.bicasa",
+  "version": "0.3.2",
+  "identifier": "io.github.brandicast.bicasa",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -24,12 +24,18 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data: blob: http://bicasa.localhost https://bicasa.localhost bicasa:; media-src 'self' blob: http://bicasa.localhost https://bicasa.localhost bicasa:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["msi", "nsis"],
+    "publisher": "brandicast",
+    "copyright": "Copyright (c) 2026 brandicast. All rights reserved.",
+    "shortDescription": "Fast, privacy-first local and NAS photo manager",
+    "longDescription": "Bicasa is a fast, local-first Windows photo and video manager designed for large local and NAS libraries, featuring non-destructive editing and optional offline AI face recognition.",
+    "licenseFile": "../LICENSE",
+    "homepage": "https://brandicast.github.io/bicasa",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -37,7 +43,28 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "target/bicasa-resources/DirectML.dll": "./DirectML.dll"
+      "target/bicasa-resources/DirectML.dll": "./DirectML.dll",
+      "target/bicasa-resources/msvcp140.dll": "./msvcp140.dll",
+      "target/bicasa-resources/msvcp140_1.dll": "./msvcp140_1.dll",
+      "target/bicasa-resources/vcruntime140.dll": "./vcruntime140.dll",
+      "target/bicasa-resources/vcruntime140_1.dll": "./vcruntime140_1.dll",
+      "../LICENSE": "./LICENSE",
+      "../THIRD_PARTY_NOTICES.md": "./THIRD_PARTY_NOTICES.md",
+      "../PRIVACY.md": "./PRIVACY.md"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "languages": ["TradChinese", "English"],
+        "displayLanguageSelector": true,
+        "installMode": "perMachine"
+      },
+      "wix": {
+        "language": ["zh-TW", "en-US"],
+        "upgradeCode": "7f3c9a42-6b18-4e2d-9c5a-8e4f12b3d607"
+      }
     }
   }
 }

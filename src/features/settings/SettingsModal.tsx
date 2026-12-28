@@ -6,10 +6,12 @@ import {
   Database,
   Download,
   FileCode2,
+  FileText,
   FolderOpen,
   FolderPlus,
   Globe,
   HardDrive,
+  Info,
   Keyboard,
   Palette,
   Pause,
@@ -91,6 +93,7 @@ export function SettingsModal() {
   const setPluginExecutable = useBicasaStore((s) => s.setPluginExecutable)
 
   const backendMode = useBicasaStore((s) => s.backendMode)
+  const appVersion = useBicasaStore((s) => s.appVersion)
   const activeView = useBicasaStore((s) => s.activeView)
   const activeFolderId = useBicasaStore((s) => s.activeFolderId)
   const folders = useBicasaStore((s) => s.folders)
@@ -206,6 +209,39 @@ export function SettingsModal() {
   const [removeClearFaceData, setRemoveClearFaceData] = useState(false)
   const [switchConfirmModel, setSwitchConfirmModel] = useState<AiModelProfile | null>(null)
   const [confirmClearAllFaces, setConfirmClearAllFaces] = useState(false)
+  const [noticesOpen, setNoticesOpen] = useState(false)
+  const [noticesText, setNoticesText] = useState<string | null>(null)
+  const [noticesLoading, setNoticesLoading] = useState(false)
+  const [noticesError, setNoticesError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!noticesOpen || noticesText !== null) return
+    let cancelled = false
+    setNoticesLoading(true)
+    setNoticesError(null)
+    void (async () => {
+      try {
+        const content =
+          backendMode === 'tauri'
+            ? await backend.getThirdPartyNotices()
+            : t('settings.noticesMockBody')
+        if (!cancelled) {
+          setNoticesText(content)
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setNoticesError(localizeBackendError(err, t))
+        }
+      } finally {
+        if (!cancelled) {
+          setNoticesLoading(false)
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [noticesOpen, noticesText, backendMode, t])
 
   useEffect(() => {
     setStoragePathDraft(storageOverview?.storageDir ?? '%LOCALAPPDATA%\\Bicasa')
@@ -1837,6 +1873,49 @@ export function SettingsModal() {
                   ))}
                 </div>
               </div>
+
+              <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Info className="h-4 w-4 text-[var(--accent-text)]" />
+                    <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {t('settings.aboutTitle')}
+                    </h3>
+                  </div>
+                  <span className="rounded-full bg-[var(--bg-chip)] px-2.5 py-0.5 tabular-nums text-[11px] font-medium text-[var(--text-secondary)]">
+                    v{appVersion || '0.3.2'}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5 text-[12px] text-[var(--text-secondary)]">
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-muted)]">{t('settings.aboutPublisherLabel')}</span>
+                    <span className="font-medium text-[var(--text-primary)]">brandicast</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-muted)]">{t('settings.aboutLicenseLabel')}</span>
+                    <span className="text-right text-[var(--text-primary)]">{t('settings.aboutLicenseValue')}</span>
+                  </div>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  {t('settings.aboutPrivacySummary')}
+                </p>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {t('settings.aboutCopyright')}
+                  </span>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => setNoticesOpen(true)}
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    {t('settings.aboutViewNotices')}
+                  </Button>
+                </div>
+              </section>
             </TabsContent>
           </div>
         </Tabs>
@@ -2302,6 +2381,40 @@ export function SettingsModal() {
                 }}
               >
                 {t('settings.clearFacesConfirm')}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Third-Party Open Source & Redistributable Notices Modal */}
+      <Dialog open={noticesOpen} onOpenChange={setNoticesOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t('settings.noticesDialogTitle')}</DialogTitle>
+            <DialogDescription>
+              {t('settings.noticesDialogDesc')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="px-5 pb-5 space-y-4">
+            <div className="max-h-[56vh] overflow-y-auto rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
+              {noticesLoading ? (
+                <div className="text-[12px] text-[var(--text-muted)]">
+                  {t('settings.noticesLoading')}
+                </div>
+              ) : noticesError ? (
+                <div className="text-[12px] text-[var(--danger-text)]">
+                  {t('settings.noticesLoadFailed', { error: noticesError })}
+                </div>
+              ) : (
+                <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                  {noticesText}
+                </pre>
+              )}
+            </div>
+            <div className="flex justify-end">
+              <Button variant="default" onClick={() => setNoticesOpen(false)}>
+                {t('common.close')}
               </Button>
             </div>
           </div>

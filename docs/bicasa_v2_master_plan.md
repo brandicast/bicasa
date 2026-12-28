@@ -269,6 +269,33 @@ bicasa/
   - 後端 `AppState` 整合為單一 `storage_dir`（自動建立並管理 `cache/`、`face_thumbs/`、`models/`），將 `set_cache_dir` + `set_ai_models_dir` 合併為單一 `set_storage_dir(path, migrate_existing)`（免重啟熱切換、禁止 NAS/UNC 與路徑重疊），並保持既有舊設定（`cache_dir` / `ai_models_dir`）向下相容。
   - 前端「設定 → 儲存與快取」改為頂部單一「快取與 AI 資料目錄」選擇器＋下方各子項目（縮圖與預覽、人臉頭像、AI 模型、主資料庫唯讀卡片含「開啟所在資料夾」按鈕）容量總覽與各自獨立的清理／管理按鈕。
 
+### Phase 3D.1 — 純前端 UX 精緻化（已完成 · `v0.3.1-phase3d1`）
+- **狀態**：QA Round 16 `PASS`（0 OPEN），已標記 `v0.3.1-phase3d1`。
+- **交付內容**：
+  - 統一可重用 `PersonNameCombobox`（支援前綴優先＋子字串自動補全、IME 組字保護、失焦／點擊外部取消、Portal 自動翻轉）並整合進 Lightbox、Metadata 面板、縮圖牆與人物牆。
+  - 實作純 2D 人臉框投影（`faceProjection.ts`），非破壞性裁切與旋轉拉直後仍精準顯示人臉框，並自動隱藏被裁掉的人臉。
+  - 新增脈絡式人物返回堆疊（`personReturnStack`），從照片資訊欄進入單人相簿後按返回會回到原來源檢視，麵包屑仍直達人物牆。
+  - 分離「圖庫索引／建立索引」與「人臉辨識」用語，並於新增圖庫根目錄時提供 3 種索引模式選擇。
+
+### Phase 3E — 發布前安全收尾與 Windows 安裝包（MSI + NSIS Setup.exe）
+- **目標**：在進入 Phase 4A 新功能前，完成 `v0.3.1` 差異資安體檢（`docs/RELEASE_READINESS_AUDIT_V2.md`）必修項目，建立可重現的本機 Windows 安裝包產線並實機驗證安裝與移除。
+- **交付內容**：
+  - 收尾發布前安全與合規必修項：啟用嚴格 CSP 與收斂 `bicasa://` CORS（`H-05`）、透過 Tree-shake 剔除正式版 Bundle 中的 `src/mocks/*`（`M-02`）、重建完整多尺寸 `icon.ico`（16/24/32/48/64/128/256，`M-03`）、統一 `package.json` / `Cargo.toml` / `tauri.conf.json` 版本號、補齊 `LICENSE` / `THIRD_PARTY_NOTICES.md`（含 `DirectML.dll`、`option-ext` MPL-2.0、`libwebp` BSD-3-Clause）/ `README.md` / `PRIVACY.md` / `SECURITY.md`，並處理差異體檢報告新增之必修項目。
+  - 驗證 `DirectML.dll` 隨安裝包正確部署與 `C:\Program Files\Bicasa` 唯讀目錄執行相容性（零缺失 DLL）。
+  - 補齊 `tauri.conf.json` Windows 打包中繼資料（`publisher`、`copyright`、`shortDescription`、`longDescription`）、NSIS 安裝精靈設定（`TradChinese` / `English`、UAC `perMachine` 或 `both`）、WiX MSI 目標與 `webviewInstallMode`。
+  - 實機產出並驗證 `.msi` 與 NSIS `setup.exe` 的安裝、啟動、人臉掃描／縮圖、升級與乾淨移除流程。
+- **🚪 Gate 3E（使用者確認）**：實機安裝 `.msi` 與 `setup.exe` 測試正常，且資安差異體檢必修項全數收斂。
+
+### Phase 3F — Microsoft Store 上架（MSIX 免費官方簽章與自動更新管線）
+- **目標**：以免費、非營利應用上架 Microsoft Store（採 MSIX 封裝路線），免費取得微軟官方數位簽章（消除 SmartScreen 警告）與 OS 級自動更新能力，後續 Phase 4A/4B 皆可直接透過 Store 持續推送更新。
+- **交付內容**：
+  - 建立自動化 `.msix` 封裝腳本（`Package.appxmanifest` 宣告 `runFullTrust`、Store Visual Assets 各尺寸圖示、`makeappx.exe` 打包 `bicasa.exe` + `DirectML.dll`）。
+  - 實機驗證 MSIX 容器行為（`%LOCALAPPDATA%` 虛擬化對 `bicasa.db` / `locales/` 的影響、自訂 `storage_dir`、外部解碼器 CLI 與 `ShellExecuteW` 開啟行為）。
+  - 確認免費非商用前提下，於 UI 與文件明確揭露按需下載之 InsightFace 權重授權條款（未隨附打包進安裝檔）。
+  - 發布公開網址之隱私權政策（`PRIVACY.md`），完成 Partner Center 實名驗證、商店截圖／文案填報與送審上架。
+  - 重新設計 `1024×1024` 原創正式版 App Icon（待 AI 生圖服務恢復後產出候選挑定，同步套用至 App `icon.ico`、Microsoft Store Visual Assets 與 `brandicast.github.io/bicasa/` 官網）。
+- **🚪 Gate 3F（使用者確認）**：Microsoft Store 通過審核並成功從 Store 安裝與驗證運作。
+
 ### Phase 4A — 頂部即時搜尋、本機語意搜圖（SigLIP 2）與誤判臉批次移出
 - **目標**：提升日常找圖效率，純本機免外部服務實現繁中／英文畫面搜尋，並補齊人臉誤判整理體驗。
 - **交付內容**：
@@ -283,10 +310,6 @@ bicasa/
 - **交付內容**：
   - 進階調圖（曝光、對比、高光／陰影、飽和度、色溫／色調、旋轉）與預設濾鏡套件，沿用既有 `edit_recipes` 非破壞性管線與另存匯出。
   - 選用擴充：ONNX **AI 影像放大（Real-ESRGAN）** 2× / 4× 超解析度重建。
-
-### Phase 5 — 公開發布強化（延後執行）
-- **目標**：於核心功能穩定後，收尾 `docs/RELEASE_READINESS_AUDIT.md` 中其餘公開發布項目。
-- **範圍**：嚴格 CSP 與 CORS 收斂（`H-05`）、補齊 `LICENSE` / `THIRD_PARTY_NOTICES.md` / `README.md` / `PRIVACY.md` / `SECURITY.md`（`H-06`）、Tree-shake `src/mocks/*`（`M-02`）、完整多尺寸 `icon.ico` 與 NSIS 安裝包設定（`M-03`）、圖示原創性確認與 `dirs` 版本統一（`L-03` / `L-04`）。
 
 ### 待排程 Backlog（Phase 4A 完成後再議）
 1. **團體合照高解析重掃（2×2 重疊切片 Tiling）**：於單張照片手動觸發，直讀原圖（最大邊 `2560px`）執行「全圖 + 2×2 重疊 20% 切片」共 5 塊偵測並以 NMS 去重；透過 IoU 比對保留既有標記，僅補插漏偵測的小臉，完全不影響日常整庫掃描速度與 DB Schema。

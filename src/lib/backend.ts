@@ -90,6 +90,15 @@ export interface BackendMediaItem {
   faceScanStatus: number
 }
 
+export interface RuntimeInfo {
+  appVersion: string
+  platform: string
+  mode: string
+  dbPath: string
+  storageDir: string
+  cacheDir: string
+}
+
 export interface CacheSettings {
   cacheDir: string
   defaultCacheDir: string
@@ -403,6 +412,9 @@ export async function pickFileDialog(
 }
 
 export const backend = {
+  getRuntimeInfo: () => invoke<RuntimeInfo>('get_runtime_info'),
+  getThirdPartyNotices: (): Promise<string> =>
+    isTauriRuntime() ? invoke<string>('get_third_party_notices') : Promise.resolve(''),
   getLibraryRoots: () => invoke<BackendLibraryRoot[]>('get_library_roots'),
   getLibraryStats: () => invoke<LibraryStats>('get_library_stats'),
   addLibraryRoot: (path: string) => invoke<BackendLibraryRoot>('add_library_root', { path }),

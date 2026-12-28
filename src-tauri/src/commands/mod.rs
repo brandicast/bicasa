@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arboard::{Clipboard, ImageData};
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::ai::{cluster, models, pipeline, runtime, worker};
 use crate::db::queries::{
@@ -40,7 +40,7 @@ pub fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
     RuntimeInfo {
         app_version: env!("CARGO_PKG_VERSION"),
         platform: std::env::consts::OS,
-        mode: "phase-3d",
+        mode: "desktop",
         db_path: state.db_path.to_string_lossy().to_string(),
         storage_dir: state.current_storage_dir().to_string_lossy().to_string(),
         cache_dir: state.current_cache_dir().to_string_lossy().to_string(),
@@ -1440,8 +1440,54 @@ pub fn delete_custom_locale(
 }
 
 #[tauri::command]
-pub fn export_locale_template(dest_path: String, content_json: String) -> Result<(), String> {
-    crate::i18n::export_locale_template_to_path(Path::new(&dest_path), &content_json)
+pub fn export_locale_template(
+    dest_path: String,
+    content_json: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let library_roots: Vec<String> = {
+        let conn = state.open_read_conn()?;
+        queries::list_library_roots(&conn)?
+            .into_iter()
+            .map(|r| r.path)
+            .collect()
+    };
+    let forbidden_dirs = vec![
+        state.default_storage_dir.clone(),
+        state.locales_dir.clone(),
+        state.current_storage_dir(),
+        state.current_cache_dir(),
+        state.current_face_thumbs_dir(),
+        state.current_models_dir(),
+        state.current_semantic_dir(),
+    ];
+    crate::i18n::export_locale_template_to_path_checked(
+        Path::new(&dest_path),
+        &content_json,
+        &library_roots,
+        &forbidden_dirs,
+    )
+}
+
+#[tauri::command]
+pub fn get_third_party_notices(app: AppHandle) -> Result<String, String> {
+    let mut candidates = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("THIRD_PARTY_NOTICES.md"));
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("THIRD_PARTY_NOTICES.md"),
+    );
+
+    for path in candidates {
+        if path.is_file() {
+            return std::fs::read_to_string(&path)
+                .map_err(|e| format!("Failed to read THIRD_PARTY_NOTICES.md: {}", e));
+        }
+    }
+    Err("THIRD_PARTY_NOTICES.md not found".to_string())
 }
 
 #[tauri::command]

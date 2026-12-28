@@ -318,6 +318,7 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
 export function LeftSidebar() {
   const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
+  const appVersion = useBicasaStore((s) => s.appVersion)
   const folders = useBicasaStore((s) => s.folders)
   const libraryRoots = useBicasaStore((s) => s.libraryRoots)
   const globalTotalMedia = useBicasaStore((s) => s.globalTotalMedia)
@@ -529,7 +530,11 @@ export function LeftSidebar() {
             </span>
           </div>
           <span className="rounded-[4px] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-            {backendMode === 'tauri' ? 'v2.0' : t('sidebar.editionMock')}
+            {backendMode === 'tauri'
+              ? appVersion
+                ? `v${appVersion}`
+                : ''
+              : t('sidebar.editionMock')}
           </span>
         </div>
 

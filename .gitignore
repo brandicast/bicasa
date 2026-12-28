@@ -45,7 +45,9 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 .idea/
-docs/RELEASE_READINESS_AUDIT.md
+docs/RELEASE_READINESS_AUDIT*.md
+*.msi
+*.nsis
 
 # Local QA reports
 QA/

@@ -220,6 +220,7 @@ pub fn run() {
             commands::delete_custom_locale,
             commands::export_locale_template,
             commands::open_locales_dir,
+            commands::get_third_party_notices,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bicasa");

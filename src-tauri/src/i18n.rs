@@ -355,9 +355,35 @@ pub fn delete_custom_locale_in_dir(locales_dir: &Path, code: &str) -> Result<(),
     ))
 }
 
-pub fn export_locale_template_to_path(dest_path: &Path, content_json: &str) -> Result<(), String> {
+pub fn export_locale_template_to_path_checked(
+    dest_path: &Path,
+    content_json: &str,
+    library_roots: &[String],
+    forbidden_dirs: &[PathBuf],
+) -> Result<(), String> {
     if dest_path.as_os_str().is_empty() {
         return Err("ERR_LOCALE_INVALID_PATH: 匯出路徑不能為空".to_string());
+    }
+    if crate::ai::models::is_network_or_unc_path(dest_path) {
+        return Err(
+            "ERR_LOCALE_INVALID_PATH: 不支援將語言包範本匯出至網路磁碟機（NAS）或 UNC 路徑"
+                .to_string(),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let stripped = crate::media::thumbs::strip_verbatim_prefix(dest_path);
+        let s = stripped.to_string_lossy();
+        let bytes = s.trim().as_bytes();
+        let is_full_local = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        if !is_full_local {
+            return Err(
+                "ERR_LOCALE_INVALID_PATH: 請選擇包含磁碟代號的完整本機檔案路徑".to_string(),
+            );
+        }
     }
     if dest_path.is_dir() {
         return Err("ERR_LOCALE_INVALID_PATH: 匯出路徑不可為資料夾".to_string());
@@ -370,6 +396,38 @@ pub fn export_locale_template_to_path(dest_path: &Path, content_json: &str) -> R
     if !has_json_ext {
         return Err("ERR_LOCALE_INVALID_PATH: 匯出路徑必須為 .json 檔案".to_string());
     }
+
+    let dest_norm = crate::media::thumbs::normalize_path_for_compare(dest_path);
+    if crate::ai::models::is_network_or_unc_path(&dest_norm) {
+        return Err(
+            "ERR_LOCALE_INVALID_PATH: 不支援將語言包範本匯出至網路磁碟機（NAS）或 UNC 路徑"
+                .to_string(),
+        );
+    }
+    if crate::media::thumbs::is_windows_system_dir(&dest_norm) {
+        return Err(
+            "ERR_LOCALE_INVALID_PATH: 不允許將語言包範本匯出至 Windows 系統或程式目錄"
+                .to_string(),
+        );
+    }
+    for root in library_roots {
+        let root_norm = crate::media::thumbs::normalize_path_for_compare(Path::new(root));
+        if dest_norm == root_norm || dest_norm.starts_with(&root_norm) {
+            return Err(
+                "ERR_LOCALE_INVALID_PATH: 不允許將語言包範本匯出至圖庫根目錄內".to_string(),
+            );
+        }
+    }
+    for dir in forbidden_dirs {
+        let dir_norm = crate::media::thumbs::normalize_path_for_compare(dir);
+        if dest_norm == dir_norm || dest_norm.starts_with(&dir_norm) {
+            return Err(
+                "ERR_LOCALE_INVALID_PATH: 不允許將語言包範本匯出至 Bicasa 內部資料或語系目錄"
+                    .to_string(),
+            );
+        }
+    }
+
     if content_json.len() as u64 > MAX_LOCALE_FILE_BYTES {
         return Err("ERR_LOCALE_TOO_LARGE: 範本內容超過 2 MB 安全上限".to_string());
     }
@@ -379,6 +437,11 @@ pub fn export_locale_template_to_path(dest_path: &Path, content_json: &str) -> R
         return Err("ERR_LOCALE_INVALID_JSON: 範本 JSON 頂層必須為物件".to_string());
     }
     write_atomic_bytes(dest_path, content_json.as_bytes())
+}
+
+#[cfg(test)]
+pub fn export_locale_template_to_path(dest_path: &Path, content_json: &str) -> Result<(), String> {
+    export_locale_template_to_path_checked(dest_path, content_json, &[], &[])
 }
 
 pub fn open_locales_dir_in_explorer(locales_dir: &Path) -> Result<(), String> {
@@ -500,6 +563,53 @@ mod tests {
         let upper_json = base.join("TEMPLATE.JSON");
         assert!(export_locale_template_to_path(&upper_json, valid_json).is_ok());
         assert_eq!(fs::read_to_string(&upper_json).unwrap(), valid_json);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_locale_template_blocks_unc_system_library_and_internal_dirs() {
+        let base = temp_dir("export_guards");
+        let lib_dir = base.join("library");
+        let default_dir = base.join("app_data");
+        let locales_dir = default_dir.join("locales");
+        let safe_dir = base.join("out");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&locales_dir).unwrap();
+        fs::create_dir_all(&safe_dir).unwrap();
+
+        let valid_json = r#"{ "_meta": { "code": "en" }, "strings": {} }"#;
+        let roots = vec![lib_dir.to_string_lossy().to_string()];
+        let forbidden = vec![default_dir.clone(), locales_dir.clone()];
+
+        for blocked in [
+            PathBuf::from(r"\\server\share\en.json"),
+            PathBuf::from(r"C:\Windows\en.json"),
+            lib_dir.join("en.json"),
+            default_dir.join("en.json"),
+            locales_dir.join("en.json"),
+        ] {
+            let err = export_locale_template_to_path_checked(
+                &blocked,
+                valid_json,
+                &roots,
+                &forbidden,
+            )
+            .expect_err(&format!("expected rejection for {}", blocked.display()));
+            assert!(
+                err.starts_with("ERR_LOCALE_INVALID_PATH:"),
+                "unexpected error for {}: {}",
+                blocked.display(),
+                err
+            );
+        }
+
+        let ok_target = safe_dir.join("en.json");
+        assert!(
+            export_locale_template_to_path_checked(&ok_target, valid_json, &roots, &forbidden)
+                .is_ok()
+        );
+        assert!(ok_target.is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,7 +1,7 @@
 pub mod crop;
 pub mod external;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use image::DynamicImage;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -97,6 +97,51 @@ pub fn set_plugin_enabled(conn: &Connection, plugin_id: &str, enabled: bool) -> 
     Ok(())
 }
 
+pub fn validate_plugin_executable(plugin_id: &str, path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("指定的執行檔不存在：{}", path.display()));
+    }
+
+    let allowed_stems: &[&str] = match plugin_id {
+        "decoder-ffmpeg" => &["ffmpeg"],
+        "decoder-heic" => &["heif-convert", "magick", "ffmpeg"],
+        "decoder-raw" => &["dcraw", "dcraw_emu", "rawtherapee-cli", "magick"],
+        _ => return Err(format!("外掛「{}」不支援自訂外部執行檔", plugin_id)),
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let is_exe = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe {
+            return Err(format!(
+                "基於安全考量，Windows 外部外掛執行檔必須為 .exe 檔案：{}",
+                path.display()
+            ));
+        }
+    }
+
+    let stem_lower = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !allowed_stems.iter().any(|allowed| *allowed == stem_lower) {
+        return Err(format!(
+            "不允許的外掛執行檔名稱「{}」；{} 僅允許：{}",
+            stem_lower,
+            plugin_id,
+            allowed_stems.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn set_plugin_executable_path(
     conn: &Connection,
     plugin_id: &str,
@@ -104,9 +149,7 @@ pub fn set_plugin_executable_path(
 ) -> Result<(), String> {
     let cleaned = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(ref p) = cleaned {
-        if !PathBuf::from(p).is_file() {
-            return Err(format!("指定的執行檔不存在：{}", p));
-        }
+        validate_plugin_executable(plugin_id, Path::new(p))?;
     }
     let current_enabled = is_plugin_enabled(conn, plugin_id);
     let cfg = PluginConfigJson {
@@ -258,7 +301,7 @@ pub fn load_plugin_manifests(
         enabled: false,
         installed: false,
         built_in: false,
-        phase_label: Some("Phase 4".to_string()),
+        phase_label: None,
         capabilities: vec!["曝光/對比".into(), "色溫/色調".into(), "即時預覽".into()],
         health_status: "planned".to_string(),
         health_detail: None,
@@ -274,7 +317,7 @@ pub fn load_plugin_manifests(
         enabled: false,
         installed: false,
         built_in: false,
-        phase_label: Some("Phase 4".to_string()),
+        phase_label: None,
         capabilities: vec!["ONNX DirectML".into(), "2× / 4× 放大".into()],
         health_status: "planned".to_string(),
         health_detail: None,
@@ -333,7 +376,7 @@ pub fn load_plugin_manifests(
     manifests.push(PluginManifestDto {
         id: "search-faces".to_string(),
         name: "AI 人臉辨識與搜尋".to_string(),
-        version: "0.3.1".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         category: "search".to_string(),
         description: "SCRFD + ArcFace ONNX（DirectML 自動降級 CPU），支援純 Rust 人臉分群、人工標記保護與多人臉 AND/OR 交集聯集篩選。".to_string(),
         enabled: faces_enabled,
@@ -384,5 +427,52 @@ mod tests {
             Some(r"C:\definitely_missing_bicasa_ffmpeg_12345.exe".to_string()),
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn plugin_executable_allowlist_enforces_ext_and_tool_name() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bicasa_plugin_exe_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"stub").unwrap();
+            p
+        };
+
+        // Allowed matches (case-insensitive)
+        assert!(validate_plugin_executable("decoder-ffmpeg", &make("ffmpeg.exe")).is_ok());
+        assert!(validate_plugin_executable("decoder-ffmpeg", &make("FFMPEG.EXE")).is_ok());
+        assert!(validate_plugin_executable("decoder-heic", &make("heif-convert.exe")).is_ok());
+        assert!(validate_plugin_executable("decoder-heic", &make("magick.exe")).is_ok());
+        assert!(validate_plugin_executable("decoder-raw", &make("dcraw.exe")).is_ok());
+        assert!(validate_plugin_executable("decoder-raw", &make("dcraw_emu.exe")).is_ok());
+        assert!(validate_plugin_executable("decoder-raw", &make("rawtherapee-cli.exe")).is_ok());
+
+        // Rejected script extensions on Windows
+        #[cfg(target_os = "windows")]
+        for bad_ext in ["ffmpeg.bat", "ffmpeg.cmd", "ffmpeg.ps1", "ffmpeg"] {
+            assert!(
+                validate_plugin_executable("decoder-ffmpeg", &make(bad_ext)).is_err(),
+                "expected rejection for {}",
+                bad_ext
+            );
+        }
+
+        // Rejected unrelated exe / cross-plugin mismatch / unsupported plugin
+        assert!(validate_plugin_executable("decoder-ffmpeg", &make("cmd.exe")).is_err());
+        assert!(validate_plugin_executable("decoder-ffmpeg", &make("dcraw.exe")).is_err());
+        assert!(validate_plugin_executable("decoder-raw", &make("ffmpeg.exe")).is_err());
+        assert!(validate_plugin_executable("editor-crop", &make("ffmpeg.exe")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,62 @@
+Bicasa Freeware End User License Agreement (EULA)
+Copyright (c) 2026 brandicast. All rights reserved.
+
+PLEASE READ THIS LICENSE AGREEMENT CAREFULLY BEFORE DOWNLOADING, INSTALLING,
+OR USING BICASA ("THE SOFTWARE").
+
+1. GRANT OF LICENSE
+Subject to the terms of this Agreement, brandicast grants you a free,
+non-exclusive, non-transferable, revocable license to download, install, and
+use the Software on personal devices solely for personal, non-commercial
+purposes.
+
+2. RESTRICTIONS
+You may NOT:
+- Sell, rent, lease, sublicense, or otherwise monetize or commercially exploit
+  the Software, in whole or in part.
+- Repackage, modify, mirror, or redistribute the Software installer or binaries
+  without prior written permission from brandicast.
+- Reverse engineer, decompile, or disassemble the Software, except to the
+  extent that such activity is expressly permitted by applicable law.
+- Remove or alter any copyright, trademark, or third-party license notices
+  included with the Software.
+
+3. THIRD-PARTY COMPONENTS
+The Software incorporates or bundles third-party open-source libraries and
+redistributable runtime components (including Microsoft DirectML and Microsoft
+Visual C++ Runtime redistributable libraries). Each third-party component is
+governed by its respective license terms as documented in the accompanying
+THIRD_PARTY_NOTICES.md file. Nothing in this Agreement limits rights granted to
+you under applicable open-source licenses for those components.
+
+Optional AI face recognition model weights (InsightFace) are NOT bundled with
+the Software. If you choose to download them within the Software, their use is
+governed separately by their upstream non-commercial research and personal-use
+terms.
+
+4. DISCLAIMER OF WARRANTIES ("AS IS")
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. YOU ASSUME ALL RISK AS
+TO THE QUALITY, PERFORMANCE, AND DATA SAFETY OF THE SOFTWARE.
+
+5. LIMITATION OF LIABILITY
+IN NO EVENT SHALL brandicast BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, LOSS OF
+DATA, PHOTOGRAPHS, OR FILES, OR BUSINESS INTERRUPTION), HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, ARISING IN ANY WAY OUT OF THE USE OF THE SOFTWARE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+6. RESERVATION OF RIGHTS
+All title, ownership rights, and intellectual property rights in and to the
+Software (excluding third-party components) remain solely with brandicast.
+This Agreement does not grant you any rights in connection with any trademarks
+or service marks of brandicast.
+
+7. TERMINATION
+This license is effective until terminated. Your rights under this Agreement
+will terminate automatically without notice if you fail to comply with any term
+of this Agreement. Upon termination, you must cease all use of the Software and
+delete all copies in your possession.
+
+Project Homepage: https://brandicast.github.io/bicasa

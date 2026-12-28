@@ -13,12 +13,19 @@ use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
 use crate::db::queries;
-use crate::media::thumbs;
-use crate::state::{ensure_models_dir, AppState};
+use crate::media::{export, thumbs};
+use crate::state::{ensure_models_dir, AppState, MODELS_MARKER_FILE};
 
 pub const MODEL_DOWNLOAD_EVENT: &str = "bicasa://ai-model-download";
 pub const MAX_MODEL_FILE_BYTES: u64 = 300 * 1024 * 1024; // 300 MB per extracted ONNX file
+pub const MAX_ZIP_ENTRIES: usize = 256;
 const MIN_MODEL_FILE_BYTES: u64 = 1024;
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ModelProfileSpec {
@@ -29,8 +36,12 @@ pub struct ModelProfileSpec {
     pub download_url: &'static str,
     pub download_size_mb: u64,
     pub disk_size_mb: u64,
+    pub max_download_bytes: u64,
+    pub zip_sha256: &'static str,
     pub det_filename: &'static str,
+    pub det_sha256: &'static str,
     pub rec_filename: &'static str,
+    pub rec_sha256: &'static str,
 }
 
 pub const MODEL_PROFILES: &[ModelProfileSpec] = &[
@@ -42,8 +53,12 @@ pub const MODEL_PROFILES: &[ModelProfileSpec] = &[
         download_url: "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
         download_size_mb: 281,
         disk_size_mb: 183,
+        max_download_bytes: 350 * 1024 * 1024,
+        zip_sha256: "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f",
         det_filename: "det_10g.onnx",
+        det_sha256: "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
         rec_filename: "w600k_r50.onnx",
+        rec_sha256: "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
     },
     ModelProfileSpec {
         id: "buffalo_sc",
@@ -53,10 +68,44 @@ pub const MODEL_PROFILES: &[ModelProfileSpec] = &[
         download_url: "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip",
         download_size_mb: 16,
         disk_size_mb: 16,
+        max_download_bytes: 40 * 1024 * 1024,
+        zip_sha256: "57d31b56b6ffa911c8a73cfc1707c73cab76efe7f13b675a05223bf42de47c72",
         det_filename: "det_500m.onnx",
+        det_sha256: "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
         rec_filename: "w600k_mbf.onnx",
+        rec_sha256: "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
     },
 ];
+
+pub fn is_allowed_model_download_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    ALLOWED_DOWNLOAD_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+pub fn verify_file_expected_sha256(
+    path: &Path,
+    expected_sha256: &str,
+    label: &str,
+) -> Result<(u64, String), String> {
+    if expected_sha256.trim().is_empty() {
+        return Err(format!("模型檔案 {} 缺少預期 SHA-256 釘選值", label));
+    }
+    let (size, actual_sha256) = compute_file_sha256(path)?;
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "模型檔案 {} SHA-256 校驗失敗（預期 {}，實際 {}），已拒絕安裝",
+            label, expected_sha256, actual_sha256
+        ));
+    }
+    Ok((size, actual_sha256))
+}
 
 pub fn find_profile(profile_id: &str) -> Option<&'static ModelProfileSpec> {
     MODEL_PROFILES.iter().find(|p| p.id == profile_id)
@@ -166,7 +215,13 @@ fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = target.with_file_name(format!(".bicasa_model_{}_{}.tmp", std::process::id(), nanos));
-    if let Err(e) = fs::write(&tmp, bytes) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("寫入模型暫存檔失敗：{}", e));
     }
@@ -217,6 +272,8 @@ fn copy_reader_atomic_limited(
         }
         out.flush()
             .map_err(|e| format!("flush 模型暫存檔失敗：{}", e))?;
+        out.sync_all()
+            .map_err(|e| format!("sync 模型暫存檔失敗：{}", e))?;
         Ok(written)
     })();
 
@@ -275,6 +332,14 @@ fn extract_model_zip_safe_with_min_bytes(
     let mut archive = ZipArchive::new(file)
         .map_err(|e| format!("無效的模型 ZIP 檔案：{}", e))?;
 
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "模型 ZIP 項目數量超過安全上限（{} 筆，上限 {} 筆），已拒絕解壓",
+            archive.len(),
+            MAX_ZIP_ENTRIES
+        ));
+    }
+
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("無法建立模型目標目錄 {}: {}", dest_dir.display(), e))?;
 
@@ -299,6 +364,15 @@ fn extract_model_zip_safe_with_min_bytes(
         if !is_safe_zip_entry_name(&raw_name) || entry.enclosed_name().is_none() {
             cleanup_written(&written_paths);
             return Err(format!("偵測到不安全的 ZIP 路徑（Zip Slip 防護已攔截）：{}", raw_name));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                cleanup_written(&written_paths);
+                return Err(format!(
+                    "偵測到 ZIP 符號連結項目（已拒收）：{}",
+                    raw_name
+                ));
+            }
         }
         if entry.is_dir() {
             continue;
@@ -361,6 +435,17 @@ fn extract_model_zip_safe_with_min_bytes(
             profile.id,
             missing.join("、")
         ));
+    }
+
+    for (fname, expected_sha) in [
+        (profile.det_filename, profile.det_sha256),
+        (profile.rec_filename, profile.rec_sha256),
+    ] {
+        let target_path = dest_dir.join(fname);
+        if let Err(e) = verify_file_expected_sha256(&target_path, expected_sha, fname) {
+            cleanup_written(&written_paths);
+            return Err(e);
+        }
     }
 
     match write_manifest(dest_dir, profile) {
@@ -536,6 +621,35 @@ pub async fn download_model_profile(
 
     let models_dir = state.current_models_dir();
     ensure_models_dir(&models_dir)?;
+
+    let required_bytes = (profile.download_size_mb + profile.disk_size_mb + 256) * 1024 * 1024;
+    if let Some(free_bytes) = export::get_free_disk_bytes(&models_dir) {
+        if free_bytes < required_bytes {
+            let err = format!(
+                "目標磁碟可用空間不足（需要至少 {} MB，目前僅剩 {} MB）",
+                required_bytes / (1024 * 1024),
+                free_bytes / (1024 * 1024)
+            );
+            emit_download(
+                &app,
+                ModelDownloadEvent {
+                    profile_id: profile.id.to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    stage: "error".to_string(),
+                    error: Some(err.clone()),
+                },
+            );
+            return Err(err);
+        }
+    }
+
+    let parsed_url = reqwest::Url::parse(profile.download_url)
+        .map_err(|e| format!("模型下載網址無效：{}", e))?;
+    if !is_allowed_model_download_url(&parsed_url) {
+        return Err(format!("模型下載網址未通過白名單驗證：{}", profile.download_url));
+    }
+
     let tmp_zip = models_dir.join(format!("{}.zip.tmp", profile.id));
     let _ = fs::remove_file(&tmp_zip);
     let _tmp_zip_guard = TempZipGuard(tmp_zip.clone());
@@ -551,13 +665,27 @@ pub async fn download_model_profile(
         },
     );
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_DOWNLOAD_REDIRECTS {
+            return attempt.error("下載重導向次數超過上限（5 次）");
+        }
+        if !is_allowed_model_download_url(attempt.url()) {
+            let msg = format!("已攔截非白名單重導向網址：{}", attempt.url());
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
+
     let client = reqwest::Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(1800))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| format!("建立 HTTP 連線失敗：{}", e))?;
 
-    let resp = match client.get(profile.download_url).send().await {
+    let resp = match client.get(parsed_url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let err = format!("下載失敗（HTTP {}）", r.status());
@@ -588,6 +716,27 @@ pub async fn download_model_profile(
             return Err(err);
         }
     };
+
+    if let Some(cl) = resp.content_length() {
+        if cl > profile.max_download_bytes {
+            let err = format!(
+                "遠端模型壓縮檔大小超過安全上限（{} MB，上限 {} MB），已中止下載",
+                cl / (1024 * 1024),
+                profile.max_download_bytes / (1024 * 1024)
+            );
+            emit_download(
+                &app,
+                ModelDownloadEvent {
+                    profile_id: profile.id.to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: cl,
+                    stage: "error".to_string(),
+                    error: Some(err.clone()),
+                },
+            );
+            return Err(err);
+        }
+    }
 
     let total_bytes = resp
         .content_length()
@@ -654,6 +803,27 @@ pub async fn download_model_profile(
             }
         };
 
+        let next_downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if next_downloaded > profile.max_download_bytes {
+            drop(out_file);
+            let _ = fs::remove_file(&tmp_zip);
+            let err = format!(
+                "下載資料超過安全上限（{} MB），已中止並刪除暫存檔",
+                profile.max_download_bytes / (1024 * 1024)
+            );
+            emit_download(
+                &app,
+                ModelDownloadEvent {
+                    profile_id: profile.id.to_string(),
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    stage: "error".to_string(),
+                    error: Some(err.clone()),
+                },
+            );
+            return Err(err);
+        }
+
         if let Err(e) = out_file.write_all(&chunk) {
             drop(out_file);
             let _ = fs::remove_file(&tmp_zip);
@@ -671,7 +841,7 @@ pub async fn download_model_profile(
             return Err(err);
         }
 
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        downloaded = next_downloaded;
         if last_emit.elapsed() >= Duration::from_millis(150) {
             last_emit = Instant::now();
             emit_download(
@@ -687,8 +857,59 @@ pub async fn download_model_profile(
         }
     }
 
-    let _ = out_file.flush();
+    if let Err(e) = out_file.flush().and_then(|_| out_file.sync_all()) {
+        drop(out_file);
+        let _ = fs::remove_file(&tmp_zip);
+        let err = format!("寫入並同步模型暫存檔失敗：{}", e);
+        emit_download(
+            &app,
+            ModelDownloadEvent {
+                profile_id: profile.id.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes: downloaded.max(total_bytes),
+                stage: "error".to_string(),
+                error: Some(err.clone()),
+            },
+        );
+        return Err(err);
+    }
     drop(out_file);
+
+    emit_download(
+        &app,
+        ModelDownloadEvent {
+            profile_id: profile.id.to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes: downloaded.max(total_bytes),
+            stage: "verifying".to_string(),
+            error: None,
+        },
+    );
+
+    let zip_verify_path = tmp_zip.clone();
+    let zip_label = format!("{}.zip", profile.id);
+    let expected_zip_sha = profile.zip_sha256;
+    let zip_verify_res = tokio::task::spawn_blocking(move || {
+        verify_file_expected_sha256(&zip_verify_path, expected_zip_sha, &zip_label)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    if let Err(err) = zip_verify_res {
+        let _ = fs::remove_file(&tmp_zip);
+        emit_download(
+            &app,
+            ModelDownloadEvent {
+                profile_id: profile.id.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes: downloaded,
+                stage: "error".to_string(),
+                error: Some(err.clone()),
+            },
+        );
+        return Err(err);
+    }
 
     emit_download(
         &app,
@@ -841,6 +1062,15 @@ pub fn import_model_profile(
             ));
         }
 
+        if let Err(e) = verify_file_expected_sha256(&det_dest, profile.det_sha256, profile.det_filename) {
+            cleanup_pair();
+            return Err(e);
+        }
+        if let Err(e) = verify_file_expected_sha256(&rec_dest, profile.rec_sha256, profile.rec_filename) {
+            cleanup_pair();
+            return Err(e);
+        }
+
         if let Err(e) = write_manifest(&dest_dir, profile) {
             cleanup_pair();
             return Err(e);
@@ -867,6 +1097,13 @@ pub fn remove_model_profile(
     let models_dir = state.current_models_dir();
     let dir = profile_dir(&models_dir, profile.id);
     if dir.is_dir() {
+        if !models_dir.join(MODELS_MARKER_FILE).is_file() {
+            return Err(format!(
+                "模型目錄缺少安全標記檔 {}，已拒絕刪除：{}",
+                MODELS_MARKER_FILE,
+                dir.display()
+            ));
+        }
         fs::remove_dir_all(&dir)
             .map_err(|e| format!("無法移除模型目錄 {}：{}", dir.display(), e))?;
     }
@@ -1028,7 +1265,21 @@ mod tests {
         let base = make_temp_base("zip_ok");
         let dest = base.join("models").join("buffalo_sc");
         let zp = base.join("buffalo_sc.zip");
-        let profile = find_profile("buffalo_sc").unwrap();
+        let synth_profile = ModelProfileSpec {
+            id: "buffalo_sc",
+            name: "test",
+            description: "test",
+            recommended: false,
+            download_url: "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip",
+            download_size_mb: 16,
+            disk_size_mb: 16,
+            max_download_bytes: 40 * 1024 * 1024,
+            zip_sha256: "",
+            det_filename: "det_500m.onnx",
+            det_sha256: "f955bdcb6611c4e3033cf5104e01c732001da4a79e23f7771fc6f0216195bd6e",
+            rec_filename: "w600k_mbf.onnx",
+            rec_sha256: "32090522b93f6c897f40a4920361f5078fcccf9bbcbae10a513d2e4e41ef3882",
+        };
 
         let det_bytes = vec![0x11u8; 2048];
         let rec_bytes = vec![0x22u8; 2048];
@@ -1042,7 +1293,7 @@ mod tests {
             ],
         );
 
-        let manifest = extract_model_zip_safe(&zp, profile, &dest).unwrap();
+        let manifest = extract_model_zip_safe(&zp, &synth_profile, &dest).unwrap();
         assert!(dest.join("det_500m.onnx").is_file());
         assert!(dest.join("w600k_mbf.onnx").is_file());
         assert!(!dest.join("genderage.onnx").exists(), "extra model files must be skipped");
@@ -1050,6 +1301,119 @@ mod tests {
         assert_eq!(manifest.files.len(), 2);
         let (_, expected_sha) = compute_file_sha256(&dest.join("det_500m.onnx")).unwrap();
         assert_eq!(manifest.files["det_500m.onnx"].sha256, expected_sha);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redirect_allowlist_checks_https_and_hosts() {
+        for ok in [
+            "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
+            "https://objects.githubusercontent.com/github-production-release-asset/foo",
+            "https://release-assets.githubusercontent.com/asset.zip",
+            "HTTPS://GITHUB.COM/org/repo/releases/download/v1/a.zip",
+        ] {
+            let url = reqwest::Url::parse(ok).unwrap();
+            assert!(is_allowed_model_download_url(&url), "expected allowed: {}", ok);
+        }
+
+        for bad in [
+            "http://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
+            "https://evil.example/buffalo_l.zip",
+            "https://github.com.evil.example/buffalo_l.zip",
+            "https://raw.githubusercontent.com/foo/bar.zip",
+            "ftp://github.com/buffalo_l.zip",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(!is_allowed_model_download_url(&url), "expected blocked: {}", bad);
+        }
+    }
+
+    #[test]
+    fn zip_rejects_excessive_entry_count() {
+        let base = make_temp_base("zip_bomb_entries");
+        let dest = base.join("models").join("buffalo_sc");
+        let zp = base.join("many.zip");
+        let profile = find_profile("buffalo_sc").unwrap();
+
+        let file = File::create(&zp).unwrap();
+        let mut zw = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for i in 0..=MAX_ZIP_ENTRIES {
+            zw.start_file(format!("e_{}.txt", i), opts).unwrap();
+            zw.write_all(b"x").unwrap();
+        }
+        zw.finish().unwrap();
+
+        let err = extract_model_zip_safe(&zp, profile, &dest).unwrap_err();
+        assert!(err.contains("上限"), "unexpected error: {}", err);
+        assert!(!dest.join("manifest.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip_rejects_symlink_entry() {
+        let base = make_temp_base("zip_symlink");
+        let dest = base.join("models").join("buffalo_sc");
+        let zp = base.join("sym.zip");
+        let profile = find_profile("buffalo_sc").unwrap();
+
+        let file = File::create(&zp).unwrap();
+        let mut zw = ZipWriter::new(file);
+        zw.add_symlink(
+            "buffalo_sc/det_500m.onnx",
+            "/etc/passwd",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+
+        let err = extract_model_zip_safe(&zp, profile, &dest).unwrap_err();
+        assert!(err.contains("符號連結"), "unexpected error: {}", err);
+        assert!(!dest.join("det_500m.onnx").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip_rejects_mismatched_pinned_sha256_and_cleans_up() {
+        let base = make_temp_base("zip_bad_sha");
+        let dest = base.join("models").join("buffalo_sc");
+        let zp = base.join("tampered.zip");
+        let profile = find_profile("buffalo_sc").unwrap();
+
+        let det_bytes = vec![0x44u8; 2048];
+        let rec_bytes = vec![0x55u8; 2048];
+        write_test_zip(
+            &zp,
+            &[
+                ("buffalo_sc/det_500m.onnx", &det_bytes),
+                ("buffalo_sc/w600k_mbf.onnx", &rec_bytes),
+            ],
+        );
+
+        let err = extract_model_zip_safe(&zp, profile, &dest).unwrap_err();
+        assert!(err.contains("SHA-256"), "unexpected error: {}", err);
+        assert!(!dest.join("det_500m.onnx").exists());
+        assert!(!dest.join("w600k_mbf.onnx").exists());
+        assert!(!dest.join("manifest.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_model_profile_refuses_without_marker_file() {
+        let base = make_temp_base("rm_no_marker");
+        let state = AppState::for_test(&base).unwrap();
+        let models_dir = state.current_models_dir();
+        install_dummy_profile(&models_dir, "buffalo_sc");
+        let marker = models_dir.join(MODELS_MARKER_FILE);
+        fs::remove_file(&marker).unwrap();
+
+        let err = remove_model_profile(&state, "buffalo_sc", false).unwrap_err();
+        assert!(err.contains(MODELS_MARKER_FILE), "unexpected error: {}", err);
+        assert!(profile_dir(&models_dir, "buffalo_sc").is_dir());
 
         let _ = fs::remove_dir_all(&base);
     }

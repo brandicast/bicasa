@@ -1,8 +1,8 @@
 [package]
 name = "bicasa"
-version = "0.3.0"
+version = "0.3.2"
 description = "Bicasa v2 - Modern darkroom photo manager"
-authors = ["Brandon"]
+authors = ["brandicast"]
 edition = "2021"
 
 [lib]
@@ -28,7 +28,7 @@ imagesize = "0.13"
 sha1 = "0.10"
 hex = "0.4"
 chrono = { version = "0.4", features = ["clock"] }
-dirs = "6"
+dirs = "7"
 http = "1"
 arboard = "3"
 drag = "2"
