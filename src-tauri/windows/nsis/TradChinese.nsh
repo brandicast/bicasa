@@ -25,4 +25,4 @@ LangString webview2DownloadSuccess ${LANG_TRADCHINESE} "WebView2 啟動載入器
 LangString webview2Downloading ${LANG_TRADCHINESE} "正在下載 WebView2 啟動載入器..."
 LangString webview2InstallError ${LANG_TRADCHINESE} "錯誤：WebView2 安裝失敗，錯誤碼 $Webview2InstallExitCode"
 LangString webview2InstallSuccess ${LANG_TRADCHINESE} "WebView2 安裝成功"
-LangString deleteAppData ${LANG_TRADCHINESE} "刪除本機快取與資料庫（不會刪除您的相片或圖庫）"
+LangString deleteAppData ${LANG_TRADCHINESE} "刪除預設快取與資料庫（不會刪除相片與自訂快取目錄）"

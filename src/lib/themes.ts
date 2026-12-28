@@ -20,7 +20,7 @@ export const BICASA_THEMES: ThemeDefinition[] = [
   {
     id: 'darkroom',
     name: '中性',
-    subtitle: '預設 · 不偏色，適合判斷照片色調',
+    subtitle: '不偏色，適合判斷照片色調',
     appearance: 'dark',
     swatches: {
       canvas: '#111113',
@@ -104,7 +104,7 @@ export const BICASA_THEMES: ThemeDefinition[] = [
   {
     id: 'warm-slate',
     name: '暖灰',
-    subtitle: '溫潤石炭灰搭琥珀點綴，久看不刺眼',
+    subtitle: '預設 · 溫潤石炭灰搭琥珀點綴，久看不刺眼',
     appearance: 'dark',
     swatches: {
       canvas: '#161514',
@@ -188,7 +188,11 @@ export const BICASA_THEMES: ThemeDefinition[] = [
 ]
 
 export function getThemeDefinition(themeId: ThemeId): ThemeDefinition {
-  return BICASA_THEMES.find((t) => t.id === themeId) ?? BICASA_THEMES[0]
+  return (
+    BICASA_THEMES.find((t) => t.id === themeId) ??
+    BICASA_THEMES.find((t) => t.id === 'warm-slate') ??
+    BICASA_THEMES[0]
+  )
 }
 
 export function getLocalizedThemeName(themeId: ThemeId, translate: TranslateFn = t): string {

@@ -456,7 +456,7 @@ export const useBicasaStore = create<BicasaState>()(
       gridColumns: 5,
       showFilenames: false,
       sortBy: 'date-desc',
-      themeId: 'darkroom',
+      themeId: 'warm-slate',
       localePref: 'auto',
       customLocales: [],
       hardwareMode: 'directml',

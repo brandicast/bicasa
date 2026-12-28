@@ -615,11 +615,11 @@
     "settings.clearFacesConfirm": "Clear All",
 
     "themes.darkroom.name": "Neutral",
-    "themes.darkroom.subtitle": "Default · color-accurate darkroom gray",
+    "themes.darkroom.subtitle": "Color-accurate darkroom gray",
     "themes.midnight.name": "Midnight",
     "themes.midnight.subtitle": "Deep pure black for maximum photo contrast",
     "themes.warm-slate.name": "Warm Slate",
-    "themes.warm-slate.subtitle": "Soft charcoal with subtle amber accents",
+    "themes.warm-slate.subtitle": "Default · soft charcoal with subtle amber accents",
     "themes.daylight.name": "Daylight",
     "themes.daylight.subtitle": "Low-glare warm paper tone for daytime use",
 
