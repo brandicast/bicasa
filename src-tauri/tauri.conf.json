@@ -59,7 +59,12 @@
       "nsis": {
         "languages": ["TradChinese", "English"],
         "displayLanguageSelector": true,
-        "installMode": "perMachine"
+        "installMode": "perMachine",
+        "installerHooks": "./windows/hooks.nsh",
+        "customLanguageFiles": {
+          "TradChinese": "./windows/nsis/TradChinese.nsh",
+          "English": "./windows/nsis/English.nsh"
+        }
       },
       "wix": {
         "language": ["zh-TW", "en-US"],
