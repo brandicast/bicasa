@@ -123,12 +123,19 @@ pub fn spawn_face_scan(
     let models_dir = state.current_models_dir();
     let (det_path, rec_path) = models::verify_installed_model(&models_dir, &active_profile)?;
 
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        return Err("ERR_STORAGE_MIGRATION_RUNNING: 資料目錄搬移進行中，請稍候再開始人臉掃描".to_string());
+    }
     if state
         .face_scan_running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return Err("人臉掃描佇列已在執行中".to_string());
+    }
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        state.face_scan_running.store(false, Ordering::SeqCst);
+        return Err("ERR_STORAGE_MIGRATION_RUNNING: 資料目錄搬移進行中，請稍候再開始人臉掃描".to_string());
     }
 
     state.face_scan_cancel.store(false, Ordering::SeqCst);
@@ -425,7 +432,7 @@ pub fn spawn_face_scan(
                         let mut thumb_updates: Vec<(i64, String)> = Vec::new();
                         for (face_id, bbox) in inserted_ids {
                             if let Ok(rel) = pipeline::generate_face_thumb_webp(
-                                &worker_state.face_thumbs_dir,
+                                &worker_state.current_face_thumbs_dir(),
                                 &img,
                                 &bbox,
                                 face_id,
@@ -626,7 +633,7 @@ pub fn scan_single_media_face(
     let mut thumb_updates: Vec<(i64, String)> = Vec::new();
     for (face_id, bbox) in inserted_ids {
         if let Ok(rel) = pipeline::generate_face_thumb_webp(
-            &state.face_thumbs_dir,
+            &state.current_face_thumbs_dir(),
             &img,
             &bbox,
             face_id,

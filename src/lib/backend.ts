@@ -23,6 +23,7 @@ import type {
   PersonFilterMode,
   PluginManifest,
   SortOption,
+  StorageMigrationProgress,
   StorageOverview,
 } from '@/types/bicasa'
 import { t } from '@/i18n'
@@ -434,8 +435,14 @@ export const backend = {
   searchMedia: (query: string, limit = 40) =>
     invoke<BackendMediaItem[]>('search_media', { query, limit }),
   getCacheSettings: () => invoke<CacheSettings>('get_cache_settings'),
-  setCacheDir: (path: string | null, migrateExisting = false) =>
-    invoke<CacheSettings>('set_cache_dir', { path, migrateExisting }),
+  setStorageDir: (path: string | null, migrateExisting = false) =>
+    invoke<StorageOverview>('set_storage_dir', { path, migrateExisting }),
+  onStorageMigrationProgress: (
+    handler: (payload: StorageMigrationProgress) => void,
+  ): Promise<UnlistenFn> =>
+    listen<StorageMigrationProgress>('bicasa://storage-migration-progress', (ev) =>
+      handler(ev.payload),
+    ),
   setCacheLimitGb: (limitGb: number) => invoke<CacheSettings>('set_cache_limit_gb', { limitGb }),
   clearCache: () => invoke<number>('clear_cache'),
   saveOriginalCopy: (mediaId: number, destPath: string) =>
@@ -498,8 +505,6 @@ export const backend = {
   getFaceScanStatus: () => invoke<FaceScanCounts>('get_face_scan_status'),
   getMediaFaces: (mediaId: number) => invoke<BackendMediaFace[]>('get_media_faces', { mediaId }),
   getStorageOverview: () => invoke<StorageOverview>('get_storage_overview'),
-  setAiModelsDir: (path: string | null, migrateExisting = false) =>
-    invoke<StorageOverview>('set_ai_models_dir', { path, migrateExisting }),
   onModelDownloadProgress: (
     handler: (payload: ModelDownloadProgress) => void,
   ): Promise<UnlistenFn> =>

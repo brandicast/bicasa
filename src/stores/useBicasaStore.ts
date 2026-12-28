@@ -299,8 +299,7 @@ interface BicasaState {
   toggleAiScanPaused: () => void
   setCacheLimitGb: (gb: number) => void
   commitCacheLimitGb: (gb: number) => Promise<void>
-  setCacheDirPath: (path: string | null, migrateExisting?: boolean) => Promise<boolean>
-  setAiModelsDirPath: (path: string | null, migrateExisting?: boolean) => Promise<boolean>
+  setStorageDirPath: (path: string | null, migrateExisting?: boolean) => Promise<boolean>
   clearCacheNow: () => Promise<void>
   addLibraryRoot: (path: string) => Promise<void>
   removeLibraryRoot: (rootId: string) => Promise<void>
@@ -2719,60 +2718,43 @@ export const useBicasaStore = create<BicasaState>()(
           // ignore transient error
         }
       },
-      setCacheDirPath: async (path, migrateExisting = false) => {
+      setStorageDirPath: async (path, migrateExisting = false) => {
         if (get().backendMode !== 'tauri') {
-          const nextDir = path?.trim() || get().defaultCacheDir
-          set({ cacheDir: nextDir, isCustomCacheDir: Boolean(path?.trim()) })
-          get().pushToast(t('toast.cacheDirMock', { dir: nextDir }), 'success')
-          return true
-        }
-        try {
-          const stats = await backend.setCacheDir(path, migrateExisting)
+          const nextStorage = path?.trim() || '%LOCALAPPDATA%\\Bicasa'
+          const nextCache = `${nextStorage}\\cache`
           set({
-            cacheDir: stats.cacheDir,
-            defaultCacheDir: stats.defaultCacheDir,
-            isCustomCacheDir: stats.isCustom,
-            cacheFileCount: stats.fileCount,
-            cacheTotalBytes: stats.totalBytes,
-            cacheLimitGb: stats.limitGb,
+            cacheDir: nextCache,
+            isCustomCacheDir: Boolean(path?.trim()),
           })
-          get().pushToast(
-            migrateExisting
-              ? t('toast.cacheDirMigrated', { dir: stats.cacheDir })
-              : path
-                ? t('toast.cacheDirSwitched', { dir: stats.cacheDir })
-                : t('toast.cacheDirReset'),
-            'success',
-          )
+          get().pushToast(t('toast.storageDirMock', { dir: nextStorage }), 'success')
           return true
-        } catch (err) {
-          get().pushToast(t('toast.cacheDirFailed', { error: localizeBackendError(err) }), 'error')
-          return false
-        }
-      },
-      setAiModelsDirPath: async (path, migrateExisting = false) => {
-        if (get().backendMode !== 'tauri') {
-          get().pushToast(t('toast.modelsDirMock'), 'info')
-          return false
         }
         try {
-          const overview = await backend.setAiModelsDir(path, migrateExisting)
-          set({ storageOverview: overview })
+          const overview = await backend.setStorageDir(path, migrateExisting)
+          set({
+            storageOverview: overview,
+            cacheDir: overview.thumbCache.cacheDir,
+            defaultCacheDir: overview.thumbCache.defaultCacheDir,
+            isCustomCacheDir: overview.thumbCache.isCustom,
+            cacheFileCount: overview.thumbCache.fileCount,
+            cacheTotalBytes: overview.thumbCache.totalBytes,
+            cacheLimitGb: overview.thumbCache.limitGb,
+          })
           await Promise.all([
             get().refreshAiState(),
             backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {}),
           ])
           get().pushToast(
             migrateExisting
-              ? t('toast.modelsDirMigrated', { dir: overview.aiModels.dir })
+              ? t('toast.storageDirMigrated', { dir: overview.storageDir })
               : path
-                ? t('toast.modelsDirSwitched', { dir: overview.aiModels.dir })
-                : t('toast.modelsDirReset'),
+                ? t('toast.storageDirSwitched', { dir: overview.storageDir })
+                : t('toast.storageDirReset'),
             'success',
           )
           return true
         } catch (err) {
-          get().pushToast(t('toast.modelsDirFailed', { error: localizeBackendError(err) }), 'error')
+          get().pushToast(t('toast.storageDirFailed', { error: localizeBackendError(err) }), 'error')
           return false
         }
       },

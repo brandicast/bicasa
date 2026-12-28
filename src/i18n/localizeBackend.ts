@@ -233,6 +233,30 @@ export function localizeBackendError(err: unknown, translate: TranslateFn = t): 
     return detail ? `${translate('errors.localeIo')} (${detail})` : translate('errors.localeIo')
   }
 
+  // Structured unified storage directory error codes from src-tauri/src/storage.rs
+  if (raw.startsWith('ERR_STORAGE_MIGRATION_RUNNING:')) return translate('errors.storageMigrationRunning')
+  if (raw.startsWith('ERR_STORAGE_DOWNLOAD_RUNNING:')) return translate('errors.storageDownloadRunning')
+  if (raw.startsWith('ERR_STORAGE_EXPORT_RUNNING:')) return translate('errors.storageExportRunning')
+  if (raw.startsWith('ERR_STORAGE_PRUNE_RUNNING:')) return translate('errors.storagePruneRunning')
+  if (raw.startsWith('ERR_STORAGE_FACE_SCAN_RUNNING:')) return translate('errors.storageFaceScanRunning')
+  if (raw.startsWith('ERR_STORAGE_EMPTY_PATH:')) return translate('errors.storageEmptyPath')
+  if (raw.startsWith('ERR_STORAGE_INVALID_PATH:')) return translate('errors.storageInvalidPath')
+  if (raw.startsWith('ERR_STORAGE_NETWORK_PATH:')) return translate('errors.storageNetworkPath')
+  if (raw.startsWith('ERR_STORAGE_DRIVE_ROOT:')) return translate('errors.storageDriveRoot')
+  if (raw.startsWith('ERR_STORAGE_SYSTEM_DIR:')) return translate('errors.storageSystemDir')
+  if (raw.startsWith('ERR_STORAGE_LIBRARY_OVERLAP:')) return translate('errors.storageLibraryOverlap')
+  if (raw.startsWith('ERR_STORAGE_LOCALES_OVERLAP:')) return translate('errors.storageLocalesOverlap')
+  if (raw.startsWith('ERR_STORAGE_DEFAULT_OVERLAP:')) return translate('errors.storageDefaultOverlap')
+  if (raw.startsWith('ERR_STORAGE_NESTED_TRANSITION:')) return translate('errors.storageNestedTransition')
+  if (raw.startsWith('ERR_STORAGE_NOT_DIR:')) return translate('errors.storageNotDir')
+  if (raw.startsWith('ERR_STORAGE_NON_EMPTY_UNMARKED:')) return translate('errors.storageNonEmptyUnmarked')
+  if (raw.startsWith('ERR_STORAGE_MIGRATE_FAILED:')) {
+    const detail = raw.slice('ERR_STORAGE_MIGRATE_FAILED:'.length).trim()
+    return detail
+      ? translate('errors.storageMigrateFailed', { detail })
+      : translate('errors.storageMigrateFailedGeneric')
+  }
+
   // Predictable batch export target validation errors
   if (raw.includes('UNC 網路路徑')) return translate('errors.exportUncBlocked')
   if (raw.includes('網路磁碟機（NAS）')) return translate('errors.exportNasBlocked')

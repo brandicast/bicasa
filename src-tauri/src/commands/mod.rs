@@ -15,7 +15,7 @@ use crate::db::queries::{
 };
 use crate::media::{export, scanner, thumbs};
 use crate::plugins::{self, crop, PluginManifestDto};
-use crate::state::{ensure_cache_subdirs, AppState};
+use crate::state::AppState;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +24,7 @@ pub struct RuntimeInfo {
     platform: &'static str,
     mode: &'static str,
     db_path: String,
+    storage_dir: String,
     cache_dir: String,
 }
 
@@ -39,8 +40,9 @@ pub fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
     RuntimeInfo {
         app_version: env!("CARGO_PKG_VERSION"),
         platform: std::env::consts::OS,
-        mode: "phase-3b",
+        mode: "phase-3d",
         db_path: state.db_path.to_string_lossy().to_string(),
+        storage_dir: state.current_storage_dir().to_string_lossy().to_string(),
         cache_dir: state.current_cache_dir().to_string_lossy().to_string(),
     }
 }
@@ -77,7 +79,7 @@ pub fn remove_library_root(root_id: i64, state: State<'_, Arc<AppState>>) -> Res
         queries::remove_library_root(&conn, root_id)?
     };
     if !orphan_thumbs.is_empty() {
-        pipeline::delete_orphan_face_thumbs(&state.face_thumbs_dir, &orphan_thumbs);
+        pipeline::delete_orphan_face_thumbs(&state.current_face_thumbs_dir(), &orphan_thumbs);
     }
     Ok(())
 }
@@ -264,7 +266,7 @@ pub fn search_media(
 #[tauri::command]
 pub fn get_cache_settings(state: State<'_, Arc<AppState>>) -> Result<thumbs::CacheStats, String> {
     let current = state.current_cache_dir();
-    let default = state.default_cache_dir.clone();
+    let default = state.default_storage_dir.join("cache");
     let (file_count, total_bytes) = thumbs::compute_cache_stats(&current);
     let limit_gb = {
         let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -272,10 +274,12 @@ pub fn get_cache_settings(state: State<'_, Arc<AppState>>) -> Result<thumbs::Cac
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(8)
     };
+    let is_custom = thumbs::normalize_path_for_compare(&current)
+        != thumbs::normalize_path_for_compare(&default);
     Ok(thumbs::CacheStats {
         cache_dir: current.to_string_lossy().to_string(),
         default_cache_dir: default.to_string_lossy().to_string(),
-        is_custom: current != default,
+        is_custom,
         file_count,
         total_bytes,
         limit_gb,
@@ -283,56 +287,20 @@ pub fn get_cache_settings(state: State<'_, Arc<AppState>>) -> Result<thumbs::Cac
 }
 
 #[tauri::command]
-pub async fn set_cache_dir(
+pub async fn set_storage_dir(
     path: Option<String>,
     migrate_existing: Option<bool>,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
-) -> Result<thumbs::CacheStats, String> {
-    let old_dir = state.current_cache_dir();
-    let (target, persist_value) = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => (state.default_cache_dir.clone(), None),
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            let normalized = p.to_string_lossy().to_string();
-            (p, Some(normalized))
-        }
-    };
-
-    // Always validate roots, system dirs, marker & nested paths BEFORE creating any subdirectories on disk
-    let library_root_paths: Vec<String> = {
-        let conn = state.open_read_conn()?;
-        let mut paths: Vec<String> = queries::list_library_roots(&conn)?
-            .into_iter()
-            .map(|r| r.path)
-            .collect();
-        paths.push(state.current_models_dir().to_string_lossy().to_string());
-        paths.push(state.default_models_dir.to_string_lossy().to_string());
-        paths.push(state.face_thumbs_dir.to_string_lossy().to_string());
-        paths
-    };
-    thumbs::validate_custom_cache_dir(&old_dir, &target, &library_root_paths)?;
-    ensure_cache_subdirs(&target)?;
-
-    if migrate_existing.unwrap_or(false) && old_dir != target {
-        let from = old_dir.clone();
-        let to = target.clone();
-        tokio::task::spawn_blocking(move || thumbs::migrate_cache_dir(&from, &to))
-            .await
-            .map_err(|e| format!("搬移快取工作失敗：{}", e))??;
-    }
-
-    {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        match persist_value {
-            None => queries::delete_setting(&conn, "cache_dir")?,
-            Some(ref normalized) => queries::set_setting(&conn, "cache_dir", normalized)?,
-        }
-    }
-
-    if let Ok(mut guard) = state.cache_dir.write() {
-        *guard = target;
-    }
-    get_cache_settings(state)
+) -> Result<StorageOverviewDto, String> {
+    let st = state.inner().clone();
+    let migrate = migrate_existing.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        crate::storage::set_storage_dir_inner(&st, path.as_deref(), migrate, Some(&app))
+    })
+    .await
+    .map_err(|e| format!("變更資料目錄失敗：{}", e))??;
+    get_storage_overview(state).await
 }
 
 #[tauri::command]
@@ -559,6 +527,11 @@ pub struct DatabaseStorageDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageOverviewDto {
+    pub storage_dir: String,
+    pub default_storage_dir: String,
+    pub is_custom_storage_dir: bool,
+    pub has_legacy_split_paths: bool,
+    pub managed_total_bytes: u64,
     pub thumb_cache: thumbs::CacheStats,
     pub face_thumbs: FaceThumbsStorageDto,
     pub ai_models: AiModelsStorageDto,
@@ -762,7 +735,7 @@ pub async fn reset_face_data(
             let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
             queries::clear_all_face_data_tx(&conn, None)?;
         }
-        let freed = pipeline::clear_face_thumbs_dir(&st.face_thumbs_dir);
+        let freed = pipeline::clear_face_thumbs_dir(&st.current_face_thumbs_dir());
         Ok(freed)
     })
     .await
@@ -1070,33 +1043,26 @@ pub fn open_export_folder(
 }
 
 #[tauri::command]
-pub async fn set_ai_models_dir(
-    path: Option<String>,
-    migrate_existing: Option<bool>,
-    state: State<'_, Arc<AppState>>,
-) -> Result<StorageOverviewDto, String> {
-    let st = state.inner().clone();
-    let migrate = migrate_existing.unwrap_or(false);
-    tokio::task::spawn_blocking(move || {
-        models::set_models_dir(&st, path.as_deref(), migrate)
-    })
-    .await
-    .map_err(|e| format!("變更 AI 模型目錄失敗：{}", e))??;
-    get_storage_overview(state).await
-}
-
-#[tauri::command]
 pub async fn get_storage_overview(
     state: State<'_, Arc<AppState>>,
 ) -> Result<StorageOverviewDto, String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || -> Result<StorageOverviewDto, String> {
+        let current_storage = st.current_storage_dir();
+        let default_storage = st.default_storage_dir.clone();
+        let is_custom_storage_dir = thumbs::normalize_path_for_compare(&current_storage)
+            != thumbs::normalize_path_for_compare(&default_storage);
+        let has_legacy_split_paths = st.has_legacy_split_paths();
+
         let current_cache = st.current_cache_dir();
-        let default_cache = st.default_cache_dir.clone();
+        let default_cache = st.default_storage_dir.join("cache");
         let (cache_files, cache_bytes) = thumbs::compute_cache_stats(&current_cache);
+        let is_custom_cache = thumbs::normalize_path_for_compare(&current_cache)
+            != thumbs::normalize_path_for_compare(&default_cache);
         let limit_gb = st.cache_limit_gb.load(Ordering::SeqCst).clamp(1, 256);
 
-        let (face_files, face_bytes) = pipeline::compute_dir_stats(&st.face_thumbs_dir);
+        let current_face_thumbs = st.current_face_thumbs_dir();
+        let (face_files, face_bytes) = pipeline::compute_dir_stats(&current_face_thumbs);
         let face_counts = {
             let conn = st.open_read_conn()?;
             queries::get_face_scan_counts(&conn)?
@@ -1104,7 +1070,9 @@ pub async fn get_storage_overview(
 
         let active_profile = st.current_active_model_profile();
         let current_models = st.current_models_dir();
-        let default_models = st.default_models_dir.clone();
+        let default_models = st.default_storage_dir.join("models");
+        let is_custom_models = thumbs::normalize_path_for_compare(&current_models)
+            != thumbs::normalize_path_for_compare(&default_models);
         let model_profiles = models::list_model_profiles(&current_models, &active_profile);
         let models_total_bytes = models::dir_disk_bytes(&current_models);
         let profile_entries = model_profiles
@@ -1118,6 +1086,17 @@ pub async fn get_storage_overview(
             })
             .collect();
 
+        let semantic_dir = st.current_semantic_dir();
+        let semantic_bytes = if semantic_dir.is_dir() {
+            pipeline::compute_dir_stats(&semantic_dir).1
+        } else {
+            0
+        };
+        let managed_total_bytes = cache_bytes
+            .saturating_add(face_bytes)
+            .saturating_add(models_total_bytes)
+            .saturating_add(semantic_bytes);
+
         let mut db_bytes = std::fs::metadata(&st.db_path).map(|m| m.len()).unwrap_or(0);
         for suffix in ["-wal", "-shm"] {
             let sidecar = PathBuf::from(format!("{}{}", st.db_path.to_string_lossy(), suffix));
@@ -1127,16 +1106,21 @@ pub async fn get_storage_overview(
         }
 
         Ok(StorageOverviewDto {
+            storage_dir: current_storage.to_string_lossy().to_string(),
+            default_storage_dir: default_storage.to_string_lossy().to_string(),
+            is_custom_storage_dir,
+            has_legacy_split_paths,
+            managed_total_bytes,
             thumb_cache: thumbs::CacheStats {
                 cache_dir: current_cache.to_string_lossy().to_string(),
                 default_cache_dir: default_cache.to_string_lossy().to_string(),
-                is_custom: current_cache != default_cache,
+                is_custom: is_custom_cache,
                 file_count: cache_files,
                 total_bytes: cache_bytes,
                 limit_gb,
             },
             face_thumbs: FaceThumbsStorageDto {
-                dir: st.face_thumbs_dir.to_string_lossy().to_string(),
+                dir: current_face_thumbs.to_string_lossy().to_string(),
                 file_count: face_files,
                 total_bytes: face_bytes,
                 total_faces: face_counts.total_faces,
@@ -1147,7 +1131,7 @@ pub async fn get_storage_overview(
             ai_models: AiModelsStorageDto {
                 dir: current_models.to_string_lossy().to_string(),
                 default_dir: default_models.to_string_lossy().to_string(),
-                is_custom: current_models != default_models,
+                is_custom: is_custom_models,
                 total_bytes: models_total_bytes,
                 active_profile,
                 profiles: profile_entries,

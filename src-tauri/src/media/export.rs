@@ -594,11 +594,13 @@ fn load_export_rows(
 
 pub fn forbidden_internal_dirs(state: &AppState) -> Vec<PathBuf> {
     vec![
+        state.current_storage_dir(),
+        state.default_storage_dir.clone(),
         state.current_cache_dir(),
-        state.default_cache_dir.clone(),
-        state.face_thumbs_dir.clone(),
+        state.current_face_thumbs_dir(),
         state.current_models_dir(),
-        state.default_models_dir.clone(),
+        state.current_semantic_dir(),
+        state.locales_dir.clone(),
     ]
 }
 
@@ -726,6 +728,9 @@ pub fn start_batch_export(
     apply_crop_recipes: bool,
     conflict_mode: String,
 ) -> Result<(), String> {
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        return Err("ERR_STORAGE_MIGRATION_RUNNING: 資料目錄搬移進行中，請稍候再開始批次匯出".to_string());
+    }
     let conflict = if conflict_mode.trim().eq_ignore_ascii_case("rename") {
         "rename".to_string()
     } else {
@@ -762,6 +767,10 @@ pub fn start_batch_export(
         .is_err()
     {
         return Err("目前已有批次匯出工作正在執行中".to_string());
+    }
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        state.batch_export_running.store(false, Ordering::SeqCst);
+        return Err("ERR_STORAGE_MIGRATION_RUNNING: 資料目錄搬移進行中，請稍候再開始批次匯出".to_string());
     }
 
     state.batch_export_cancel.store(false, Ordering::SeqCst);

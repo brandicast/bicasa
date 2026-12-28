@@ -252,7 +252,20 @@ export interface FaceScanCounts {
   totalFaces: number
 }
 
+export interface StorageMigrationProgress {
+  stage: 'scanning' | 'migrating' | 'committing' | 'cleaning' | 'done'
+  processedFiles: number
+  totalFiles: number
+  processedBytes: number
+  totalBytes: number
+}
+
 export interface StorageOverview {
+  storageDir: string
+  defaultStorageDir: string
+  isCustomStorageDir: boolean
+  hasLegacySplitPaths: boolean
+  managedTotalBytes: number
   thumbCache: {
     cacheDir: string
     defaultCacheDir: string

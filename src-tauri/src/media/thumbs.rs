@@ -783,6 +783,9 @@ pub fn prune_cache_dir(cache_dir: &Path, limit_bytes: u64) -> PruneResult {
 
 /// Non-blocking, reentrancy-guarded LRU prune runner.
 pub fn spawn_cache_prune(state: Arc<AppState>, app: Option<AppHandle>) {
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        return;
+    }
     if state
         .cache_prune_running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -790,10 +793,17 @@ pub fn spawn_cache_prune(state: Arc<AppState>, app: Option<AppHandle>) {
     {
         return;
     }
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        state.cache_prune_running.store(false, Ordering::SeqCst);
+        return;
+    }
 
     let guard_flag = state.cache_prune_running.clone();
     std::thread::spawn(move || {
         let _guard = PruneFlagGuard(guard_flag);
+        if state.storage_migration_running.load(Ordering::SeqCst) {
+            return;
+        }
         let limit_gb = state.cache_limit_gb.load(Ordering::SeqCst).clamp(1, 256);
         let limit_bytes = limit_gb.saturating_mul(1024 * 1024 * 1024);
         let cache_dir = state.current_cache_dir();
@@ -828,6 +838,7 @@ pub fn record_cache_write(state: &Arc<AppState>, bytes_written: u64) {
     }
 }
 
+#[cfg(test)]
 fn migrate_subdir_recursive(
     src_root: &Path,
     src_dir: &Path,
@@ -835,13 +846,13 @@ fn migrate_subdir_recursive(
     moved_files: &mut u64,
     moved_bytes: &mut u64,
 ) -> Result<(), String> {
-    let Ok(entries) = fs::read_dir(src_dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| format!("無法讀取來源快取目錄 {}：{}", src_dir.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍歷來源快取目錄失敗：{}", e))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("讀取快取項目類型失敗：{}", e))?;
         let src_path = entry.path();
         if ft.is_dir() {
             migrate_subdir_recursive(src_root, &src_path, dst_root, moved_files, moved_bytes)?;
@@ -873,15 +884,38 @@ fn migrate_subdir_recursive(
                     std::process::id(),
                     nanos
                 ));
-                if let Err(e) = fs::copy(&src_path, &tmp_dst) {
+                let copy_res = (|| -> Result<(), String> {
+                    let mut src_file = fs::File::open(&src_path)
+                        .map_err(|e| format!("開啟來源快取檔失敗：{}", e))?;
+                    let mut tmp_file = fs::File::create(&tmp_dst)
+                        .map_err(|e| format!("建立暫存快取檔失敗：{}", e))?;
+                    let copied = std::io::copy(&mut src_file, &mut tmp_file)
+                        .map_err(|e| format!("跨磁碟複製快取失敗：{}", e))?;
+                    tmp_file
+                        .sync_all()
+                        .map_err(|e| format!("同步暫存快取檔失敗：{}", e))?;
+                    drop(tmp_file);
+                    let dst_len = fs::metadata(&tmp_dst)
+                        .map_err(|e| format!("讀取暫存快取檔資訊失敗：{}", e))?
+                        .len();
+                    if copied != len || dst_len != len {
+                        return Err(format!(
+                            "跨磁碟複製快取大小不符（來源 {}，目標 {}）",
+                            len, dst_len
+                        ));
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = copy_res {
                     let _ = fs::remove_file(&tmp_dst);
-                    return Err(format!("跨磁碟複製快取失敗（來源已保留）：{}", e));
+                    return Err(format!("{}（來源已保留）", e));
                 }
                 if let Err(e) = fs::rename(&tmp_dst, &dst_path) {
                     let _ = fs::remove_file(&tmp_dst);
                     return Err(format!("完成跨磁碟搬移失敗（來源已保留）：{}", e));
                 }
-                let _ = fs::remove_file(&src_path);
+                fs::remove_file(&src_path)
+                    .map_err(|e| format!("刪除來源快取檔失敗（目標已寫入）：{}", e))?;
             }
 
             *moved_files += 1;
@@ -1020,6 +1054,7 @@ pub(crate) fn is_windows_system_dir(target_norm: &Path) -> bool {
 }
 
 /// Validates that `from` and `to` do not nest or overlap — even before `to` exists on disk.
+#[cfg(test)]
 pub fn validate_cache_dir_transition(from: &Path, to: &Path) -> Result<(), String> {
     let from_norm = normalize_path_for_compare(from);
     let to_norm = normalize_path_for_compare(to);
@@ -1033,6 +1068,7 @@ pub fn validate_cache_dir_transition(from: &Path, to: &Path) -> Result<(), Strin
 }
 
 /// Comprehensive safety check before changing cache directory (must run BEFORE creating subdirs).
+#[cfg(test)]
 pub fn validate_custom_cache_dir(
     old_dir: &Path,
     target: &Path,
@@ -1091,6 +1127,7 @@ pub fn validate_custom_cache_dir(
 
 /// Safely migrates existing cache files from `from` to `to` (same-volume rename or cross-volume copy+delete).
 /// Rejects identical or nested paths and never deletes a source file on error.
+#[cfg(test)]
 pub fn migrate_cache_dir(from: &Path, to: &Path) -> Result<(u64, u64), String> {
     validate_cache_dir_transition(from, to)?;
     if normalize_path_for_compare(from) == normalize_path_for_compare(to) {

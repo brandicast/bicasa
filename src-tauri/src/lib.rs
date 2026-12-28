@@ -6,6 +6,7 @@ mod media;
 mod plugins;
 mod protocol;
 mod state;
+mod storage;
 
 use std::sync::{Arc, OnceLock};
 
@@ -163,7 +164,7 @@ pub fn run() {
             commands::reset_edit_recipe,
             commands::search_media,
             commands::get_cache_settings,
-            commands::set_cache_dir,
+            commands::set_storage_dir,
             commands::set_cache_limit_gb,
             commands::clear_cache,
             commands::save_original_copy,
@@ -193,7 +194,6 @@ pub fn run() {
             commands::get_face_scan_status,
             commands::get_media_faces,
             commands::get_storage_overview,
-            commands::set_ai_models_dir,
             commands::get_cluster_strictness,
             commands::set_cluster_strictness,
             commands::cluster_unassigned_faces,

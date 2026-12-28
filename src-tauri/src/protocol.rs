@@ -239,7 +239,7 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
             }
             let prefix = format!("{:02x}", face_id % 256);
             let fp = state
-                .face_thumbs_dir
+                .current_face_thumbs_dir()
                 .join(prefix)
                 .join(format!("{}.webp", face_id));
             match tokio::fs::read(&fp).await {

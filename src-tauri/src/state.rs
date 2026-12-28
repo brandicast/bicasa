@@ -15,6 +15,7 @@ use crate::db;
 const READ_POOL_MAX: usize = 8;
 pub const CACHE_MARKER_FILE: &str = ".bicasa-cache-dir";
 pub const MODELS_MARKER_FILE: &str = ".bicasa-models-dir";
+pub const STORAGE_MARKER_FILE: &str = ".bicasa-storage-dir";
 
 /// RAII wrapper around a pooled read-only SQLite connection.
 /// Automatically returns the connection to `pool` on drop.
@@ -155,11 +156,10 @@ impl Drop for ActiveTranscodeGuard {
 
 pub struct AppState {
     pub db_path: PathBuf,
-    pub default_cache_dir: PathBuf,
-    pub cache_dir: RwLock<PathBuf>,
-    pub default_models_dir: PathBuf,
-    pub models_dir: RwLock<PathBuf>,
-    pub face_thumbs_dir: PathBuf,
+    pub default_storage_dir: PathBuf,
+    pub storage_dir: RwLock<PathBuf>,
+    pub legacy_cache_dir: RwLock<Option<PathBuf>>,
+    pub legacy_models_dir: RwLock<Option<PathBuf>>,
     pub locales_dir: PathBuf,
     pub db: Mutex<Connection>,
     pub thumb_gate: Arc<ThumbPriorityGate>,
@@ -176,6 +176,7 @@ pub struct AppState {
     pub cache_bytes_written_since_prune: Arc<AtomicU64>,
     pub cache_files_written_since_prune: Arc<AtomicU64>,
     pub cache_prune_running: Arc<AtomicBool>,
+    pub storage_migration_running: Arc<AtomicBool>,
     pub shutdown_requested: Arc<AtomicBool>,
     pub read_pool: Arc<Mutex<Vec<Connection>>>,
     // Phase 3A AI state
@@ -204,55 +205,66 @@ impl AppState {
         let base_dir = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("Bicasa");
+        Self::initialize_in_dir(base_dir, true)
+    }
+
+    pub fn initialize_in_dir(base_dir: PathBuf, seed_default_root: bool) -> Result<Self, String> {
         std::fs::create_dir_all(&base_dir)
             .map_err(|e| format!("Failed to create app data dir {}: {}", base_dir.display(), e))?;
 
         let db_path = base_dir.join("bicasa.db");
-        let default_cache_dir = base_dir.join("cache");
-        let default_models_dir = base_dir.join("models");
-        let face_thumbs_dir = base_dir.join("face_thumbs");
+        let default_storage_dir = base_dir.clone();
         let locales_dir = base_dir.join("locales");
-        ensure_cache_subdirs(&default_cache_dir)?;
-        ensure_models_dir(&default_models_dir)?;
-        std::fs::create_dir_all(&face_thumbs_dir).map_err(|e| {
-            format!(
-                "Failed to create face thumbs dir {}: {}",
-                face_thumbs_dir.display(),
-                e
-            )
-        })?;
+        ensure_storage_dir(&default_storage_dir)?;
         let _ = std::fs::create_dir_all(&locales_dir);
 
         let conn = db::open_connection(&db_path)?;
         db::schema::run_migrations(&conn)?;
-        db::queries::seed_default_root_if_empty(&conn)?;
+        if seed_default_root {
+            db::queries::seed_default_root_if_empty(&conn)?;
+        }
 
-        let configured_cache = db::queries::get_setting(&conn, "cache_dir")
+        let configured_storage = db::queries::get_setting(&conn, "storage_dir")
             .ok()
             .flatten()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_cache_dir.clone());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
-        let active_cache_dir = if ensure_cache_subdirs(&configured_cache).is_ok() {
-            configured_cache
-        } else {
-            let _ = ensure_cache_subdirs(&default_cache_dir);
-            default_cache_dir.clone()
-        };
+        let (active_storage_dir, legacy_cache_dir, legacy_models_dir) = match configured_storage {
+            Some(configured) if ensure_storage_dir(&configured).is_ok() => (configured, None, None),
+            _ => {
+                let _ = ensure_storage_dir(&default_storage_dir);
+                let default_cache_norm = crate::media::thumbs::normalize_path_for_compare(
+                    &default_storage_dir.join("cache"),
+                );
+                let legacy_cache = db::queries::get_setting(&conn, "cache_dir")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| {
+                        crate::media::thumbs::normalize_path_for_compare(p) != default_cache_norm
+                            && ensure_cache_subdirs(p).is_ok()
+                    });
 
-        let configured_models = db::queries::get_setting(&conn, "ai_models_dir")
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_models_dir.clone());
+                let default_models_norm = crate::media::thumbs::normalize_path_for_compare(
+                    &default_storage_dir.join("models"),
+                );
+                let legacy_models = db::queries::get_setting(&conn, "ai_models_dir")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| {
+                        crate::media::thumbs::normalize_path_for_compare(p) != default_models_norm
+                            && ensure_models_dir(p).is_ok()
+                    });
 
-        let active_models_dir = if ensure_models_dir(&configured_models).is_ok() {
-            configured_models
-        } else {
-            let _ = ensure_models_dir(&default_models_dir);
-            default_models_dir.clone()
+                (default_storage_dir.clone(), legacy_cache, legacy_models)
+            }
         };
 
         let gentle_enabled = db::queries::get_setting(&conn, "gentle_bg_index")
@@ -297,11 +309,10 @@ impl AppState {
 
         Ok(Self {
             db_path,
-            default_cache_dir,
-            cache_dir: RwLock::new(active_cache_dir),
-            default_models_dir,
-            models_dir: RwLock::new(active_models_dir),
-            face_thumbs_dir,
+            default_storage_dir,
+            storage_dir: RwLock::new(active_storage_dir),
+            legacy_cache_dir: RwLock::new(legacy_cache_dir),
+            legacy_models_dir: RwLock::new(legacy_models_dir),
             locales_dir,
             db: Mutex::new(conn),
             thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
@@ -318,6 +329,7 @@ impl AppState {
             cache_bytes_written_since_prune: Arc::new(AtomicU64::new(0)),
             cache_files_written_since_prune: Arc::new(AtomicU64::new(0)),
             cache_prune_running: Arc::new(AtomicBool::new(false)),
+            storage_migration_running: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             read_pool: Arc::new(Mutex::new(Vec::new())),
             ai_hardware_mode: RwLock::new(ai_hardware_mode),
@@ -346,24 +358,18 @@ impl AppState {
         std::fs::create_dir_all(base_dir)
             .map_err(|e| format!("Failed to create test dir {}: {}", base_dir.display(), e))?;
         let db_path = base_dir.join("test.db");
-        let default_cache_dir = base_dir.join("cache");
-        let default_models_dir = base_dir.join("models");
-        let face_thumbs_dir = base_dir.join("face_thumbs");
+        let default_storage_dir = base_dir.to_path_buf();
         let locales_dir = base_dir.join("locales");
-        ensure_cache_subdirs(&default_cache_dir)?;
-        ensure_models_dir(&default_models_dir)?;
-        std::fs::create_dir_all(&face_thumbs_dir)
-            .map_err(|e| format!("Failed to create test face_thumbs dir: {}", e))?;
+        ensure_storage_dir(&default_storage_dir)?;
         let _ = std::fs::create_dir_all(&locales_dir);
         let conn = db::open_connection(&db_path)?;
         db::schema::run_migrations(&conn)?;
         Ok(Self {
             db_path,
-            default_cache_dir: default_cache_dir.clone(),
-            cache_dir: RwLock::new(default_cache_dir),
-            default_models_dir: default_models_dir.clone(),
-            models_dir: RwLock::new(default_models_dir),
-            face_thumbs_dir,
+            default_storage_dir: default_storage_dir.clone(),
+            storage_dir: RwLock::new(default_storage_dir),
+            legacy_cache_dir: RwLock::new(None),
+            legacy_models_dir: RwLock::new(None),
             locales_dir,
             db: Mutex::new(conn),
             thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
@@ -380,6 +386,7 @@ impl AppState {
             cache_bytes_written_since_prune: Arc::new(AtomicU64::new(0)),
             cache_files_written_since_prune: Arc::new(AtomicU64::new(0)),
             cache_prune_running: Arc::new(AtomicBool::new(false)),
+            storage_migration_running: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             read_pool: Arc::new(Mutex::new(Vec::new())),
             ai_hardware_mode: RwLock::new("cpu".to_string()),
@@ -513,18 +520,51 @@ impl AppState {
         }
     }
 
-    pub fn current_cache_dir(&self) -> PathBuf {
-        self.cache_dir
+    pub fn current_storage_dir(&self) -> PathBuf {
+        self.storage_dir
             .read()
             .map(|p| p.clone())
-            .unwrap_or_else(|_| self.default_cache_dir.clone())
+            .unwrap_or_else(|_| self.default_storage_dir.clone())
+    }
+
+    pub fn current_cache_dir(&self) -> PathBuf {
+        if let Ok(guard) = self.legacy_cache_dir.read() {
+            if let Some(ref p) = *guard {
+                return p.clone();
+            }
+        }
+        self.current_storage_dir().join("cache")
+    }
+
+    pub fn current_face_thumbs_dir(&self) -> PathBuf {
+        self.current_storage_dir().join("face_thumbs")
     }
 
     pub fn current_models_dir(&self) -> PathBuf {
-        self.models_dir
+        if let Ok(guard) = self.legacy_models_dir.read() {
+            if let Some(ref p) = *guard {
+                return p.clone();
+            }
+        }
+        self.current_storage_dir().join("models")
+    }
+
+    pub fn current_semantic_dir(&self) -> PathBuf {
+        self.current_storage_dir().join("semantic")
+    }
+
+    pub fn has_legacy_split_paths(&self) -> bool {
+        let has_cache = self
+            .legacy_cache_dir
             .read()
-            .map(|p| p.clone())
-            .unwrap_or_else(|_| self.default_models_dir.clone())
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let has_models = self
+            .legacy_models_dir
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        has_cache || has_models
     }
 
     pub fn open_read_conn(&self) -> Result<PooledReadConn, String> {
@@ -560,6 +600,22 @@ pub fn ensure_models_dir(dir: &Path) -> Result<(), String> {
     if !marker.is_file() {
         std::fs::write(&marker, b"bicasa-models-v1\n")
             .map_err(|e| format!("無法寫入模型目錄標記檔 {}: {}", marker.display(), e))?;
+    }
+    Ok(())
+}
+
+pub fn ensure_storage_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("無法建立快取與 AI 資料目錄 {}: {}", dir.display(), e))?;
+    ensure_cache_subdirs(&dir.join("cache"))?;
+    let face_thumbs_dir = dir.join("face_thumbs");
+    std::fs::create_dir_all(&face_thumbs_dir)
+        .map_err(|e| format!("無法建立人臉頭像目錄 {}: {}", face_thumbs_dir.display(), e))?;
+    ensure_models_dir(&dir.join("models"))?;
+    let marker = dir.join(STORAGE_MARKER_FILE);
+    if !marker.is_file() {
+        std::fs::write(&marker, b"bicasa-storage-v1\n")
+            .map_err(|e| format!("無法寫入儲存目錄標記檔 {}: {}", marker.display(), e))?;
     }
     Ok(())
 }

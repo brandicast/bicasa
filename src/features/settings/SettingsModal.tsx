@@ -50,7 +50,12 @@ import { Slider } from '@/components/ui/slider'
 import { Button } from '@/components/ui/button'
 import { cn, formatFileSize } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
-import type { AiModelProfile, PluginCategory, SettingsTab } from '@/types/bicasa'
+import type {
+  AiModelProfile,
+  PluginCategory,
+  SettingsTab,
+  StorageMigrationProgress,
+} from '@/types/bicasa'
 
 function stageLabel(stage: string, translate: TranslateFn): string {
   switch (stage) {
@@ -96,15 +101,13 @@ export function SettingsModal() {
   const setGentleBgIndex = useBicasaStore((s) => s.setGentleBgIndex)
 
   const cacheDir = useBicasaStore((s) => s.cacheDir)
-  const defaultCacheDir = useBicasaStore((s) => s.defaultCacheDir)
   const isCustomCacheDir = useBicasaStore((s) => s.isCustomCacheDir)
   const cacheFileCount = useBicasaStore((s) => s.cacheFileCount)
   const cacheTotalBytes = useBicasaStore((s) => s.cacheTotalBytes)
   const cacheLimitGb = useBicasaStore((s) => s.cacheLimitGb)
   const setCacheLimitGb = useBicasaStore((s) => s.setCacheLimitGb)
   const commitCacheLimitGb = useBicasaStore((s) => s.commitCacheLimitGb)
-  const setCacheDirPath = useBicasaStore((s) => s.setCacheDirPath)
-  const setAiModelsDirPath = useBicasaStore((s) => s.setAiModelsDirPath)
+  const setStorageDirPath = useBicasaStore((s) => s.setStorageDirPath)
   const clearCacheNow = useBicasaStore((s) => s.clearCacheNow)
   const storageOverview = useBicasaStore((s) => s.storageOverview)
 
@@ -184,12 +187,12 @@ export function SettingsModal() {
   })()
 
   const [newRootPath, setNewRootPath] = useState('')
-  const [cachePathDraft, setCachePathDraft] = useState(cacheDir)
-  const [pendingCacheTarget, setPendingCacheTarget] = useState<{ path: string | null; label: string } | null>(null)
-  const [isMigratingCache, setIsMigratingCache] = useState(false)
-  const [modelsPathDraft, setModelsPathDraft] = useState(storageOverview?.aiModels.dir ?? '')
-  const [pendingModelsTarget, setPendingModelsTarget] = useState<{ path: string | null; label: string } | null>(null)
-  const [isMigratingModels, setIsMigratingModels] = useState(false)
+  const [storagePathDraft, setStoragePathDraft] = useState(
+    storageOverview?.storageDir ?? '%LOCALAPPDATA%\\Bicasa',
+  )
+  const [pendingStorageTarget, setPendingStorageTarget] = useState<{ path: string | null; label: string } | null>(null)
+  const [isMigratingStorage, setIsMigratingStorage] = useState(false)
+  const [migrationProgress, setMigrationProgress] = useState<StorageMigrationProgress | null>(null)
   const [cpuThreadsDraft, setCpuThreadsDraft] = useState(cpuThreadLimit)
 
   // AI confirmation dialogs
@@ -203,57 +206,72 @@ export function SettingsModal() {
   const [confirmClearAllFaces, setConfirmClearAllFaces] = useState(false)
 
   useEffect(() => {
-    setCachePathDraft(cacheDir)
-  }, [cacheDir, open])
-
-  useEffect(() => {
-    if (storageOverview?.aiModels.dir) {
-      setModelsPathDraft(storageOverview.aiModels.dir)
-    }
-  }, [storageOverview?.aiModels.dir, open])
+    setStoragePathDraft(storageOverview?.storageDir ?? '%LOCALAPPDATA%\\Bicasa')
+  }, [storageOverview?.storageDir, open])
 
   useEffect(() => {
     setCpuThreadsDraft(cpuThreadLimit)
   }, [cpuThreadLimit, open])
 
-  const requestCacheDirChange = (targetPath: string | null, label: string) => {
-    if (backendMode === 'tauri' && cacheFileCount > 0) {
-      setPendingCacheTarget({ path: targetPath, label })
+  useEffect(() => {
+    if (backendMode !== 'tauri' || !pendingStorageTarget) {
+      setMigrationProgress(null)
       return
     }
-    void setCacheDirPath(targetPath, false)
-  }
-
-  const confirmCacheDirChange = async (migrateExisting: boolean) => {
-    if (!pendingCacheTarget || isMigratingCache) return
-    setIsMigratingCache(true)
-    try {
-      await setCacheDirPath(pendingCacheTarget.path, migrateExisting)
-      setPendingCacheTarget(null)
-    } finally {
-      setIsMigratingCache(false)
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void backend
+      .onStorageMigrationProgress((payload) => {
+        if (!disposed) {
+          setMigrationProgress(payload)
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn()
+        } else {
+          unlisten = fn
+        }
+      })
+      .catch(() => {})
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+      setMigrationProgress(null)
     }
-  }
+  }, [backendMode, pendingStorageTarget])
 
+  const currentStorageDir = storageOverview?.storageDir ?? '%LOCALAPPDATA%\\Bicasa'
+  const defaultStorageDir = storageOverview?.defaultStorageDir ?? '%LOCALAPPDATA%\\Bicasa'
+  const isCustomStorageDir = storageOverview?.isCustomStorageDir ?? isCustomCacheDir
+  const hasLegacySplitPaths = storageOverview?.hasLegacySplitPaths ?? false
+  const faceThumbFileCount = storageOverview?.faceThumbs.fileCount ?? 0
   const installedModelCount = storageOverview?.aiModels.profiles.filter((p) => p.installed).length ?? 0
   const modelsTotalBytes = storageOverview?.aiModels.totalBytes ?? 0
+  const managedTotalBytes =
+    storageOverview?.managedTotalBytes ??
+    cacheTotalBytes + (storageOverview?.faceThumbs.totalBytes ?? 0) + modelsTotalBytes
+  const hasExistingManagedData =
+    cacheFileCount > 0 || faceThumbFileCount > 0 || installedModelCount > 0
 
-  const requestModelsDirChange = (targetPath: string | null, label: string) => {
-    if (backendMode === 'tauri' && installedModelCount > 0) {
-      setPendingModelsTarget({ path: targetPath, label })
+  const requestStorageDirChange = (targetPath: string | null, label: string) => {
+    if (backendMode === 'tauri' && hasExistingManagedData) {
+      setPendingStorageTarget({ path: targetPath, label })
       return
     }
-    void setAiModelsDirPath(targetPath, false)
+    void setStorageDirPath(targetPath, false)
   }
 
-  const confirmModelsDirChange = async (migrateExisting: boolean) => {
-    if (!pendingModelsTarget || isMigratingModels) return
-    setIsMigratingModels(true)
+  const confirmStorageDirChange = async (migrateExisting: boolean) => {
+    if (!pendingStorageTarget || isMigratingStorage) return
+    setMigrationProgress(null)
+    setIsMigratingStorage(true)
     try {
-      const ok = await setAiModelsDirPath(pendingModelsTarget.path, migrateExisting)
-      if (ok) setPendingModelsTarget(null)
+      const ok = await setStorageDirPath(pendingStorageTarget.path, migrateExisting)
+      if (ok) setPendingStorageTarget(null)
     } finally {
-      setIsMigratingModels(false)
+      setIsMigratingStorage(false)
+      setMigrationProgress(null)
     }
   }
 
@@ -277,6 +295,8 @@ export function SettingsModal() {
         modelDownload.stage === 'extracting' ||
         modelDownload.stage === 'verifying'),
   )
+  const isStorageChangeBusy =
+    isMigratingStorage || isAnyModelDownloading || Boolean(faceScanProgress?.running)
   const activeModel = aiModels.find((m) => m.active) ?? null
   const activeFolder = activeView === 'folder' ? folders[activeFolderId] ?? null : null
   const resolvedProvider = backendMode === 'tauri'
@@ -455,63 +475,71 @@ export function SettingsModal() {
             </TabsContent>
 
             {/* Tab 2: Storage & Cache Overview */}
-            <TabsContent value="storage" className="space-y-5">
-              {/* 1. Thumbnails & Previews Cache */}
-              <section className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
+            <TabsContent value="storage" className="space-y-4">
+              {/* Top Unified Card: Cache & AI Data Directory */}
+              <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <HardDrive className="h-4 w-4 text-[var(--accent-text)]" />
                       <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                        {t('settings.thumbCacheTitle')}
+                        {t('settings.storageDirTitle')}
                       </h3>
                       <span
                         className={cn(
                           'rounded px-1.5 py-0.5 text-[10px] font-medium',
-                          isCustomCacheDir
+                          isCustomStorageDir
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                             : 'bg-[var(--bg-chip)] text-[var(--text-muted)]',
                         )}
                       >
-                        {isCustomCacheDir ? t('common.customPath') : t('common.defaultPath')}
+                        {isCustomStorageDir ? t('common.customPath') : t('common.defaultPath')}
                       </span>
                     </div>
-                    <p className="mt-0.5 tabular-nums text-[11px] text-[var(--text-muted)]">
-                      {backendMode === 'tauri'
-                        ? t('settings.thumbCacheStats', {
-                            count: cacheFileCount,
-                            size: formatFileSize(cacheTotalBytes),
-                          })
-                        : t('settings.thumbCacheDefaultHint')}
+                    <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      {t('settings.storageDirDesc')}
                     </p>
                   </div>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={() => void clearCacheNow()}
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    {t('settings.clearCache')}
-                  </Button>
+                  <div className="text-right tabular-nums shrink-0">
+                    <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      {formatFileSize(managedTotalBytes)}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {t('settings.storageManagedTotal')}
+                    </div>
+                  </div>
                 </div>
 
-                <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5">
+                {hasLegacySplitPaths && (
+                  <div className="flex items-start gap-2 rounded-[8px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[11px] leading-relaxed text-[var(--warning-text)]">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{t('settings.storageLegacySplitNotice')}</span>
+                  </div>
+                )}
+
+                <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3 space-y-2">
                   <div className="flex gap-2">
                     <input
-                      id="bicasa-cache-dir-input"
-                      name="cacheDir"
-                      value={cachePathDraft}
-                      onChange={(e) => setCachePathDraft(e.target.value)}
-                      placeholder={t('settings.cacheDirPlaceholder')}
-                      className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      id="bicasa-storage-dir-input"
+                      name="storageDir"
+                      disabled={isStorageChangeBusy}
+                      value={storagePathDraft}
+                      onChange={(e) => setStoragePathDraft(e.target.value)}
+                      placeholder={t('settings.storageDirPlaceholder')}
+                      className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                     {backendMode === 'tauri' && (
                       <Button
                         type="button"
                         variant="default"
                         size="md"
+                        disabled={isStorageChangeBusy}
                         onClick={async () => {
-                          const picked = await pickDirectoryDialog(t('settings.pickCacheDirTitle'), cacheDir)
-                          if (picked) setCachePathDraft(picked)
+                          const picked = await pickDirectoryDialog(
+                            t('settings.pickStorageDirTitle'),
+                            currentStorageDir,
+                          )
+                          if (picked) setStoragePathDraft(picked)
                         }}
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
@@ -522,21 +550,29 @@ export function SettingsModal() {
                       type="button"
                       variant="primary"
                       size="md"
-                      disabled={isMigratingCache || !cachePathDraft.trim() || cachePathDraft.trim() === cacheDir}
-                      onClick={() => requestCacheDirChange(cachePathDraft.trim(), cachePathDraft.trim())}
+                      disabled={
+                        isStorageChangeBusy ||
+                        !storagePathDraft.trim() ||
+                        (storagePathDraft.trim() === currentStorageDir && !hasLegacySplitPaths)
+                      }
+                      onClick={() =>
+                        requestStorageDirChange(storagePathDraft.trim(), storagePathDraft.trim())
+                      }
                     >
                       {t('common.apply')}
                     </Button>
                   </div>
 
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                    <span className="truncate">{t('settings.defaultLocation', { path: defaultCacheDir })}</span>
-                    {isCustomCacheDir && (
+                    <span className="truncate">
+                      {t('settings.defaultLocation', { path: defaultStorageDir })}
+                    </span>
+                    {(isCustomStorageDir || hasLegacySplitPaths) && (
                       <button
                         type="button"
-                        disabled={isMigratingCache}
-                        onClick={() => requestCacheDirChange(null, defaultCacheDir)}
-                        className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer"
+                        disabled={isStorageChangeBusy}
+                        onClick={() => requestStorageDirChange(null, defaultStorageDir)}
+                        className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <RotateCcw className="h-3 w-3" />
                         {t('common.resetToDefault')}
@@ -544,8 +580,43 @@ export function SettingsModal() {
                     )}
                   </div>
                 </div>
+              </section>
 
-                <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-2.5">
+              {/* 1. Thumbnails & Previews Cache (Read-only subpath + limit slider + clear) */}
+              <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {t('settings.thumbCacheTitle')}
+                    </h3>
+                    <p
+                      className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]"
+                      title={storageOverview?.thumbCache.cacheDir ?? cacheDir}
+                    >
+                      {storageOverview?.thumbCache.cacheDir ?? cacheDir}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3">
+                    <div className="text-right tabular-nums">
+                      <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                        {formatFileSize(cacheTotalBytes)}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        {t('settings.thumbCacheFileCount', { count: cacheFileCount })}
+                      </div>
+                    </div>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      onClick={() => void clearCacheNow()}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      {t('settings.clearCache')}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3 space-y-2">
                   <div className="flex items-center justify-between text-[12px]">
                     <span className="text-[var(--text-secondary)]">{t('settings.cacheLimitLabel')}</span>
                     <span className="tabular-nums font-medium text-[var(--text-primary)]">
@@ -563,12 +634,10 @@ export function SettingsModal() {
                 </div>
               </section>
 
-              <div className="h-px bg-[var(--border-subtle)]" />
-
               {/* 2. Independent Face Thumbnails & Scan Data */}
               <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div>
+                  <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <ScanFace className="h-4 w-4 text-[var(--accent-text)]" />
                       <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -578,7 +647,10 @@ export function SettingsModal() {
                         {t('settings.faceDataBadge')}
                       </span>
                     </div>
-                    <p className="mt-1 truncate text-[11px] text-[var(--text-muted)]">
+                    <p
+                      className="mt-1 truncate text-[11px] text-[var(--text-muted)]"
+                      title={storageOverview?.faceThumbs.dir ?? '%LOCALAPPDATA%\\Bicasa\\face_thumbs'}
+                    >
                       {storageOverview?.faceThumbs.dir ?? '%LOCALAPPDATA%\\Bicasa\\face_thumbs'}
                     </p>
                   </div>
@@ -587,7 +659,7 @@ export function SettingsModal() {
                       {formatFileSize(storageOverview?.faceThumbs.totalBytes ?? 0)}
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      {t('settings.faceThumbFiles', { count: storageOverview?.faceThumbs.fileCount ?? 0 })}
+                      {t('settings.faceThumbFiles', { count: faceThumbFileCount })}
                     </div>
                   </div>
                 </div>
@@ -642,7 +714,7 @@ export function SettingsModal() {
                 )}
               </section>
 
-              {/* 3. AI Models Storage */}
+              {/* 3. AI Models Cache (Read-only subpath + installed models list) */}
               <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -651,24 +723,17 @@ export function SettingsModal() {
                       <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
                         {t('settings.aiModelsStorageTitle')}
                       </h3>
-                      <span
-                        className={cn(
-                          'rounded px-1.5 py-0.5 text-[10px] font-medium',
-                          storageOverview?.aiModels.isCustom
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                            : 'bg-[var(--bg-chip)] text-[var(--text-muted)]',
-                        )}
-                      >
-                        {storageOverview?.aiModels.isCustom ? t('common.customPath') : t('common.defaultPath')}
-                      </span>
                       {storageOverview?.aiModels.activeProfile && (
                         <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
                           {t('common.active')}: {storageOverview.aiModels.activeProfile}
                         </span>
                       )}
                     </div>
-                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                      {t('settings.aiModelsLocalOnly')}
+                    <p
+                      className="mt-1 truncate text-[11px] text-[var(--text-muted)]"
+                      title={storageOverview?.aiModels.dir ?? '%LOCALAPPDATA%\\Bicasa\\models'}
+                    >
+                      {storageOverview?.aiModels.dir ?? '%LOCALAPPDATA%\\Bicasa\\models'}
                     </p>
                   </div>
                   <div className="text-right tabular-nums shrink-0">
@@ -678,76 +743,6 @@ export function SettingsModal() {
                     <div className="text-[11px] text-[var(--text-muted)]">
                       {t('settings.aiModelsInstalledCount', { count: installedModelCount })}
                     </div>
-                  </div>
-                </div>
-
-                <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3 space-y-2">
-                  <div className="flex gap-2">
-                    <input
-                      id="bicasa-models-dir-input"
-                      name="aiModelsDir"
-                      value={modelsPathDraft}
-                      onChange={(e) => setModelsPathDraft(e.target.value)}
-                      placeholder={t('settings.modelsDirPlaceholder')}
-                      className="h-8 min-w-0 flex-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                    />
-                    {backendMode === 'tauri' && (
-                      <Button
-                        type="button"
-                        variant="default"
-                        size="md"
-                        disabled={isMigratingModels || isAnyModelDownloading}
-                        onClick={async () => {
-                          const picked = await pickDirectoryDialog(
-                            t('settings.pickModelsDirTitle'),
-                            storageOverview?.aiModels.dir,
-                          )
-                          if (picked) setModelsPathDraft(picked)
-                        }}
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        {t('common.browse')}
-                      </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="primary"
-                      size="md"
-                      disabled={
-                        isMigratingModels ||
-                        isAnyModelDownloading ||
-                        !modelsPathDraft.trim() ||
-                        modelsPathDraft.trim() === (storageOverview?.aiModels.dir ?? '')
-                      }
-                      onClick={() =>
-                        requestModelsDirChange(modelsPathDraft.trim(), modelsPathDraft.trim())
-                      }
-                    >
-                      {t('common.apply')}
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                    <span className="truncate">
-                      {t('settings.defaultLocation', {
-                        path: storageOverview?.aiModels.defaultDir ?? '%LOCALAPPDATA%\\Bicasa\\models',
-                      })}
-                    </span>
-                    {storageOverview?.aiModels.isCustom && (
-                      <button
-                        type="button"
-                        disabled={isMigratingModels || isAnyModelDownloading}
-                        onClick={() =>
-                          requestModelsDirChange(
-                            null,
-                            storageOverview.aiModels.defaultDir,
-                          )
-                        }
-                        className="inline-flex shrink-0 items-center gap-1 text-[var(--accent-text)] hover:underline cursor-pointer"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        {t('common.resetToDefault')}
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -788,7 +783,7 @@ export function SettingsModal() {
               </section>
 
               {/* 4. Main Database (Read-only) */}
-              <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 flex items-center justify-between gap-3">
+              <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <Database className="h-4 w-4 text-[var(--text-muted)]" />
@@ -799,11 +794,17 @@ export function SettingsModal() {
                       {t('common.readOnly')}
                     </span>
                   </div>
-                  <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
+                  <p
+                    className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]"
+                    title={storageOverview?.database.path ?? '%LOCALAPPDATA%\\Bicasa\\bicasa.db'}
+                  >
                     {storageOverview?.database.path ?? '%LOCALAPPDATA%\\Bicasa\\bicasa.db'}
                   </p>
+                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                    {t('settings.databaseDesc')}
+                  </p>
                 </div>
-                <div className="tabular-nums text-[13px] font-semibold text-[var(--text-primary)] shrink-0">
+                <div className="shrink-0 tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
                   {formatFileSize(storageOverview?.database.totalBytes ?? 0)}
                 </div>
               </section>
@@ -1836,103 +1837,130 @@ export function SettingsModal() {
         </Tabs>
       </DialogContent>
 
-      {/* AI Models Directory Migration Confirmation Modal */}
+      {/* Unified Storage Directory Migration Confirmation Modal */}
       <Dialog
-        open={Boolean(pendingModelsTarget)}
+        open={Boolean(pendingStorageTarget)}
         onOpenChange={(o) => {
-          if (!o && !isMigratingModels) setPendingModelsTarget(null)
+          if (!o && !isMigratingStorage) setPendingStorageTarget(null)
         }}
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>{t('settings.migrateModelsTitle')}</DialogTitle>
+            <DialogTitle>{t('settings.migrateStorageTitle')}</DialogTitle>
             <DialogDescription>
-              {t('settings.migrateModelsDesc', { path: pendingModelsTarget?.label ?? '' })}
+              {t('settings.migrateStorageDesc', { path: pendingStorageTarget?.label ?? '' })}
             </DialogDescription>
           </DialogHeader>
           <div className="px-5 pb-5 space-y-4">
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              {t('settings.migrateModelsBody', {
-                count: installedModelCount,
-                size: formatFileSize(modelsTotalBytes),
+              {t('settings.migrateStorageBody', {
+                size: formatFileSize(managedTotalBytes),
               })}
             </p>
+            <ul className="space-y-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[11px] tabular-nums text-[var(--text-secondary)]">
+              <li className="flex justify-between gap-3">
+                <span>{t('settings.thumbCacheTitle')}</span>
+                <span className="text-[var(--text-muted)]">
+                  {t('settings.migrateStorageThumbsItem', {
+                    count: cacheFileCount,
+                    size: formatFileSize(cacheTotalBytes),
+                  })}
+                </span>
+              </li>
+              <li className="flex justify-between gap-3">
+                <span>{t('settings.faceDataTitle')}</span>
+                <span className="text-[var(--text-muted)]">
+                  {t('settings.migrateStorageFacesItem', {
+                    count: faceThumbFileCount,
+                    size: formatFileSize(storageOverview?.faceThumbs.totalBytes ?? 0),
+                  })}
+                </span>
+              </li>
+              <li className="flex justify-between gap-3">
+                <span>{t('settings.aiModelsStorageTitle')}</span>
+                <span className="text-[var(--text-muted)]">
+                  {t('settings.migrateStorageModelsItem', {
+                    count: installedModelCount,
+                    size: formatFileSize(modelsTotalBytes),
+                  })}
+                </span>
+              </li>
+            </ul>
+            {isMigratingStorage && (() => {
+              const stage = migrationProgress?.stage ?? 'scanning'
+              const stageText =
+                stage === 'scanning'
+                  ? t('settings.migrationStageScanning')
+                  : stage === 'migrating'
+                    ? t('settings.migrationStageMigrating')
+                    : stage === 'committing'
+                      ? t('settings.migrationStageCommitting')
+                      : stage === 'cleaning'
+                        ? t('settings.migrationStageCleaning')
+                        : t('settings.migrationStageDone')
+              const totalFiles = migrationProgress?.totalFiles ?? 0
+              const processedFiles = migrationProgress?.processedFiles ?? 0
+              const totalBytes = migrationProgress?.totalBytes ?? 0
+              const processedBytes = migrationProgress?.processedBytes ?? 0
+              const pct =
+                stage === 'done' || stage === 'committing' || stage === 'cleaning'
+                  ? 100
+                  : totalBytes > 0
+                    ? Math.min(100, Math.round((processedBytes / totalBytes) * 100))
+                    : totalFiles > 0
+                      ? Math.min(100, Math.round((processedFiles / totalFiles) * 100))
+                      : 0
+              return (
+                <div className="space-y-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-medium text-[var(--text-primary)]">{stageText}</span>
+                    <span className="tabular-nums text-[var(--text-muted)]">{pct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
+                    <div
+                      className={cn(
+                        'h-full rounded-full bg-[var(--accent)] transition-all duration-150',
+                        stage === 'scanning' && 'animate-pulse',
+                      )}
+                      style={{ width: `${Math.max(stage === 'scanning' ? 12 : 4, pct)}%` }}
+                    />
+                  </div>
+                  {totalFiles > 0 && (
+                    <div className="tabular-nums text-[11px] text-[var(--text-secondary)]">
+                      {t('settings.migrationProgressDetail', {
+                        done: processedFiles,
+                        total: totalFiles,
+                        doneSize: formatFileSize(processedBytes),
+                        totalSize: formatFileSize(totalBytes),
+                      })}
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
             <div className="flex flex-col gap-2">
               <Button
                 variant="primary"
-                disabled={isMigratingModels}
-                onClick={() => void confirmModelsDirChange(true)}
+                disabled={isMigratingStorage}
+                onClick={() => void confirmStorageDirChange(true)}
                 className="w-full"
               >
-                {isMigratingModels
-                  ? t('settings.migratingModels')
-                  : t('settings.migrateModelsButton', { size: formatFileSize(modelsTotalBytes) })}
+                {isMigratingStorage
+                  ? t('settings.migratingStorage')
+                  : t('settings.migrateStorageButton', { size: formatFileSize(managedTotalBytes) })}
               </Button>
               <Button
                 variant="default"
-                disabled={isMigratingModels}
-                onClick={() => void confirmModelsDirChange(false)}
+                disabled={isMigratingStorage}
+                onClick={() => void confirmStorageDirChange(false)}
                 className="w-full"
               >
-                {t('settings.switchPathOnly')}
+                {t('settings.switchStoragePathOnly')}
               </Button>
               <Button
                 variant="ghost"
-                disabled={isMigratingModels}
-                onClick={() => setPendingModelsTarget(null)}
-                className="w-full"
-              >
-                {t('common.cancel')}
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Cache Directory Migration Confirmation Modal */}
-      <Dialog
-        open={Boolean(pendingCacheTarget)}
-        onOpenChange={(o) => {
-          if (!o && !isMigratingCache) setPendingCacheTarget(null)
-        }}
-      >
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('settings.migrateCacheTitle')}</DialogTitle>
-            <DialogDescription>
-              {t('settings.migrateModelsDesc', { path: pendingCacheTarget?.label ?? '' })}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="px-5 pb-5 space-y-4">
-            <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              {t('settings.migrateCacheBody', {
-                count: cacheFileCount,
-                size: formatFileSize(cacheTotalBytes),
-              })}
-            </p>
-            <div className="flex flex-col gap-2">
-              <Button
-                variant="primary"
-                disabled={isMigratingCache}
-                onClick={() => void confirmCacheDirChange(true)}
-                className="w-full"
-              >
-                {isMigratingCache
-                  ? t('settings.migratingCache')
-                  : t('settings.migrateCacheButton', { size: formatFileSize(cacheTotalBytes) })}
-              </Button>
-              <Button
-                variant="default"
-                disabled={isMigratingCache}
-                onClick={() => void confirmCacheDirChange(false)}
-                className="w-full"
-              >
-                {t('settings.switchPathOnly')}
-              </Button>
-              <Button
-                variant="ghost"
-                disabled={isMigratingCache}
-                onClick={() => setPendingCacheTarget(null)}
+                disabled={isMigratingStorage}
+                onClick={() => setPendingStorageTarget(null)}
                 className="w-full"
               >
                 {t('common.cancel')}

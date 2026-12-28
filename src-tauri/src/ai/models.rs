@@ -14,7 +14,7 @@ use zip::ZipArchive;
 
 use crate::db::queries;
 use crate::media::thumbs;
-use crate::state::{ensure_models_dir, AppState, MODELS_MARKER_FILE};
+use crate::state::{ensure_models_dir, AppState};
 
 pub const MODEL_DOWNLOAD_EVENT: &str = "bicasa://ai-model-download";
 pub const MAX_MODEL_FILE_BYTES: u64 = 300 * 1024 * 1024; // 300 MB per extracted ONNX file
@@ -518,6 +518,9 @@ pub async fn download_model_profile(
     let profile = find_profile(&profile_id)
         .ok_or_else(|| format!("未知的模型組：{}", profile_id))?;
 
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        return Err("ERR_STORAGE_MIGRATION_RUNNING: 資料目錄搬移進行中，請稍候再下載模型".to_string());
+    }
     if state
         .model_download_running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -526,6 +529,9 @@ pub async fn download_model_profile(
         return Err("目前已有模型正在下載中，請等待完成或先取消".to_string());
     }
     let _flag_guard = DownloadFlagGuard(state.model_download_running.clone());
+    if state.storage_migration_running.load(Ordering::SeqCst) {
+        return Err("ERR_STORAGE_MIGRATION_RUNNING: 資料目錄搬移進行中，請稍候再下載模型".to_string());
+    }
     state.model_download_cancel.store(false, Ordering::SeqCst);
 
     let models_dir = state.current_models_dir();
@@ -879,7 +885,7 @@ pub fn remove_model_profile(
         state.set_active_model_profile_mem("");
     }
     if clear_face_data {
-        crate::ai::pipeline::clear_face_thumbs_dir(&state.face_thumbs_dir);
+        crate::ai::pipeline::clear_face_thumbs_dir(&state.current_face_thumbs_dir());
     }
     Ok(())
 }
@@ -916,7 +922,7 @@ pub fn switch_active_model_profile(
     state.set_active_model_profile_mem(profile.id);
 
     if needs_clear {
-        crate::ai::pipeline::clear_face_thumbs_dir(&state.face_thumbs_dir);
+        crate::ai::pipeline::clear_face_thumbs_dir(&state.current_face_thumbs_dir());
     }
     Ok(())
 }
@@ -955,224 +961,15 @@ pub fn is_network_or_unc_path(path: &Path) -> bool {
                 .chain(std::iter::once(0))
                 .collect();
             let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-            // DRIVE_NO_ROOT_DIR = 1, DRIVE_REMOTE = 4, DRIVE_CDROM = 5
-            if drive_type == 1 || drive_type == 4 || drive_type == 5 {
+            // Allow only DRIVE_REMOVABLE (2) and DRIVE_FIXED (3); block UNKNOWN (0),
+            // NO_ROOT_DIR (1), REMOTE (4), CDROM (5), and RAMDISK (6).
+            if drive_type != 2 && drive_type != 3 {
                 return true;
             }
         }
     }
 
     false
-}
-
-/// Validates a custom AI models directory BEFORE creating any directory or marker on disk.
-pub fn validate_custom_models_dir(
-    old_dir: &Path,
-    target: &Path,
-    forbidden_roots: &[String],
-) -> Result<(), String> {
-    if is_network_or_unc_path(target) {
-        return Err(
-            "AI 模型目錄不支援網路磁碟機或 UNC 路徑，請改選本機硬碟或 SSD 資料夾（例如 D:\\BicasaModels）"
-                .to_string(),
-        );
-    }
-
-    thumbs::validate_cache_dir_transition(old_dir, target)?;
-
-    let target_norm = thumbs::normalize_path_for_compare(target);
-
-    // Reject drive roots (e.g. C:\, D:\)
-    let has_normal_segment = target_norm
-        .components()
-        .any(|c| matches!(c, std::path::Component::Normal(_)));
-    if target_norm.parent().is_none() || !has_normal_segment {
-        return Err(
-            "AI 模型目錄不能設為磁碟根目錄，請選擇專屬子資料夾（例如 D:\\BicasaModels）".to_string(),
-        );
-    }
-
-    // Reject Windows system directories
-    if thumbs::is_windows_system_dir(&target_norm) {
-        return Err(
-            "AI 模型目錄不能設為 Windows 系統或程式目錄，請改選其他專屬子資料夾".to_string(),
-        );
-    }
-
-    // Reject overlap with library_roots, cache_dir, default_cache_dir, or face_thumbs_dir
-    for root in forbidden_roots {
-        let root_norm = thumbs::normalize_path_for_compare(Path::new(root));
-        if target_norm == root_norm
-            || target_norm.starts_with(&root_norm)
-            || root_norm.starts_with(&target_norm)
-        {
-            return Err(
-                "AI 模型目錄不能與圖庫根目錄、縮圖快取或人臉頭像目錄相同或互為上下層巢狀目錄"
-                    .to_string(),
-            );
-        }
-    }
-
-    // Reject existing non-empty directories that do not carry `.bicasa-models-dir`
-    if target.exists() {
-        if !target.is_dir() {
-            return Err("指定的 AI 模型路徑不是有效的資料夾".to_string());
-        }
-        let has_marker = target.join(MODELS_MARKER_FILE).is_file();
-        if !has_marker {
-            let is_non_empty = fs::read_dir(target)
-                .map_err(|e| format!("無法讀取目標模型資料夾：{}", e))?
-                .next()
-                .is_some();
-            if is_non_empty {
-                return Err(
-                    "目標資料夾不是空的且非 Bicasa 模型目錄。為避免誤動檔案，請改選空資料夾或新建專屬子資料夾（例如 D:\\BicasaModels）"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn move_file_with_verify(src: &Path, dst: &Path) -> Result<u64, String> {
-    if !src.is_file() {
-        return Ok(0);
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("無法建立目標模型子目錄 {}: {}", parent.display(), e))?;
-    }
-    let (src_size, src_sha) = compute_file_sha256(src)?;
-
-    if fs::rename(src, dst).is_ok() {
-        return Ok(src_size);
-    }
-
-    // Cross-volume fallback: atomic copy -> verify size & SHA-256 -> rename -> delete source
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dst.with_file_name(format!(".bicasa_mig_{}_{}.tmp", std::process::id(), nanos));
-    let copy_res = fs::copy(src, &tmp);
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("跨磁碟複製模型檔案失敗（來源已保留）：{}", e));
-    }
-    let verify_res = compute_file_sha256(&tmp);
-    match verify_res {
-        Ok((dst_size, dst_sha)) if dst_size == src_size && dst_sha == src_sha => {}
-        Ok(_) => {
-            let _ = fs::remove_file(&tmp);
-            return Err("跨磁碟複製模型檔案校驗不符（來源已保留）".to_string());
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("驗證搬移模型檔案失敗（來源已保留）：{}", e));
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("提交搬移模型檔案失敗（來源已保留）：{}", e));
-    }
-    let _ = fs::remove_file(src);
-    Ok(src_size)
-}
-
-/// Safely migrates installed model profiles from `from` to `to`.
-/// Preserves source files on any error.
-pub fn migrate_models_dir(from: &Path, to: &Path) -> Result<(u64, u64), String> {
-    thumbs::validate_cache_dir_transition(from, to)?;
-    if thumbs::normalize_path_for_compare(from) == thumbs::normalize_path_for_compare(to) {
-        return Ok((0, 0));
-    }
-
-    ensure_models_dir(to)?;
-    let mut moved_files = 0u64;
-    let mut moved_bytes = 0u64;
-
-    for spec in MODEL_PROFILES {
-        let src_dir = profile_dir(from, spec.id);
-        if !src_dir.is_dir() {
-            continue;
-        }
-        let dst_dir = profile_dir(to, spec.id);
-        for fname in [spec.det_filename, spec.rec_filename, "manifest.json"] {
-            let src_file = src_dir.join(fname);
-            if src_file.is_file() {
-                let dst_file = dst_dir.join(fname);
-                let bytes = move_file_with_verify(&src_file, &dst_file)?;
-                moved_files += 1;
-                moved_bytes = moved_bytes.saturating_add(bytes);
-            }
-        }
-        // Only removes old profile dir if completely empty
-        let _ = fs::remove_dir(&src_dir);
-    }
-
-    Ok((moved_files, moved_bytes))
-}
-
-pub fn set_models_dir(
-    state: &AppState,
-    path: Option<&str>,
-    migrate_existing: bool,
-) -> Result<(), String> {
-    if state.model_download_running.load(Ordering::SeqCst) {
-        return Err("模型下載進行中，請先取消或等待完成後再變更模型目錄".to_string());
-    }
-    if state.face_scan_running.load(Ordering::SeqCst) {
-        state.stop_and_wait_face_scan(Duration::from_millis(1500));
-        if state.face_scan_running.load(Ordering::SeqCst) {
-            return Err("人臉掃描尚未完全停止，請稍候再變更模型目錄".to_string());
-        }
-    }
-
-    let old_dir = state.current_models_dir();
-    let (target, persist_value) = match path.map(str::trim).filter(|s| !s.is_empty()) {
-        None => (state.default_models_dir.clone(), None),
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            let normalized = p.to_string_lossy().to_string();
-            (p, Some(normalized))
-        }
-    };
-
-    let mut forbidden_roots: Vec<String> = {
-        let conn = state.open_read_conn()?;
-        queries::list_library_roots(&conn)?
-            .into_iter()
-            .map(|r| r.path)
-            .collect()
-    };
-    forbidden_roots.push(state.current_cache_dir().to_string_lossy().to_string());
-    forbidden_roots.push(state.default_cache_dir.to_string_lossy().to_string());
-    forbidden_roots.push(state.face_thumbs_dir.to_string_lossy().to_string());
-
-    validate_custom_models_dir(&old_dir, &target, &forbidden_roots)?;
-    ensure_models_dir(&target)?;
-
-    if migrate_existing
-        && thumbs::normalize_path_for_compare(&old_dir)
-            != thumbs::normalize_path_for_compare(&target)
-    {
-        migrate_models_dir(&old_dir, &target)?;
-    }
-
-    {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        match persist_value {
-            None => queries::delete_setting(&conn, "ai_models_dir")?,
-            Some(ref normalized) => queries::set_setting(&conn, "ai_models_dir", normalized)?,
-        }
-    }
-
-    if let Ok(mut guard) = state.models_dir.write() {
-        *guard = target;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1259,7 +1056,7 @@ mod tests {
 
     fn seed_face_row(state: &AppState, model_profile: &str) -> PathBuf {
         let thumb_rel = "01/1.webp";
-        let thumb_abs = state.face_thumbs_dir.join("01").join("1.webp");
+        let thumb_abs = state.current_face_thumbs_dir().join("01").join("1.webp");
         fs::create_dir_all(thumb_abs.parent().unwrap()).unwrap();
         fs::write(&thumb_abs, b"webp-face").unwrap();
 
@@ -1402,94 +1199,6 @@ mod tests {
         assert!(!dest.join("det_500m.onnx").exists(), "partial det file must be cleaned up");
         assert!(!dest.join("w600k_mbf.onnx").exists(), "partial rec file must be cleaned up");
         assert!(!dest.join("manifest.json").exists());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn validate_custom_models_dir_rejects_roots_unc_system_overlaps_and_unmarked() {
-        let base = make_temp_base("models_validate");
-        let old_dir = base.join("models_old");
-        let cache_dir = base.join("cache");
-        let lib_root = base.join("photos");
-        let face_thumbs = base.join("face_thumbs");
-        ensure_models_dir(&old_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::create_dir_all(&lib_root).unwrap();
-        fs::create_dir_all(&face_thumbs).unwrap();
-
-        let forbidden = vec![
-            cache_dir.to_string_lossy().to_string(),
-            lib_root.to_string_lossy().to_string(),
-            face_thumbs.to_string_lossy().to_string(),
-        ];
-
-        assert!(validate_custom_models_dir(&old_dir, Path::new(r"\\nas\share\models"), &forbidden).is_err());
-        assert!(validate_custom_models_dir(&old_dir, Path::new("//server/share/models"), &forbidden).is_err());
-
-        #[cfg(target_os = "windows")]
-        {
-            assert!(validate_custom_models_dir(&old_dir, Path::new(r"C:\"), &forbidden).is_err());
-            assert!(validate_custom_models_dir(&old_dir, Path::new(r"D:\"), &forbidden).is_err());
-            assert!(validate_custom_models_dir(&old_dir, Path::new(r"C:\Windows\TempModels"), &forbidden).is_err());
-        }
-
-        assert!(validate_custom_models_dir(&old_dir, &old_dir.join("sub"), &forbidden).is_err());
-        assert!(validate_custom_models_dir(&old_dir, &cache_dir, &forbidden).is_err());
-        assert!(validate_custom_models_dir(&old_dir, &cache_dir.join("models"), &forbidden).is_err());
-        assert!(validate_custom_models_dir(&old_dir, &lib_root, &forbidden).is_err());
-        assert!(validate_custom_models_dir(&old_dir, &face_thumbs, &forbidden).is_err());
-
-        let unmarked = base.join("unmarked");
-        fs::create_dir_all(&unmarked).unwrap();
-        fs::write(unmarked.join("keep.txt"), b"hello").unwrap();
-        assert!(validate_custom_models_dir(&old_dir, &unmarked, &forbidden).is_err());
-
-        let empty = base.join("empty_ok");
-        fs::create_dir_all(&empty).unwrap();
-        assert!(validate_custom_models_dir(&old_dir, &empty, &forbidden).is_ok());
-
-        fs::write(unmarked.join(MODELS_MARKER_FILE), b"bicasa-models-v1\n").unwrap();
-        assert!(validate_custom_models_dir(&old_dir, &unmarked, &forbidden).is_ok());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn migrate_models_dir_and_set_models_dir_switches_and_moves_profiles() {
-        let base = make_temp_base("models_migrate");
-        let state = AppState::for_test(&base).unwrap();
-        let default_dir = state.default_models_dir.clone();
-        install_dummy_profile(&default_dir, "buffalo_sc");
-        state.set_active_model_profile_mem("buffalo_sc");
-
-        let custom_dir = base.join("custom_models");
-        let custom_str = custom_dir.to_string_lossy().to_string();
-
-        state.model_download_running.store(true, Ordering::SeqCst);
-        assert!(set_models_dir(&state, Some(&custom_str), true).is_err());
-        state.model_download_running.store(false, Ordering::SeqCst);
-
-        set_models_dir(&state, Some(&custom_str), true).unwrap();
-        assert_eq!(state.current_models_dir(), custom_dir);
-        assert!(custom_dir.join(MODELS_MARKER_FILE).is_file());
-        assert!(verify_installed_model(&custom_dir, "buffalo_sc").is_ok());
-        assert!(!profile_dir(&default_dir, "buffalo_sc").join("det_500m.onnx").exists());
-
-        let saved = {
-            let conn = state.db.lock().unwrap();
-            queries::get_setting(&conn, "ai_models_dir").unwrap()
-        };
-        assert_eq!(saved.as_deref(), Some(custom_str.as_str()));
-
-        set_models_dir(&state, None, true).unwrap();
-        assert_eq!(state.current_models_dir(), default_dir);
-        assert!(verify_installed_model(&default_dir, "buffalo_sc").is_ok());
-        let saved_after = {
-            let conn = state.db.lock().unwrap();
-            queries::get_setting(&conn, "ai_models_dir").unwrap()
-        };
-        assert!(saved_after.is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

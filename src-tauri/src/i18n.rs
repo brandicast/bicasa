@@ -384,45 +384,8 @@ pub fn export_locale_template_to_path(dest_path: &Path, content_json: &str) -> R
 pub fn open_locales_dir_in_explorer(locales_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(locales_dir)
         .map_err(|e| format!("ERR_LOCALE_IO: 無法建立語言包資料夾：{}", e))?;
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let op_w: Vec<u16> = OsStr::new("explore")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dir_w: Vec<u16> = locales_dir
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let ret = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op_w.as_ptr(),
-                dir_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (ret as usize) <= 32 {
-            return Err(format!(
-                "ERR_LOCALE_IO: 無法開啟語言包資料夾（錯誤碼 {}）",
-                ret as usize
-            ));
-        }
-        return Ok(());
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = locales_dir;
-        Ok(())
-    }
+    crate::storage::open_dir_in_explorer(locales_dir)
+        .map_err(|e| format!("ERR_LOCALE_IO: {}", e))
 }
 
 #[cfg(test)]
