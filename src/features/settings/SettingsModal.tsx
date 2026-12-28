@@ -1883,7 +1883,7 @@ export function SettingsModal() {
                     </h3>
                   </div>
                   <span className="rounded-full bg-[var(--bg-chip)] px-2.5 py-0.5 tabular-nums text-[11px] font-medium text-[var(--text-secondary)]">
-                    v{appVersion || '0.3.2'}
+                    v{appVersion || '0.3.3'}
                   </span>
                 </div>
 

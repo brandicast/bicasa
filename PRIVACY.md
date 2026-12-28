@@ -1,7 +1,7 @@
 # 隱私權政策 / Privacy Policy
 
 **生效日期 / Effective Date**：2026-12-28  
-**應用程式 / Application**：Bicasa（`v0.3.2`）  
+**應用程式 / Application**：Bicasa（`v0.3.3`）  
 **發行商 / Publisher**：brandicast  
 **官方頁面 / Homepage**：https://brandicast.github.io/bicasa
 

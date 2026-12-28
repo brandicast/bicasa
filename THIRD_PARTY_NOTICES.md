@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Bicasa (`v0.3.2`) incorporates or redistributes the following third-party software components, runtime libraries, and open-source crates. Each component remains the property of its respective copyright holder(s) and is licensed under the terms noted below.
+Bicasa (`v0.3.3`) incorporates or redistributes the following third-party software components, runtime libraries, and open-source crates. Each component remains the property of its respective copyright holder(s) and is licensed under the terms noted below.
 
 ---
 

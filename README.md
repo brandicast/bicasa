@@ -3,7 +3,7 @@
 > 極速、隱私優先的本機與 NAS 相片管理桌面應用程式  
 > Fast, privacy-first local and NAS photo manager for Windows
 
-- **目前版本 / Version**：`v0.3.2`
+- **目前版本 / Version**：`v0.3.3`
 - **授權 / License**：免費個人非商業使用（Freeware for Personal, Non-Commercial Use）— 詳見 [`LICENSE`](LICENSE)
 - **隱私權政策 / Privacy**：100% 本機離線、零遙測 — 詳見 [`PRIVACY.md`](PRIVACY.md)
 - **第三方授權 / Third-Party Notices**：[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
@@ -38,8 +38,8 @@ Bicasa 致敬經典 Picasa 的輕快直覺體驗，以 **Tauri v2 + Rust + React
 本版本（`.msi` / NSIS `setup.exe`）尚未購買商業程式碼簽章憑證（Code Signing Certificate），安裝時 Windows Defender SmartScreen 可能會顯示「Windows 已保護您的電腦 / 未知的發行者」提示：
 1. 請先於 PowerShell 驗證安裝檔 SHA-256 校驗碼是否與發布頁公告一致：
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.2_x64-setup.exe
-   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.2_x64_zh-TW.msi
+   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.3_x64-setup.exe
+   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.3_x64_zh-TW.msi
    ```
 2. 確認校驗碼完全相符後，點擊提示視窗中的 **「其他資訊」→「仍要執行」** 即可繼續安裝。
 
@@ -77,8 +77,8 @@ Native support covers `.jpg`, `.png`, `.webp`, `.gif`, `.bmp`, `.tif/.tiff`, `.m
 Direct `.msi` and NSIS `setup.exe` installers are currently unsigned, so Windows Defender SmartScreen may display an *"Unknown publisher"* warning.
 1. Verify the downloaded installer's SHA-256 hash against the published checksum:
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.2_x64-setup.exe
-   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.2_x64_en-US.msi
+   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.3_x64-setup.exe
+   Get-FileHash -Algorithm SHA256 .\Bicasa_0.3.3_x64_en-US.msi
    ```
 2. Once verified, click **More info → Run anyway** to proceed with installation.
 
