@@ -277,23 +277,24 @@ bicasa/
   - 新增脈絡式人物返回堆疊（`personReturnStack`），從照片資訊欄進入單人相簿後按返回會回到原來源檢視，麵包屑仍直達人物牆。
   - 分離「圖庫索引／建立索引」與「人臉辨識」用語，並於新增圖庫根目錄時提供 3 種索引模式選擇。
 
-### Phase 3E — 發布前安全收尾與 Windows 安裝包（MSI + NSIS Setup.exe）
+### Phase 3E — 發布前安全收尾與 Windows 安裝包（已完成 · `v0.3.3`）
+- **狀態**：QA Round 20 `PASS`（0 OPEN），已標記並推送 `v0.3.3`（`5258075`）且發布 GitHub Release `v0.3.3`（含取代含舊 PE 圖示之 `v0.3.2` Release）。
 - **目標**：在進入 Phase 4A 新功能前，完成 `v0.3.1` 差異資安體檢（`docs/RELEASE_READINESS_AUDIT_V2.md`）必修項目，建立可重現的本機 Windows 安裝包產線並實機驗證安裝與移除。
 - **交付內容**：
-  - 收尾發布前安全與合規必修項：啟用嚴格 CSP 與收斂 `bicasa://` CORS（`H-05`）、透過 Tree-shake 剔除正式版 Bundle 中的 `src/mocks/*`（`M-02`）、重建完整多尺寸 `icon.ico`（16/24/32/48/64/128/256，`M-03`）、統一 `package.json` / `Cargo.toml` / `tauri.conf.json` 版本號、補齊 `LICENSE` / `THIRD_PARTY_NOTICES.md`（含 `DirectML.dll`、`option-ext` MPL-2.0、`libwebp` BSD-3-Clause）/ `README.md` / `PRIVACY.md` / `SECURITY.md`，並處理差異體檢報告新增之必修項目。
-  - 驗證 `DirectML.dll` 隨安裝包正確部署與 `C:\Program Files\Bicasa` 唯讀目錄執行相容性（零缺失 DLL）。
-  - 補齊 `tauri.conf.json` Windows 打包中繼資料（`publisher`、`copyright`、`shortDescription`、`longDescription`）、NSIS 安裝精靈設定（`TradChinese` / `English`、UAC `perMachine` 或 `both`）、WiX MSI 目標與 `webviewInstallMode`。
-  - 實機產出並驗證 `.msi` 與 NSIS `setup.exe` 的安裝、啟動、人臉掃描／縮圖、升級與乾淨移除流程。
-- **🚪 Gate 3E（使用者確認）**：實機安裝 `.msi` 與 `setup.exe` 測試正常，且資安差異體檢必修項全數收斂。
+  - 收尾發布前安全與合規必修項：啟用嚴格 CSP 與收斂 `bicasa://` CORS（`H-05`）、透過 Tree-shake 剔除正式版 Bundle 中的 `src/mocks/*`（`M-02`）、重建完整多尺寸 `icon.ico`（16/24/32/48/64/128/256，`M-03`）、統一 `package.json` / `Cargo.toml` / `tauri.conf.json` 版本號、補齊 `LICENSE` / `THIRD_PARTY_NOTICES.md`（含 `DirectML.dll`、`option-ext` MPL-2.0、`libwebp` BSD-3-Clause）/ `README.md` / `PRIVACY.md`，並完成 `DirectML.dll` + 4 個微軟簽章 MSVC CRT DLL 之 app-local 隨包封裝與模型下載 SHA-256 釘選驗證。
+  - 預設主題切換為溫潤 **`warm-slate`（暖灰）**，正式換裝 B2 無底框 **四片光學玻璃光圈** App Icon（`src-tauri/icons/icon-1024.png`、`icon.ico`、favicon 與左上角品牌標誌同步，並修復 `build.rs` `rerun-if-changed` 監看確保 PE `.rsrc` 與 NSIS `installerIcon` 正確嵌入）。
+  - 補齊 `tauri.conf.json` Windows 打包中繼資料（`publisher`、`copyright`、`shortDescription`、`longDescription`）、NSIS 安裝精靈設定（`TradChinese` / `English`、UAC `perMachine`、`hooks.nsh` 解除安裝可選清除 `%LOCALAPPDATA%\Bicasa` 且不碰使用者圖庫與自訂快取目錄、修正英文版 `&` 助記鍵與同版維護文案）、WiX MSI 目標與 `webviewInstallMode`。
+  - 實機驗證 `setup.exe` 與 `.msi` 的安裝、啟動、圖示顯示與移除流程。
+- **🚪 Gate 3E（已通過）**：QA Round 20 `PASS`（0 OPEN，含二進位 PE `.rsrc` 抽圖驗證），GitHub Release `v0.3.3` 已發布。
 
 ### Phase 3F — Microsoft Store 上架（MSIX 免費官方簽章與自動更新管線）
 - **目標**：以免費、非營利應用上架 Microsoft Store（採 MSIX 封裝路線），免費取得微軟官方數位簽章（消除 SmartScreen 警告）與 OS 級自動更新能力，後續 Phase 4A/4B 皆可直接透過 Store 持續推送更新。
 - **交付內容**：
-  - 建立自動化 `.msix` 封裝腳本（`Package.appxmanifest` 宣告 `runFullTrust`、Store Visual Assets 各尺寸圖示、`makeappx.exe` 打包 `bicasa.exe` + `DirectML.dll`）。
+  - 建立自動化 `.msix` 封裝腳本（`Package.appxmanifest` 宣告 `runFullTrust`、Store Visual Assets 各尺寸圖示、`makeappx.exe` 打包 `bicasa.exe` + `DirectML.dll`；MSIX 改宣告 `Microsoft.VCLibs.140.00.UWPDesktop` 而省略 app-local CRT DLL）。
   - 實機驗證 MSIX 容器行為（`%LOCALAPPDATA%` 虛擬化對 `bicasa.db` / `locales/` 的影響、自訂 `storage_dir`、外部解碼器 CLI 與 `ShellExecuteW` 開啟行為）。
   - 確認免費非商用前提下，於 UI 與文件明確揭露按需下載之 InsightFace 權重授權條款（未隨附打包進安裝檔）。
-  - 發布公開網址之隱私權政策（`PRIVACY.md`），完成 Partner Center 實名驗證、商店截圖／文案填報與送審上架。
-  - 重新設計 `1024×1024` 原創正式版 App Icon（待 AI 生圖服務恢復後產出候選挑定，同步套用至 App `icon.ico`、Microsoft Store Visual Assets 與 `brandicast.github.io/bicasa/` 官網）。
+  - 發布公開網址之隱私權政策（`https://brandicast.github.io/bicasa/privacy/`），完成 Partner Center 實名驗證、商店截圖／文案填報與送審上架。
+  - **正式版 `1024×1024` App Icon（已完成）**：已於 `v0.3.3` 定案並保存為 `src-tauri/icons/icon-1024.png`（B2 無底框四片光學玻璃光圈），Phase 3F 直接由此檔衍生 Microsoft Store Visual Assets 即可。
 - **🚪 Gate 3F（使用者確認）**：Microsoft Store 通過審核並成功從 Store 安裝與驗證運作。
 
 ### Phase 4A — 頂部即時搜尋、本機語意搜圖（SigLIP 2）與誤判臉批次移出
@@ -315,3 +316,5 @@ bicasa/
 1. **團體合照高解析重掃（2×2 重疊切片 Tiling）**：於單張照片手動觸發，直讀原圖（最大邊 `2560px`）執行「全圖 + 2×2 重疊 20% 切片」共 5 塊偵測並以 NMS 去重；透過 IoU 比對保留既有標記，僅補插漏偵測的小臉，完全不影響日常整庫掃描速度與 DB Schema。
 2. **嬰兒／跨年齡人臉辨識體驗強化**：提供 Picasa 風格「尋找可能是『XXX』的候選臉」（約 `0.32–0.49` 相似度區間批次確認），以及單人多原型特徵向量（Multi-prototype embeddings）。
 3. **安全匯出資料庫備份（選配）**：自動執行 SQLite WAL checkpoint 後匯出完整單檔備份，取代手動開啟內部目錄操作 `bicasa.db`。
+4. **macOS 跨平台版本評估（Apple Silicon / CoreML）**：程式碼約 85% 已跨平台，估計僅需 **1–2 工作天** 改動（`Cargo.toml`/`runtime.rs` 條件切換 `coreml`、拆出 `tauri.windows.conf.json` 與 `tauri.macos.conf.json` 並補 `icon.icns`、放寬 Unix 外掛執行權限檢查與補 `/Volumes` SMB/AFP/NFS 偵測、`reveal_in_explorer` 改用 Finder `open -R`、實測 WKWebView `bicasa://` Range 串流）。主要門檻為 **Apple Developer Program 年費（US\$99/年）** 以通過 Gatekeeper 簽章與 Notarization（未簽章 `.dmg` 在現代 macOS 會直接顯示「已損毀無法打開」）以及實體 Mac 驗收環境；建議待 Windows Store（Phase 3F）與 Phase 4A 穩定後再評估。
+5. **NSIS 首次啟動語系初始化（選配）**：評估於 App 首次啟動且尚未儲存語言偏好時，讀取 NSIS 已寫入的 `HKCU\Software\brandicast\Bicasa\Installer Language`（`1028` = `zh-TW` / `1033` = `en`），無值或 MSIX 版則維持 `system`；待實際收集用戶回饋後再決定是否啟用。
