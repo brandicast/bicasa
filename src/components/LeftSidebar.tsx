@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { BICASA_THEMES, getLocalizedThemeName } from '@/lib/themes'
 import { useT } from '@/i18n'
+import bicasaIcon from '@/assets/bicasa-icon-64.png'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
@@ -522,9 +523,12 @@ export function LeftSidebar() {
         {/* App brand header */}
         <div className="flex h-12 shrink-0 items-center justify-between px-3.5 border-b border-[var(--border-subtle)]">
           <div className="flex items-center gap-2">
-            <div className="flex h-6 w-6 items-center justify-center rounded-[6px] bg-[var(--bg-surface)] ring-1 ring-[var(--border-subtle)]">
-              <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent)] shadow-[0_0_10px_rgba(59,130,246,0.55)]" />
-            </div>
+            <img
+              src={bicasaIcon}
+              alt=""
+              draggable={false}
+              className="h-5 w-5 shrink-0 select-none"
+            />
             <span className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
               Bicasa
             </span>
