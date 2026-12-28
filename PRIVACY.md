@@ -23,7 +23,7 @@ Bicasa 是一款以隱私優先設計的本機與 NAS 相片管理桌面應用�
 - 人臉辨識功能為**完全選用（Opt-in）**且 **100% 離線執行**（使用本機 ONNX Runtime + DirectML / CPU）。
 - 人臉特徵向量僅用於在您的本機裝置上進行相似臉分群與搜尋，不會傳送至任何外部伺服器。
 - 您隨時可以在「設定 → AI 與硬體」中一鍵清空所有人臉資料與頭像快取，或移除已下載的模型。
-- 使用 NSIS 安裝程式解除安裝並勾選「刪除本機快取與資料庫」時，僅會清除 `%LOCALAPPDATA%\Bicasa\`（以及 WebView2 本機快取），不會動到任何相片或圖庫；若您曾手動將快取／AI 資料目錄搬移至其他磁碟，為保安全解除安裝程式不會跨磁碟遞迴刪除，如需清除可手動刪除該資料夾。
+- 使用 NSIS 安裝程式解除安裝並勾選「刪除預設快取與資料庫（不會刪除相片與自訂快取目錄）」時，僅會清除 `%LOCALAPPDATA%\Bicasa\`（以及 WebView2 本機快取），不會動到任何相片或圖庫；若您曾手動將快取／AI 資料目錄搬移至其他磁碟，為保安全解除安裝程式不會跨磁碟遞迴刪除，如需清除可手動刪除該資料夾。
 
 ### 4. 唯一的對外網路連線
 Bicasa 在正常瀏覽、編輯與 AI 掃描期間**不會建立任何對外網路連線**。  
@@ -53,7 +53,7 @@ All application-generated data resides strictly on your local storage:
 - Face recognition is **strictly opt-in** and runs **100% offline** via local ONNX Runtime (DirectML GPU or CPU fallback).
 - Face embeddings are used solely for local clustering and search on your machine and are never transmitted externally.
 - You may permanently clear all face data, avatars, and downloaded models at any time in *Settings → AI & GPU*.
-- Checking **Delete local cache & DB** during NSIS uninstallation removes `%LOCALAPPDATA%\Bicasa\` (and WebView2 cache) without ever touching your photos or libraries. For safety, custom cache/AI folders moved to another drive are intentionally not recursively deleted and may be removed manually if desired.
+- Checking **Delete default app data (your photos and custom cache stay safe)** during NSIS uninstallation removes `%LOCALAPPDATA%\Bicasa\` (and WebView2 cache) without ever touching your photos or libraries. For safety, custom cache/AI folders moved to another drive are intentionally not recursively deleted and may be removed manually if desired.
 
 ### 4. The Only Outbound Network Connection
 Bicasa makes **no outbound network connections** during library browsing, editing, exporting, or face recognition.  

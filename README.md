@@ -26,7 +26,7 @@ Bicasa 致敬經典 Picasa 的輕快直覺體驗，以 **Tauri v2 + Rust + React
 - **作業系統**：Windows 10 / Windows 11（64-bit, `x64`）
 - **WebView2**：Microsoft Edge WebView2 Runtime（安裝精靈會於缺失時自動下載安裝）
 - **VC++ Runtime**：已隨安裝包採用 app-local 部署 `msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（亦已隨附 `DirectML.dll`），乾淨系統可直接啟動。
-- **解除安裝與資料清理**：透過 NSIS 解除安裝並勾選「刪除本機快取與資料庫」時，僅清除 `%LOCALAPPDATA%\Bicasa\` 與 WebView2 快取，**絕不刪除您的相片或圖庫**；若曾手動將快取與 AI 資料目錄搬移至其他磁碟，為保安全解除安裝程式刻意不跨磁碟遞迴刪除，可視需要自行移除。
+- **解除安裝與資料清理**：透過 NSIS 解除安裝並勾選「刪除預設快取與資料庫（不會刪除相片與自訂快取目錄）」時，僅清除 `%LOCALAPPDATA%\Bicasa\` 與 WebView2 快取，**絕不刪除您的相片或圖庫**；若曾手動將快取與 AI 資料目錄搬移至其他磁碟，為保安全解除安裝程式刻意不跨磁碟遞迴刪除，可視需要自行移除。
 
 ### 選裝外部解碼器（非隨附）
 核心已原生支援 `.jpg`、`.png`、`.webp`、`.gif`、`.bmp`、`.tif/.tiff`、`.mp4`、`.webm` 與 RAW 內嵌預覽抽取。若需額外格式支援，請自行安裝以下工具並加入系統 `PATH`（或在「設定 → 外掛管理」手動指定 `.exe` 路徑）：
@@ -65,7 +65,7 @@ Bicasa is a fast, privacy-first Windows photo and video manager inspired by clas
 - **OS**: Windows 10 / Windows 11 (`x64`)
 - **WebView2**: Microsoft Edge WebView2 Runtime (installed automatically by the bootstrapper if missing)
 - **Runtime DLLs**: App-local `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, and `DirectML.dll` are bundled alongside `bicasa.exe`.
-- **Uninstalling**: Selecting **Delete local cache & DB** in the NSIS uninstaller removes `%LOCALAPPDATA%\Bicasa\` and WebView2 cache while **never deleting your photos or libraries**. Custom cache/AI directories moved to another drive are intentionally not recursively deleted for safety and can be removed manually.
+- **Uninstalling**: Selecting **Delete default app data (your photos and custom cache stay safe)** in the NSIS uninstaller removes `%LOCALAPPDATA%\Bicasa\` and WebView2 cache while **never deleting your photos or libraries**. Custom cache/AI directories moved to another drive are intentionally not recursively deleted for safety and can be removed manually.
 
 ### Optional External Decoders (Not Bundled)
 Native support covers `.jpg`, `.png`, `.webp`, `.gif`, `.bmp`, `.tif/.tiff`, `.mp4`, `.webm`, and embedded RAW JPEG previews. For additional formats, install the following tools yourself and add them to `PATH` (or select the `.exe` in *Settings → Plugins*):
