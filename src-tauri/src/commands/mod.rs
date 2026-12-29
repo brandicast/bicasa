@@ -1012,34 +1012,7 @@ pub fn open_export_folder(
     if !safe_dir.is_dir() {
         return Err("目標資料夾不存在".to_string());
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::OsStr;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let op_w = to_wide_null(OsStr::new("explore"));
-        let dir_w = to_wide_null(safe_dir.as_os_str());
-        let ret = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op_w.as_ptr(),
-                dir_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (ret as usize) <= 32 {
-            return Err(format!("無法開啟目標資料夾（錯誤碼 {}）", ret as usize));
-        }
-        return Ok(());
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = safe_dir;
-        Ok(())
-    }
+    crate::storage::open_dir_in_explorer(&safe_dir)
 }
 
 #[tauri::command]
@@ -1474,6 +1447,11 @@ pub fn get_third_party_notices(app: AppHandle) -> Result<String, String> {
     let mut candidates = Vec::new();
     if let Ok(res_dir) = app.path().resource_dir() {
         candidates.push(res_dir.join("THIRD_PARTY_NOTICES.md"));
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("THIRD_PARTY_NOTICES.md"));
+        }
     }
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

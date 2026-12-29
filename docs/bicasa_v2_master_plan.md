@@ -288,6 +288,7 @@ bicasa/
 - **🚪 Gate 3E（已通過）**：QA Round 20 `PASS`（0 OPEN，含二進位 PE `.rsrc` 抽圖驗證），GitHub Release `v0.3.3` 已發布。
 
 ### Phase 3F — Microsoft Store 上架（MSIX 免費官方簽章與自動更新管線）
+- **狀態**：MSIX 封裝產線（`scripts/build-msix.ps1`、`scripts/generate-msix-assets.py`、40 張 Store Visual Assets、單檔 46 筆高 DPI `resources.pri`、`bicasa.exe` 正式前端內嵌斷言與 MSIX 容器 Explorer 路徑重映）已通過 QA Round 23（`PASS` · `0 OPEN`），本機 Dev Sideload 與升版覆蓋實測通過，`Bicasa_0.3.3.0_x64_store.msix`（`brandicast.Bicasa`）已通過 Partner Center 套件驗證並完成 Microsoft Store 首審送件；等待微軟審核通過與實裝驗證（Gate 3F）。
 - **目標**：以免費、非營利應用上架 Microsoft Store（採 MSIX 封裝路線），免費取得微軟官方數位簽章（消除 SmartScreen 警告）與 OS 級自動更新能力，後續 Phase 4A/4B 皆可直接透過 Store 持續推送更新。
 - **交付內容**：
   - 建立自動化 `.msix` 封裝腳本（`Package.appxmanifest` 宣告 `runFullTrust`、Store Visual Assets 各尺寸圖示、`makeappx.exe` 打包 `bicasa.exe` + `DirectML.dll`；MSIX 改宣告 `Microsoft.VCLibs.140.00.UWPDesktop` 而省略 app-local CRT DLL）。
@@ -305,6 +306,7 @@ bicasa/
     - 提供「標準 FP16 推薦版」與「輕量量化版」雙模型檔位按需下載與移除，與人臉模型及人臉資料庫完全獨立。
     - 語意向量獨立儲存於 `<storage_dir>/semantic/`（不膨脹 `bicasa.db`，更換模型或清空語意索引皆不影響主資料庫）；圖片編碼走 DirectML（GPU）→ CPU 降級，單次文字查詢走 CPU（毫秒級不搶顯存）；手動觸發掃描、僅掃圖片、瀏覽時自動讓位、純 Rust 記憶體向量點積。
   - **單人相簿右鍵／多選批次移出誤判照片**：在單人相簿縮圖牆支援單張右鍵或 `Ctrl` / `Shift` 多選後「移出『人物名稱』」，將歸屬該人物的人臉解除歸屬（`person_id = NULL`）並標記 `is_manual = 1`（重新分群不會吸回，之後仍可於 Lightbox 改派），同步更新人物封面與質心。
+  - **修正縮圖牆臨界高度捲軸震盪抖動（`PhotoGrid.tsx`）**：將捲動容器由 `overflow-y-auto` 改為 `overflow-y-scroll`（搭配透明 `8px` 固定捲軸槽位，並於 `ResizeObserver` 以 `Math.floor` 過濾無實質變動），徹底斷開「捲軸顯示 ↔ 容器寬度 -8px ↔ 等比縮圖高度縮小 ↔ 捲軸隱藏」造成的 60fps 畫面抖動。
 
 ### Phase 4B — 進階調圖與濾鏡（EditPlugin 套件）
 - **目標**：將基礎調色與濾鏡整合為一致的非破壞性編輯體驗，不拆散成多套工具面板。
@@ -318,3 +320,4 @@ bicasa/
 3. **安全匯出資料庫備份（選配）**：自動執行 SQLite WAL checkpoint 後匯出完整單檔備份，取代手動開啟內部目錄操作 `bicasa.db`。
 4. **macOS 跨平台版本評估（Apple Silicon / CoreML）**：程式碼約 85% 已跨平台，估計僅需 **1–2 工作天** 改動（`Cargo.toml`/`runtime.rs` 條件切換 `coreml`、拆出 `tauri.windows.conf.json` 與 `tauri.macos.conf.json` 並補 `icon.icns`、放寬 Unix 外掛執行權限檢查與補 `/Volumes` SMB/AFP/NFS 偵測、`reveal_in_explorer` 改用 Finder `open -R`、實測 WKWebView `bicasa://` Range 串流）。主要門檻為 **Apple Developer Program 年費（US\$99/年）** 以通過 Gatekeeper 簽章與 Notarization（未簽章 `.dmg` 在現代 macOS 會直接顯示「已損毀無法打開」）以及實體 Mac 驗收環境；建議待 Windows Store（Phase 3F）與 Phase 4A 穩定後再評估。
 5. **NSIS 首次啟動語系初始化（選配）**：評估於 App 首次啟動且尚未儲存語言偏好時，讀取 NSIS 已寫入的 `HKCU\Software\brandicast\Bicasa\Installer Language`（`1028` = `zh-TW` / `1033` = `en`），無值或 MSIX 版則維持 `system`；待實際收集用戶回饋後再決定是否啟用。
+6. **遺失／離線圖庫根目錄背景偵測與重新定位（Offline Detection & Relocate）**：於 App 啟動後在背景執行緒非同步檢查各 `library_roots` 是否存在（設逾時保護，避免斷線 NAS 或未接外接硬碟阻塞啟動，且**絕不自動刪除**既有 DB、人臉歸屬、人物命名、收藏與裁切紀錄）。若路徑找不到，於左側目錄樹顯示「離線 / 找不到路徑」標記，並在檢視該目錄或照片時顯示友善提示取代生硬破圖，提供 3 個明確操作：**重新檢查**、**重新定位資料夾**（改名或搬家時更新路徑前綴，完整保留所有人臉與編輯紀錄）、**從圖庫移除**（確認已刪除時清除索引與快取）。

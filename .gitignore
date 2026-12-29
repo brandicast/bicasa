@@ -51,3 +51,11 @@ docs/RELEASE_READINESS_AUDIT*.md
 
 # Local QA reports
 QA/
+bicasa.code-workspace
+
+# MSIX packaging & local signing artifacts
+src-tauri/msix/store-identity.local.json
+*.msix
+*.appxsym
+*.pfx
+*.cer

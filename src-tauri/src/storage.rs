@@ -107,6 +107,111 @@ impl Drop for StorageMigrationGuard {
     }
 }
 
+/// Returns the current MSIX package family name when running inside an MSIX container.
+/// Returns `None` for unpackaged builds (NSIS / WiX MSI / dev) and non-Windows targets.
+pub fn current_package_family_name() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{
+            APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
+        };
+        use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+
+        let mut length: u32 = 0;
+        let first_status = unsafe { GetCurrentPackageFamilyName(&mut length, std::ptr::null_mut()) };
+        if first_status == APPMODEL_ERROR_NO_PACKAGE {
+            return None;
+        }
+        if first_status != ERROR_INSUFFICIENT_BUFFER || length == 0 {
+            return None;
+        }
+
+        let mut buf: Vec<u16> = vec![0u16; length as usize];
+        let status = unsafe { GetCurrentPackageFamilyName(&mut length, buf.as_mut_ptr()) };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn component_eq_ignore_ascii_case(a: &Component<'_>, b: &Component<'_>) -> bool {
+    a.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+/// Resolves a virtualized MSIX `%LOCALAPPDATA%` path to its real host path under
+/// `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Local\...` so external
+/// processes such as `explorer.exe` open the actual directory.
+///
+/// Paths outside `local_app_data`, already-remapped paths, or unpackaged runs (`pfn = None`)
+/// are returned unchanged.
+pub fn resolve_host_explorer_path_with_pfn(
+    path: &Path,
+    local_app_data: &Path,
+    pfn: Option<&str>,
+) -> PathBuf {
+    let Some(family_name) = pfn.map(str::trim).filter(|s| !s.is_empty()) else {
+        return path.to_path_buf();
+    };
+
+    let stripped_path = thumbs::strip_verbatim_prefix(path);
+    let stripped_local = thumbs::strip_verbatim_prefix(local_app_data);
+
+    let path_comps: Vec<Component<'_>> = stripped_path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let local_comps: Vec<Component<'_>> = stripped_local
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+
+    if local_comps.is_empty() || path_comps.len() < local_comps.len() {
+        return path.to_path_buf();
+    }
+
+    let prefix_matches = local_comps
+        .iter()
+        .zip(path_comps.iter())
+        .all(|(l, p)| component_eq_ignore_ascii_case(l, p));
+    if !prefix_matches {
+        return path.to_path_buf();
+    }
+
+    let rest = &path_comps[local_comps.len()..];
+
+    // Guard against remapping container paths (any package) or unvirtualized Temp
+    if let Some(first) = rest.first() {
+        let first_s = first.as_os_str().to_string_lossy();
+        if first_s.eq_ignore_ascii_case("Packages") || first_s.eq_ignore_ascii_case("Temp") {
+            return path.to_path_buf();
+        }
+    }
+
+    let mut mapped = stripped_local
+        .join("Packages")
+        .join(family_name)
+        .join("LocalCache")
+        .join("Local");
+    for comp in rest {
+        mapped.push(comp.as_os_str());
+    }
+    mapped
+}
+
 /// Opens a directory in the system file explorer (Windows Explorer on Windows).
 pub fn open_dir_in_explorer(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -116,11 +221,25 @@ pub fn open_dir_in_explorer(dir: &Path) -> Result<(), String> {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+        let target = if let (Some(local_app_data), Some(pfn)) =
+            (dirs::data_local_dir(), current_package_family_name())
+        {
+            let _ = fs::create_dir_all(dir);
+            let mapped = resolve_host_explorer_path_with_pfn(dir, &local_app_data, Some(&pfn));
+            if mapped.is_dir() {
+                mapped
+            } else {
+                dir.to_path_buf()
+            }
+        } else {
+            dir.to_path_buf()
+        };
+
         let op_w: Vec<u16> = OsStr::new("explore")
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let dir_w: Vec<u16> = dir
+        let dir_w: Vec<u16> = target
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
@@ -1995,5 +2114,78 @@ mod tests {
         state.face_scan_running.store(false, Ordering::SeqCst);
         drop(state);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_host_explorer_path_handles_msix_and_external_paths() {
+        let local_app_data = Path::new(r"C:\Users\tester\AppData\Local");
+        let pfn = "brandicast.Bicasa.Dev_abc123def456";
+
+        // 1. Unpackaged (pfn = None) returns original path unchanged
+        let locales = Path::new(r"C:\Users\tester\AppData\Local\Bicasa\locales");
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(locales, local_app_data, None),
+            locales
+        );
+
+        // 2. MSIX maps %LOCALAPPDATA%\Bicasa\locales to real LocalCache\Local path (case-insensitive + verbatim prefix)
+        let expected = PathBuf::from(
+            r"C:\Users\tester\AppData\Local\Packages\brandicast.Bicasa.Dev_abc123def456\LocalCache\Local\Bicasa\locales",
+        );
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(locales, local_app_data, Some(pfn)),
+            expected
+        );
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(
+                Path::new(r"c:\users\TESTER\appdata\local\Bicasa\locales"),
+                local_app_data,
+                Some(pfn),
+            ),
+            expected
+        );
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(
+                Path::new(r"\\?\C:\Users\tester\AppData\Local\Bicasa\locales"),
+                local_app_data,
+                Some(pfn),
+            ),
+            expected
+        );
+
+        // 3. Does not remap already-mapped package paths, other packages, or unvirtualized Temp
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(&expected, local_app_data, Some(pfn)),
+            expected
+        );
+        let other_pkg = Path::new(r"C:\Users\tester\AppData\Local\Packages\OtherPkg_xyz\LocalState");
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(other_pkg, local_app_data, Some(pfn)),
+            other_pkg
+        );
+        let temp_dir = Path::new(r"C:\Users\tester\AppData\Local\Temp\bicasa-export");
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(temp_dir, local_app_data, Some(pfn)),
+            temp_dir
+        );
+
+        // 4. Does not match sibling prefix traps like AppData\LocalEvil
+        let sibling_trap = Path::new(r"C:\Users\tester\AppData\LocalEvil\Bicasa");
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(sibling_trap, local_app_data, Some(pfn)),
+            sibling_trap
+        );
+
+        // 5. External drive paths and UNC paths remain untouched
+        let ext_drive = Path::new(r"E:\BicasaCache");
+        let unc_path = Path::new(r"\\nas\photos\2026");
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(ext_drive, local_app_data, Some(pfn)),
+            ext_drive
+        );
+        assert_eq!(
+            resolve_host_explorer_path_with_pfn(unc_path, local_app_data, Some(pfn)),
+            unc_path
+        );
     }
 }
