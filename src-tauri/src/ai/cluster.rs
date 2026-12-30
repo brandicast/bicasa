@@ -255,7 +255,8 @@ pub fn refresh_person_centroid_and_cover(conn: &Connection, person_id: i64) -> R
 }
 
 /// Deletes an unnamed person if it has 0 valid non-ignored faces; for named persons, clears cover_face_id.
-pub fn cleanup_person_if_empty_unnamed(conn: &Connection, person_id: i64) -> Result<(), String> {
+/// Returns `Ok(true)` when an empty unnamed person row was deleted.
+pub fn cleanup_person_if_empty_unnamed(conn: &Connection, person_id: i64) -> Result<bool, String> {
     let info: Option<(i64, i64)> = conn
         .query_row(
             "SELECT p.is_unnamed,
@@ -273,6 +274,7 @@ pub fn cleanup_person_if_empty_unnamed(conn: &Connection, person_id: i64) -> Res
             if is_unnamed != 0 {
                 conn.execute("DELETE FROM persons WHERE id = ?1", params![person_id])
                     .map_err(|e| format!("清理空未命名人物失敗：{}", e))?;
+                return Ok(true);
             } else {
                 conn.execute(
                     "UPDATE persons SET cover_face_id = NULL WHERE id = ?1",
@@ -282,7 +284,7 @@ pub fn cleanup_person_if_empty_unnamed(conn: &Connection, person_id: i64) -> Res
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Incrementally assigns a newly detected face to the closest existing person centroid
@@ -370,8 +372,8 @@ fn read_cluster_counts(conn: &Connection) -> Result<(usize, usize, usize), Strin
     ))
 }
 
-/// Clusters only unassigned non-ignored faces (`person_id IS NULL AND is_ignored = 0`).
-/// Used to seamlessly absorb Phase 3A scanned data without rescanning photos.
+/// Clusters only unassigned non-ignored, non-manual faces (`person_id IS NULL AND is_ignored = 0 AND is_manual = 0`).
+/// Used to seamlessly absorb Phase 3A scanned data without rescanning photos or reabsorbing manually removed faces.
 pub fn cluster_unassigned_faces(
     conn: &Connection,
     strictness: &str,
@@ -382,7 +384,7 @@ pub fn cluster_unassigned_faces(
 
     let pending_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM faces WHERE person_id IS NULL AND is_ignored = 0 AND embedding IS NOT NULL",
+            "SELECT COUNT(*) FROM faces WHERE person_id IS NULL AND is_ignored = 0 AND is_manual = 0 AND embedding IS NOT NULL",
             [],
             |r| r.get(0),
         )
@@ -455,7 +457,7 @@ pub fn cluster_unassigned_faces(
             let mut stmt = conn
                 .prepare(
                     "SELECT id, embedding FROM faces
-                     WHERE person_id IS NULL AND is_ignored = 0 AND embedding IS NOT NULL
+                     WHERE person_id IS NULL AND is_ignored = 0 AND is_manual = 0 AND embedding IS NOT NULL
                      ORDER BY confidence DESC, id ASC",
                 )
                 .map_err(|e| e.to_string())?;
@@ -642,7 +644,7 @@ pub fn recluster_faces(conn: &Connection, strictness: &str) -> Result<ClusterSta
             let mut stmt = conn
                 .prepare(
                     "SELECT id, embedding FROM faces
-                     WHERE person_id IS NULL AND is_ignored = 0 AND embedding IS NOT NULL
+                     WHERE person_id IS NULL AND is_ignored = 0 AND is_manual = 0 AND embedding IS NOT NULL
                      ORDER BY confidence DESC, id ASC",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1048,5 +1050,67 @@ mod tests {
         };
         assert_eq!(p_of(f1), anchor_pid);
         assert_ne!(p_of(f2), anchor_pid);
+    }
+
+    #[test]
+    fn batch_removed_manual_unassigned_faces_are_not_reabsorbed() {
+        let (conn, mids) = setup_db_with_media(3);
+        let v_a1 = basis_vec(0);
+        let v_a2 = vec_at_cos(0, 1, 0.96); // very close to a1 — would re-merge if not protected
+        let v_a3 = vec_at_cos(0, 2, 0.94);
+
+        let f1 = insert_face(&conn, mids[0], None, &v_a1, 0.98, false, false);
+        let f2 = insert_face(&conn, mids[1], None, &v_a2, 0.96, false, false);
+        let f3 = insert_face(&conn, mids[2], None, &v_a3, 0.94, false, false);
+
+        let initial = cluster_unassigned_faces(&conn, "balanced").unwrap();
+        assert_eq!(initial.person_count, 1);
+
+        let pid: i64 = conn
+            .query_row("SELECT person_id FROM faces WHERE id = ?1", params![f1], |r| r.get(0))
+            .unwrap();
+        // Name the source person so recluster_faces keeps it as an anchor (matches removing a
+        // misclassified photo from a named album; otherwise the removed manual face would be the only anchor).
+        conn.execute(
+            "UPDATE persons SET name = '原人物', is_unnamed = 0 WHERE id = ?1",
+            params![pid],
+        )
+        .unwrap();
+
+        let res = queries::batch_remove_media_from_person(&conn, pid, &[mids[1]]).unwrap();
+        assert_eq!(res.removed_faces, 1);
+        assert_eq!(res.affected_media, 1);
+        assert!(!res.person_deleted);
+        let new_pid = res.new_person_id.expect("Option 5A must create 1 new unnamed person");
+        assert_ne!(new_pid, pid);
+
+        let check_removed = || -> (Option<i64>, i64) {
+            conn.query_row(
+                "SELECT person_id, is_manual FROM faces WHERE id = ?1",
+                params![f2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(check_removed(), (Some(new_pid), 1));
+
+        // Running cluster_unassigned_faces (even loose) must NOT reabsorb manually moved face back into pid
+        let _ = cluster_unassigned_faces(&conn, "loose").unwrap();
+        assert_eq!(check_removed(), (Some(new_pid), 1));
+
+        // Running recluster_faces (even loose) must NOT reabsorb manually moved face back into pid
+        let _ = recluster_faces(&conn, "loose").unwrap();
+        assert_eq!(check_removed(), (Some(new_pid), 1));
+
+        // Remaining automatic faces stay clustered in original person, separate from new_pid
+        let p1: Option<i64> = conn
+            .query_row("SELECT person_id FROM faces WHERE id = ?1", params![f1], |r| r.get(0))
+            .unwrap();
+        let p3: Option<i64> = conn
+            .query_row("SELECT person_id FROM faces WHERE id = ?1", params![f3], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p1, Some(pid));
+        assert_eq!(p3, Some(pid));
+        assert_ne!(p1, Some(new_pid));
     }
 }

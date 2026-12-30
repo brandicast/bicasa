@@ -1,6 +1,22 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { ChevronDown, ChevronUp, Crop, Folder, Heart, Image as ImageIcon, Loader2, Pencil, Play, RefreshCw } from 'lucide-react'
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Crop,
+  Folder,
+  FolderOpen,
+  Heart,
+  Image as ImageIcon,
+  Loader2,
+  Pencil,
+  Play,
+  RefreshCw,
+  Trash2,
+  UserMinus,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -13,7 +29,7 @@ import { MediaContextMenu } from '@/components/MediaContextMenu'
 import { PersonNameCombobox } from '@/features/people/PersonNameCombobox'
 import { useT } from '@/i18n'
 import { localizePersonName } from '@/i18n/localizeBackend'
-import { backend, bicasaFaceUrl } from '@/lib/backend'
+import { backend, bicasaFaceUrl, pickDirectoryDialog } from '@/lib/backend'
 import { cn, formatDuration, getExtensionLabel, hasCropChanges, isSpecialMediaExt } from '@/lib/utils'
 import { MAX_MEDIA_LOAD_LIMIT, useBicasaStore } from '@/stores/useBicasaStore'
 import type { MediaItem, PersonFaceThumb } from '@/types/bicasa'
@@ -97,6 +113,11 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const [coverLoading, setCoverLoading] = useState(false)
   const [isRenamingPerson, setIsRenamingPerson] = useState(false)
   const [personNameDraft, setPersonNameDraft] = useState('')
+  const [selectedMediaIds, setSelectedMediaIds] = useState<string[]>([])
+  const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null)
+  const [pendingRemoveIds, setPendingRemoveIds] = useState<string[] | null>(null)
+  const [isRemovingFromPerson, setIsRemovingFromPerson] = useState(false)
+  const [confirmRemoveOfflineRoot, setConfirmRemoveOfflineRoot] = useState(false)
 
   const gridColumns = useBicasaStore((s) => s.gridColumns)
   const showFilenames = useBicasaStore((s) => s.showFilenames)
@@ -113,6 +134,8 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const folders = useBicasaStore((s) => s.folders)
   const libraryRoots = useBicasaStore((s) => s.libraryRoots)
+  const libraryRootStatuses = useBicasaStore((s) => s.libraryRootStatuses)
+  const isCheckingRoots = useBicasaStore((s) => s.isCheckingRoots)
   const persons = useBicasaStore((s) => s.persons)
   const backendMode = useBicasaStore((s) => s.backendMode)
   const pauseAiOnBrowse = useBicasaStore((s) => s.pauseAiOnBrowse)
@@ -134,20 +157,26 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
   const scanFolderSubtreeNow = useBicasaStore((s) => s.scanFolderSubtreeNow)
   const loadAllMediaInView = useBicasaStore((s) => s.loadAllMediaInView)
+  const recheckLibraryRoots = useBicasaStore((s) => s.recheckLibraryRoots)
+  const relocateLibraryRoot = useBicasaStore((s) => s.relocateLibraryRoot)
+  const removeLibraryRoot = useBicasaStore((s) => s.removeLibraryRoot)
+  const batchRemoveMediaFromPerson = useBicasaStore((s) => s.batchRemoveMediaFromPerson)
 
-  // Track container width smoothly with ResizeObserver
+  // Track container width smoothly with ResizeObserver (floor avoids sub-pixel oscillation)
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        if (entry.contentRect.width > 0) {
-          setContainerWidth(entry.contentRect.width)
+        const next = Math.floor(entry.contentRect.width)
+        if (next > 0) {
+          setContainerWidth((prev) => (prev === next ? prev : next))
         }
       }
     })
     observer.observe(el)
-    setContainerWidth(el.clientWidth || 960)
+    const initWidth = Math.floor(el.clientWidth || 960)
+    setContainerWidth((prev) => (prev === initWidth ? prev : initWidth))
     return () => observer.disconnect()
   }, [])
 
@@ -161,6 +190,71 @@ export function PhotoGrid({ items }: PhotoGridProps) {
     setIsRenamingPerson(false)
     setPersonNameDraft('')
   }, [activePersonId])
+
+  // Clear single-person multi-select whenever navigating between views/persons/folders
+  useEffect(() => {
+    setSelectedMediaIds([])
+    setSelectionAnchorId(null)
+    setPendingRemoveIds(null)
+    setConfirmRemoveOfflineRoot(false)
+  }, [activeView, activePersonId, activeFolderId])
+
+  // Prune stale IDs if current items list changes
+  useEffect(() => {
+    if (selectedMediaIds.length === 0 && selectionAnchorId === null) return
+    const validIds = new Set(items.map((m) => m.id))
+    setSelectedMediaIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id))
+      return next.length === prev.length ? prev : next
+    })
+    setSelectionAnchorId((prev) => (prev && validIds.has(prev) ? prev : null))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items])
+
+  // Capture-phase Esc clears multi-select before useGlobalShortcuts navigates back
+  useEffect(() => {
+    if (activeView !== 'person-detail' || selectedMediaIds.length <= 1) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const s = useBicasaStore.getState()
+      if (
+        lightboxMediaId ||
+        pendingRemoveIds ||
+        coverPickerOpen ||
+        confirmRemoveOfflineRoot ||
+        contextMenu ||
+        s.settingsOpen ||
+        s.searchOpen ||
+        s.batchExportOpen ||
+        s.pendingRenameMerge
+      ) {
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      setSelectedMediaIds([])
+      setSelectionAnchorId(null)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [
+    activeView,
+    selectedMediaIds.length,
+    lightboxMediaId,
+    pendingRemoveIds,
+    coverPickerOpen,
+    confirmRemoveOfflineRoot,
+    contextMenu,
+  ])
 
   useEffect(() => {
     const el = scrollRef.current
@@ -286,6 +380,14 @@ export function PhotoGrid({ items }: PhotoGridProps) {
   }
 
   const activeFolder = activeView === 'folder' ? folders[activeFolderId] ?? null : null
+  const activeRoot = activeFolder
+    ? libraryRoots.find((r) => r.id === activeFolder.rootId) ?? null
+    : null
+  const activeRootStatus = activeRoot ? libraryRootStatuses[activeRoot.id] : undefined
+  const isActiveRootOffline =
+    activeView === 'folder' &&
+    Boolean(activeRoot) &&
+    (activeRootStatus === 'missing' || activeRootStatus === 'timeout')
   const childFolders = useMemo(() => {
     if (!activeFolder) return []
     return activeFolder.childrenIds
@@ -317,7 +419,14 @@ export function PhotoGrid({ items }: PhotoGridProps) {
     const observer = new ResizeObserver(sync)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [activeView, activeFolderId, visibleChildFolders.length, isAutoScanningHere, scanProgress])
+  }, [
+    activeView,
+    activeFolderId,
+    activeRootStatus,
+    visibleChildFolders.length,
+    isAutoScanningHere,
+    scanProgress,
+  ])
 
   const videoCount = useMemo(
     () => items.filter((m) => m.mediaType === 'video').length,
@@ -345,6 +454,30 @@ export function PhotoGrid({ items }: PhotoGridProps) {
       setSavedGridScrollOffset(scrollRef.current.scrollTop)
     }
     openLightbox(id)
+  }
+
+  const executeRemoveFromPerson = async (ids: string[]) => {
+    if (!activePerson || ids.length === 0 || isRemovingFromPerson) return
+    setIsRemovingFromPerson(true)
+    try {
+      const ok = await batchRemoveMediaFromPerson(activePerson.id, ids)
+      if (ok) {
+        setSelectedMediaIds([])
+        setSelectionAnchorId(null)
+        setPendingRemoveIds(null)
+      }
+    } finally {
+      setIsRemovingFromPerson(false)
+    }
+  }
+
+  const requestRemoveFromPerson = (ids: string[]) => {
+    if (ids.length === 0) return
+    if (ids.length === 1) {
+      void executeRemoveFromPerson(ids)
+    } else {
+      setPendingRemoveIds(ids)
+    }
   }
 
   return (
@@ -421,16 +554,43 @@ export function PhotoGrid({ items }: PhotoGridProps) {
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            {backendMode === 'tauri' && (
-              <button
-                type="button"
-                onClick={openCoverPicker}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-              >
-                <ImageIcon className="h-3 w-3" />
-                {t('grid.changeCover')}
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedMediaIds.length > 0 ? (
+              <>
+                <span className="tabular-nums text-[12px] text-[var(--text-secondary)]">
+                  {t('grid.selectedCount', { count: selectedMediaIds.length })}
+                </span>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={isRemovingFromPerson}
+                  onClick={() => requestRemoveFromPerson(selectedMediaIds)}
+                >
+                  <UserMinus className="h-3 w-3" />
+                  {t('grid.removeFromPersonButton', { name: activePersonDisplayName })}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setSelectedMediaIds([])
+                    setSelectionAnchorId(null)
+                  }}
+                >
+                  {t('grid.clearSelection')}
+                </Button>
+              </>
+            ) : (
+              backendMode === 'tauri' && (
+                <button
+                  type="button"
+                  onClick={openCoverPicker}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <ImageIcon className="h-3 w-3" />
+                  {t('grid.changeCover')}
+                </button>
+              )
             )}
           </div>
         </div>
@@ -516,13 +676,67 @@ export function PhotoGrid({ items }: PhotoGridProps) {
             }
           }
         }}
-        className="relative flex-1 overflow-y-auto overflow-x-hidden"
+        className="relative flex-1 overflow-y-scroll overflow-x-hidden"
       >
         {/* Opaque, layer-isolated header block measured into virtualizer scrollMargin (prevents WebView2 black gaps) */}
         <div
           ref={headerContainerRef}
           className="relative z-[1] flow-root bg-[var(--bg-canvas)]"
         >
+          {/* Offline / Missing Library Root Banner */}
+          {isActiveRootOffline && activeRoot && (
+            <div className="mx-4 mt-3 flex flex-col gap-3 rounded-[10px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-4 py-3 text-[12px] sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--warning-text)]" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-[var(--warning-text)]">
+                    {activeRootStatus === 'timeout'
+                      ? t('grid.offlineTimeoutTitle')
+                      : t('grid.offlineMissingTitle')}
+                  </div>
+                  <p className="text-[var(--text-primary)]/90 leading-relaxed">
+                    {activeRootStatus === 'timeout'
+                      ? t('grid.offlineTimeoutDesc', { path: activeRoot.path })
+                      : t('grid.offlineMissingDesc', { path: activeRoot.path })}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button
+                  variant="default"
+                  size="sm"
+                  disabled={isCheckingRoots}
+                  onClick={() => void recheckLibraryRoots()}
+                >
+                  <RefreshCw className={cn('h-3 w-3', isCheckingRoots && 'animate-spin')} />
+                  {t('grid.offlineRecheckBtn')}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={async () => {
+                    const picked = await pickDirectoryDialog(
+                      t('settings.relocateRootDialogTitleNamed', { name: activeRoot.label }),
+                    )
+                    if (picked) {
+                      await relocateLibraryRoot(activeRoot.id, picked)
+                    }
+                  }}
+                >
+                  <FolderOpen className="h-3 w-3" />
+                  {t('grid.offlineRelocateBtn')}
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => setConfirmRemoveOfflineRoot(true)}
+                >
+                  <Trash2 className="h-3 w-3" />
+                  {t('grid.offlineRemoveBtn')}
+                </Button>
+              </div>
+            </div>
+          )}
           {/* All-Media Partial Index Hint (explains why only scanned folders appear until indexed) */}
           {activeView === 'all' &&
             backendMode === 'tauri' &&
@@ -714,7 +928,14 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                   }}
                 >
                   {rowItems.map((item, colIdx) => {
-                    const isSelected = selectedMediaId === item.id
+                    const isMultiChecked =
+                      activeView === 'person-detail' && selectedMediaIds.includes(item.id)
+                    const isSelected =
+                      activeView === 'person-detail'
+                        ? selectedMediaIds.length > 0
+                          ? isMultiChecked
+                          : selectedMediaId === item.id
+                        : selectedMediaId === item.id
                     const recipe = editRecipes[item.id]
                     const isEdited = hasCropChanges(recipe)
                     const isSpecialFormat = isSpecialMediaExt(item.ext)
@@ -732,7 +953,35 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                         key={item.id}
                         style={{ width: `${tileWidth}px` }}
                         className="group flex shrink-0 flex-col cursor-pointer"
-                        onClick={() => setSelectedMediaId(item.id)}
+                        onClick={(e) => {
+                          if (activeView === 'person-detail') {
+                            if (e.shiftKey) {
+                              const clickedIdx = items.findIndex((m) => m.id === item.id)
+                              const anchorIdx = selectionAnchorId
+                                ? items.findIndex((m) => m.id === selectionAnchorId)
+                                : -1
+                              if (clickedIdx >= 0 && anchorIdx >= 0) {
+                                const start = Math.min(anchorIdx, clickedIdx)
+                                const end = Math.max(anchorIdx, clickedIdx)
+                                setSelectedMediaIds(items.slice(start, end + 1).map((m) => m.id))
+                              } else {
+                                setSelectedMediaIds([item.id])
+                                setSelectionAnchorId(item.id)
+                              }
+                            } else if (e.ctrlKey || e.metaKey) {
+                              setSelectedMediaIds((prev) =>
+                                prev.includes(item.id)
+                                  ? prev.filter((id) => id !== item.id)
+                                  : [...prev, item.id],
+                              )
+                              setSelectionAnchorId(item.id)
+                            } else {
+                              setSelectedMediaIds([item.id])
+                              setSelectionAnchorId(item.id)
+                            }
+                          }
+                          setSelectedMediaId(item.id)
+                        }}
                         onDoubleClick={() => handleOpen(item.id)}
                         onPointerDown={(e) => {
                           if (backendMode !== 'tauri' || e.button !== 0) return
@@ -761,7 +1010,17 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                         onContextMenu={(e) => {
                           e.preventDefault()
                           e.stopPropagation()
-                          setSelectedMediaId(item.id)
+                          if (activeView === 'person-detail') {
+                            if (selectedMediaIds.includes(item.id) && selectedMediaIds.length > 1) {
+                              // Preserve existing multi-selection when right-clicking a selected item
+                            } else {
+                              setSelectedMediaIds([item.id])
+                              setSelectionAnchorId(item.id)
+                              setSelectedMediaId(item.id)
+                            }
+                          } else {
+                            setSelectedMediaId(item.id)
+                          }
                           setContextMenu({ item, x: e.clientX, y: e.clientY })
                         }}
                       >
@@ -781,13 +1040,25 @@ export function PhotoGrid({ items }: PhotoGridProps) {
                             editedStyle={editedStyle}
                           />
 
-                          {/* Top-left subtle edited indicator */}
-                          {isEdited && (
-                            <div
-                              className="absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white/90 backdrop-blur-sm"
-                              title={t('grid.editedBadgeTitle')}
-                            >
-                              <Crop className="h-2.5 w-2.5" />
+                          {/* Top-left multi-select check & subtle edited indicator (non-overlapping) */}
+                          {(isMultiChecked || isEdited) && (
+                            <div className="absolute left-1.5 top-1.5 flex items-center gap-1">
+                              {isMultiChecked && (
+                                <div
+                                  className="flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow-sm ring-1 ring-white/40"
+                                  aria-hidden="true"
+                                >
+                                  <Check className="h-3 w-3 stroke-[2.5]" />
+                                </div>
+                              )}
+                              {isEdited && (
+                                <div
+                                  className="flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white/90 backdrop-blur-sm"
+                                  title={t('grid.editedBadgeTitle')}
+                                >
+                                  <Crop className="h-2.5 w-2.5" />
+                                </div>
+                              )}
                             </div>
                           )}
 
@@ -896,9 +1167,117 @@ export function PhotoGrid({ items }: PhotoGridProps) {
           item={contextMenu.item}
           x={contextMenu.x}
           y={contextMenu.y}
+          personRemovalContext={
+            activeView === 'person-detail' && activePerson
+              ? (() => {
+                  const targetIds =
+                    selectedMediaIds.includes(contextMenu.item.id) && selectedMediaIds.length > 1
+                      ? selectedMediaIds
+                      : [contextMenu.item.id]
+                  const displayName = localizePersonName(
+                    activePerson.name,
+                    activePerson.isUnnamed,
+                    t,
+                  )
+                  return {
+                    personName: displayName,
+                    count: targetIds.length,
+                    onRemove: () => requestRemoveFromPerson(targetIds),
+                  }
+                })()
+              : undefined
+          }
           onClose={() => setContextMenu(null)}
         />
       )}
+
+      {/* Multi-photo Remove From Person Confirmation Dialog */}
+      <Dialog
+        open={Boolean(pendingRemoveIds && activePerson)}
+        onOpenChange={(open) => {
+          if (!open && !isRemovingFromPerson) setPendingRemoveIds(null)
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {t('grid.removeFromPersonConfirmTitle', {
+                count: pendingRemoveIds?.length ?? 0,
+                name: activePerson
+                  ? localizePersonName(activePerson.name, activePerson.isUnnamed, t)
+                  : '',
+              })}
+            </DialogTitle>
+            <DialogDescription>
+              {t('grid.removeFromPersonConfirmDesc')}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex items-center justify-end gap-2 px-5 pb-5">
+            <Button
+              variant="default"
+              size="md"
+              disabled={isRemovingFromPerson}
+              onClick={() => setPendingRemoveIds(null)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="danger"
+              size="md"
+              disabled={isRemovingFromPerson}
+              onClick={() => {
+                if (pendingRemoveIds) {
+                  void executeRemoveFromPerson(pendingRemoveIds)
+                }
+              }}
+            >
+              {isRemovingFromPerson ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <UserMinus className="h-3.5 w-3.5" />
+              )}
+              {t('grid.removeFromPersonConfirmBtn')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Offline Library Root Remove Confirmation Dialog */}
+      <Dialog
+        open={confirmRemoveOfflineRoot && Boolean(activeRoot)}
+        onOpenChange={setConfirmRemoveOfflineRoot}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('grid.offlineRemoveConfirmTitle')}</DialogTitle>
+            <DialogDescription>
+              {t('grid.offlineRemoveConfirmDesc', { path: activeRoot?.path ?? '' })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex items-center justify-end gap-2 px-5 pb-5">
+            <Button
+              variant="default"
+              size="md"
+              onClick={() => setConfirmRemoveOfflineRoot(false)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="danger"
+              size="md"
+              onClick={() => {
+                if (activeRoot) {
+                  setConfirmRemoveOfflineRoot(false)
+                  void removeLibraryRoot(activeRoot.id)
+                }
+              }}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t('grid.offlineRemoveConfirmBtn')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Cover Avatar Picker Dialog */}
       <Dialog open={coverPickerOpen} onOpenChange={setCoverPickerOpen}>

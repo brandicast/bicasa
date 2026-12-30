@@ -2,14 +2,17 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
   EyeOff,
+  FolderOpen,
   Loader2,
   Pause,
   Play,
   Puzzle,
+  RefreshCw,
   ScanFace,
   UserMinus,
   Volume2,
@@ -21,7 +24,7 @@ import { projectFaceBbox } from '@/features/lightbox/faceProjection'
 import { PersonNameCombobox } from '@/features/people/PersonNameCombobox'
 import { useT } from '@/i18n'
 import { localizeFaceLabel, localizePlugin } from '@/i18n/localizeBackend'
-import { backend, withUrlParam } from '@/lib/backend'
+import { backend, pickDirectoryDialog, withUrlParam } from '@/lib/backend'
 import { cn, formatDuration, formatFileSize, getExtensionLabel, hasCropChanges, isLegacyVideoExt } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { MediaItem } from '@/types/bicasa'
@@ -424,17 +427,28 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
 
   const backendMode = useBicasaStore((s) => s.backendMode)
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
+  const isLoadingMedia = useBicasaStore((s) => s.isLoadingMedia)
   const showFaceOverlay = useBicasaStore((s) => s.showFaceOverlay)
   const isScanningSingleFace = useBicasaStore((s) => s.isScanningSingleFace)
   const persons = useBicasaStore((s) => s.persons)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
+  const folders = useBicasaStore((s) => s.folders)
+  const selectedPhotoFolderTrail = useBicasaStore((s) => s.selectedPhotoFolderTrail)
+  const libraryRoots = useBicasaStore((s) => s.libraryRoots)
+  const libraryRootStatuses = useBicasaStore((s) => s.libraryRootStatuses)
+  const isCheckingRoots = useBicasaStore((s) => s.isCheckingRoots)
   const plugins = useBicasaStore((s) => s.plugins)
   const editRecipes = useBicasaStore((s) => s.editRecipes)
 
   const openLightbox = useBicasaStore((s) => s.openLightbox)
+  const closeLightbox = useBicasaStore((s) => s.closeLightbox)
   const stepLightbox = useBicasaStore((s) => s.stepLightbox)
   const openSettings = useBicasaStore((s) => s.openSettings)
   const openWithExternalApp = useBicasaStore((s) => s.openWithExternalApp)
+  const recheckLibraryRoots = useBicasaStore((s) => s.recheckLibraryRoots)
+  const relocateLibraryRoot = useBicasaStore((s) => s.relocateLibraryRoot)
+  const relocateFolder = useBicasaStore((s) => s.relocateFolder)
+  const refreshFolder = useBicasaStore((s) => s.refreshFolder)
   const navigateToPersonDetail = useBicasaStore((s) => s.navigateToPersonDetail)
   const renamePerson = useBicasaStore((s) => s.renamePerson)
   const assignFaceToPerson = useBicasaStore((s) => s.assignFaceToPerson)
@@ -449,6 +463,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const [faceActionScope, setFaceActionScope] = useState<'group' | 'single'>('group')
   const [isDragging, setIsDragging] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
+  const [imageLoadError, setImageLoadError] = useState(false)
 
   const item = items.find((m) => m.id === lightboxMediaId) ?? null
   const visibleIds = items.map((m) => m.id)
@@ -486,8 +501,9 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     setFaceNameDraft('')
     setFaceActionScope('group')
     setIsDragging(false)
+    setImageLoadError(false)
     dragStartRef.current = null
-  }, [lightboxMediaId, setZoom, setPan])
+  }, [lightboxMediaId, item?.fullUrl, setZoom, setPan])
 
   // Auto-center active thumbnail inside filmstrip
   useEffect(() => {
@@ -681,12 +697,80 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     }
   }
 
-  if (!item) return null
+  if (!item) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] px-6 text-center">
+        {isLoadingMedia ? (
+          <>
+            <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
+            <p className="text-[12px] text-[var(--text-secondary)]">{t('lightbox.loadingPhoto')}</p>
+          </>
+        ) : (
+          <>
+            <AlertTriangle className="h-7 w-7 text-[var(--warning-text)]" />
+            <p className="text-[13px] font-medium text-[var(--text-primary)]">
+              {t('lightbox.mediaNotFoundTitle')}
+            </p>
+            <Button variant="default" size="sm" onClick={closeLightbox}>
+              {t('lightbox.backToGridBtn')}
+            </Button>
+          </>
+        )}
+      </div>
+    )
+  }
 
   const decoderPlugin = item.decoderPluginId
     ? plugins.find((p) => p.id === item.decoderPluginId)
     : undefined
   const isBlockedByMissingPlugin = Boolean(decoderPlugin && !decoderPlugin.enabled)
+
+  const owningRoot = (() => {
+    const folderRootId = folders[item.folderId]?.rootId
+    if (folderRootId) {
+      const hit = libraryRoots.find((r) => r.id === folderRootId)
+      if (hit) return hit
+    }
+    const normTarget = item.fullPath.replace(/\//g, '\\').toLowerCase()
+    let best: (typeof libraryRoots)[number] | null = null
+    let bestLen = -1
+    for (const r of libraryRoots) {
+      const normRoot = r.path.replace(/\//g, '\\').toLowerCase()
+      const prefix = normRoot.endsWith('\\') ? normRoot : `${normRoot}\\`
+      if (
+        (normTarget === normRoot || normTarget.startsWith(prefix)) &&
+        normRoot.length > bestLen
+      ) {
+        best = r
+        bestLen = normRoot.length
+      }
+    }
+    return best
+  })()
+  const owningRootStatus = owningRoot ? libraryRootStatuses[owningRoot.id] : undefined
+  const isOwningRootOffline = owningRootStatus === 'missing' || owningRootStatus === 'timeout'
+  const itemFolder = folders[item.folderId] ?? null
+  const trailLast =
+    selectedPhotoFolderTrail.length > 0 &&
+    selectedPhotoFolderTrail[selectedPhotoFolderTrail.length - 1].id === item.folderId
+      ? selectedPhotoFolderTrail[selectedPhotoFolderTrail.length - 1]
+      : null
+  const itemDirNorm = item.fullPath.replace(/\//g, '\\').replace(/\\[^\\]*$/, '')
+  const rootPathNorm = owningRoot ? owningRoot.path.replace(/\//g, '\\').replace(/\\+$/, '') : ''
+  const isSubfolderItem = itemFolder
+    ? itemFolder.parentId !== null
+    : selectedPhotoFolderTrail.length > 1 && Boolean(trailLast)
+      ? true
+      : Boolean(
+          owningRoot &&
+            itemDirNorm.length > 0 &&
+            itemDirNorm.toLowerCase() !== rootPathNorm.toLowerCase(),
+        )
+  const itemFolderName =
+    itemFolder?.name ??
+    trailLast?.name ??
+    itemDirNorm.split('\\').filter(Boolean).pop() ??
+    item.folderId
 
   const activePerson = activeFace?.personId
     ? persons.find((p) => p.id === activeFace.personId)
@@ -785,6 +869,99 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
           </div>
         ) : item.mediaType === 'video' ? (
           backendMode === 'tauri' ? <RealVideoPlayer key={item.id} item={item} /> : <MockVideoPlayer item={item} />
+        ) : isOwningRootOffline || imageLoadError ? (
+          <div className="mx-6 flex max-w-md flex-col items-center rounded-[12px] border border-[var(--warning-border)] bg-[var(--bg-sidebar)] p-7 text-center shadow-2xl">
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--warning-soft)] text-[var(--warning-text)] ring-1 ring-[var(--warning-border)]">
+              <AlertTriangle className="h-6 w-6" />
+            </div>
+            <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+              {isOwningRootOffline
+                ? owningRootStatus === 'timeout'
+                  ? t('lightbox.offlineTimeoutTitle')
+                  : t('lightbox.offlineMissingTitle')
+                : t('lightbox.imageLoadErrorTitle')}
+            </h3>
+            <p className="mt-2 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              {isOwningRootOffline
+                ? owningRootStatus === 'timeout'
+                  ? t('lightbox.offlineTimeoutDesc')
+                  : t('lightbox.offlineMissingDesc')
+                : t('lightbox.imageLoadErrorDesc')}
+            </p>
+            <p
+              className="mt-2 w-full truncate rounded-[6px] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]"
+              title={item.fullPath}
+            >
+              {item.fullPath}
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+              {isOwningRootOffline && owningRoot && backendMode === 'tauri' ? (
+                <>
+                  <Button
+                    variant="primary"
+                    onClick={async () => {
+                      const picked = await pickDirectoryDialog(
+                        t('settings.relocateRootDialogTitleNamed', { name: owningRoot.label }),
+                      )
+                      if (picked) {
+                        const ok = await relocateLibraryRoot(owningRoot.id, picked)
+                        if (ok) setImageLoadError(false)
+                      }
+                    }}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {t('lightbox.relocateRootBtn', { name: owningRoot.label })}
+                  </Button>
+                  <Button
+                    variant="default"
+                    disabled={isCheckingRoots}
+                    onClick={async () => {
+                      await recheckLibraryRoots()
+                      setImageLoadError(false)
+                    }}
+                  >
+                    <RefreshCw className={cn('h-3.5 w-3.5', isCheckingRoots && 'animate-spin')} />
+                    {t('grid.offlineRecheckBtn')}
+                  </Button>
+                </>
+              ) : backendMode === 'tauri' ? (
+                <>
+                  {isSubfolderItem && (
+                    <Button
+                      variant="primary"
+                      onClick={async () => {
+                        const picked = await pickDirectoryDialog(
+                          t('settings.relocateFolderDialogTitleNamed', { name: itemFolderName }),
+                        )
+                        if (picked) {
+                          const ok = await relocateFolder(item.folderId, picked)
+                          if (ok) setImageLoadError(false)
+                        }
+                      }}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      {t('lightbox.relocateFolderBtn', { name: itemFolderName })}
+                    </Button>
+                  )}
+                  <Button
+                    variant="default"
+                    onClick={() => refreshFolder(item.folderId)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    {t('lightbox.refreshFolderBtn')}
+                  </Button>
+                  <Button variant="ghost" onClick={() => setImageLoadError(false)}>
+                    {t('lightbox.retryLoadBtn')}
+                  </Button>
+                </>
+              ) : (
+                <Button variant="default" onClick={() => setImageLoadError(false)}>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {t('lightbox.retryLoadBtn')}
+                </Button>
+              )}
+            </div>
+          </div>
         ) : (
           <div
             className="relative flex h-full w-full min-w-0 items-center justify-center px-10 py-4"
@@ -798,6 +975,7 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
                 src={item.fullUrl}
                 alt={item.filename}
                 draggable={false}
+                onError={() => setImageLoadError(true)}
                 className="block max-h-[calc(100vh-156px)] max-w-full w-auto h-auto rounded-[2px] object-contain shadow-[0_24px_80px_rgba(0,0,0,0.65)]"
                 style={
                   backendMode === 'mock' && isEdited && recipe

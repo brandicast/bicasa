@@ -158,7 +158,7 @@ pub fn scan_folder_shallow_with_threads(
     let folder = {
         let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         queries::get_folder(&conn, folder_id)?
-            .ok_or_else(|| format!("Folder {} not found", folder_id))?
+            .ok_or_else(|| "ERR_FOLDER_NOT_FOUND: 找不到指定的資料夾".to_string())?
     };
 
     if !force_refresh && folder.last_scanned_at.is_some() {
@@ -278,6 +278,7 @@ pub fn scan_folder_shallow_with_threads(
     let updated_count = indexed_payloads.len();
     let now = queries::now_iso();
 
+    let mut orphan_thumbs: Vec<String> = Vec::new();
     let children = {
         let mut conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -308,6 +309,28 @@ pub fn scan_folder_shallow_with_threads(
             };
             for (cid, cpath) in existing_dirs {
                 if !seen_dir_paths.contains(&cpath) {
+                    {
+                        let mut thumb_stmt = tx
+                            .prepare(
+                                "WITH RECURSIVE sub(id) AS (
+                                    SELECT ?1
+                                    UNION ALL
+                                    SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                                 )
+                                 SELECT fc.thumb_path
+                                 FROM faces fc
+                                 JOIN media_items m ON m.id = fc.media_id
+                                 WHERE m.folder_id IN (SELECT id FROM sub)
+                                   AND fc.thumb_path IS NOT NULL AND fc.thumb_path != ''",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let rows = thumb_stmt
+                            .query_map(params![cid], |r| r.get::<_, String>(0))
+                            .map_err(|e| e.to_string())?;
+                        for r in rows.flatten() {
+                            orphan_thumbs.push(r);
+                        }
+                    }
                     tx.execute(
                         "WITH RECURSIVE sub(id) AS (
                             SELECT ?1
@@ -394,6 +417,20 @@ pub fn scan_folder_shallow_with_threads(
         if force_refresh {
             for (epath, (mid, _, _)) in &existing_media {
                 if !seen_file_paths.contains(epath) {
+                    {
+                        let mut thumb_stmt = tx
+                            .prepare(
+                                "SELECT thumb_path FROM faces
+                                 WHERE media_id = ?1 AND thumb_path IS NOT NULL AND thumb_path != ''",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let rows = thumb_stmt
+                            .query_map(params![mid], |r| r.get::<_, String>(0))
+                            .map_err(|e| e.to_string())?;
+                        for r in rows.flatten() {
+                            orphan_thumbs.push(r);
+                        }
+                    }
                     tx.execute(
                         "DELETE FROM media_fts WHERE media_id = ?1",
                         params![mid.to_string()],
@@ -417,7 +454,182 @@ pub fn scan_folder_shallow_with_threads(
         queries::list_child_folders(&conn, folder_id)?
     };
 
+    if !orphan_thumbs.is_empty() {
+        crate::ai::pipeline::delete_orphan_face_thumbs(
+            &state.current_face_thumbs_dir(),
+            &orphan_thumbs,
+        );
+    }
+
     Ok((children, updated_count))
+}
+
+pub struct RefreshFolderOutcome {
+    pub children: Vec<FolderDto>,
+    pub updated_count: usize,
+    pub removed: bool,
+    pub parent_folder_id: Option<i64>,
+    pub folder_name: Option<String>,
+}
+
+/// Deletes a non-root folder subtree's `media_fts` rows and `folders` rows (cascading `media_items`,
+/// `faces`, `edit_recipes`), returning orphan `face_thumbs` relative paths to clean up outside the DB lock.
+pub fn delete_folder_subtree_tx(
+    conn: &rusqlite::Connection,
+    folder_id: i64,
+) -> Result<Vec<String>, String> {
+    let orphan_thumbs: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "WITH RECURSIVE sub(id) AS (
+                    SELECT ?1
+                    UNION ALL
+                    SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                 )
+                 SELECT fc.thumb_path
+                 FROM faces fc
+                 JOIN media_items m ON m.id = fc.media_id
+                 WHERE m.folder_id IN (SELECT id FROM sub)
+                   AND fc.thumb_path IS NOT NULL AND fc.thumb_path != ''",
+            )
+            .map_err(|e| format!("查詢子資料夾頭像快取失敗：{}", e))?;
+        let rows = stmt
+            .query_map(params![folder_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("讀取子資料夾頭像快取失敗：{}", e))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    conn.execute(
+        "WITH RECURSIVE sub(id) AS (
+            SELECT ?1
+            UNION ALL
+            SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+         )
+         DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
+            SELECT id FROM media_items WHERE folder_id IN (SELECT id FROM sub)
+         )",
+        params![folder_id],
+    )
+    .map_err(|e| format!("清除子資料夾搜尋索引失敗：{}", e))?;
+
+    conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
+        .map_err(|e| format!("刪除失效子資料夾失敗：{}", e))?;
+
+    Ok(orphan_thumbs)
+}
+
+/// Refreshes a folder with structured handling for missing/deleted subfolders and offline roots.
+/// - Missing DB row -> `ERR_FOLDER_NOT_FOUND`
+/// - Missing root dir (`parent_id IS NULL`) -> `ERR_ROOT_OFFLINE` (never deletes root DB data!)
+/// - Missing subfolder while parent/root is online -> deletes stale subtree + orphan face thumbs, returns `removed = true`
+pub fn refresh_folder_with_cleanup(
+    state: &AppState,
+    folder_id: i64,
+) -> Result<RefreshFolderOutcome, String> {
+    let info = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let Some(folder) = queries::get_folder(&conn, folder_id)? else {
+            return Err("ERR_FOLDER_NOT_FOUND: 找不到指定的資料夾".to_string());
+        };
+        let root_path: Option<String> = conn
+            .query_row(
+                "SELECT path FROM library_roots WHERE id = ?1",
+                params![folder.root_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let parent_path: Option<String> = match folder.parent_id {
+            Some(pid) => conn
+                .query_row(
+                    "SELECT full_path FROM folders WHERE id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .ok(),
+            None => None,
+        };
+        (folder, root_path, parent_path)
+    };
+
+    let (folder, root_path_opt, parent_path_opt) = info;
+    if !Path::new(&folder.full_path).is_dir() {
+        let Some(parent_id) = folder.parent_id else {
+            return Err(format!(
+                "ERR_ROOT_OFFLINE: 無法存取圖庫根目錄「{}」",
+                folder.full_path
+            ));
+        };
+        let parent_online = parent_path_opt
+            .as_deref()
+            .map(|p| Path::new(p).is_dir())
+            .unwrap_or(false);
+        let root_online = root_path_opt
+            .as_deref()
+            .map(|p| Path::new(p).is_dir())
+            .unwrap_or(false);
+        if !parent_online && !root_online {
+            return Err(
+                "ERR_ROOT_OFFLINE: 所屬圖庫根目錄目前離線或無法存取".to_string(),
+            );
+        }
+
+        let orphan_thumbs = {
+            let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| format!("開始清理失效資料夾交易失敗：{}", e))?;
+            let tx_res = (|| -> Result<Vec<String>, String> {
+                let orphans = delete_folder_subtree_tx(&conn, folder_id)?;
+                let has_sub: i64 = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM folders WHERE parent_id = ?1)",
+                        params![parent_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                conn.execute(
+                    "UPDATE folders SET has_subfolders = ?2 WHERE id = ?1",
+                    params![parent_id, has_sub],
+                )
+                .map_err(|e| format!("更新父層資料夾標記失敗：{}", e))?;
+                Ok(orphans)
+            })();
+            match tx_res {
+                Ok(o) => {
+                    conn.execute_batch("COMMIT;")
+                        .map_err(|e| format!("提交清理失效資料夾交易失敗：{}", e))?;
+                    o
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        };
+
+        if !orphan_thumbs.is_empty() {
+            crate::ai::pipeline::delete_orphan_face_thumbs(
+                &state.current_face_thumbs_dir(),
+                &orphan_thumbs,
+            );
+        }
+
+        return Ok(RefreshFolderOutcome {
+            children: Vec::new(),
+            updated_count: 0,
+            removed: true,
+            parent_folder_id: Some(parent_id),
+            folder_name: Some(folder.name),
+        });
+    }
+
+    let (children, updated_count) = scan_folder_shallow(state, folder_id, true)?;
+    Ok(RefreshFolderOutcome {
+        children,
+        updated_count,
+        removed: false,
+        parent_folder_id: folder.parent_id,
+        folder_name: Some(folder.name),
+    })
 }
 
 /// Optional background recursive BFS indexer for a library root.
@@ -835,6 +1047,75 @@ mod tests {
         drop(conn);
         drop(state);
 
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn refresh_folder_with_cleanup_removes_deleted_subfolder_and_preserves_parent_and_root() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_base = std::env::temp_dir().join(format!(
+            "bicasa_refresh_clean_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let lib_dir = temp_base.join("library");
+        let sub_dir = lib_dir.join("DeletedSub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+            .save(sub_dir.join("x.png"))
+            .unwrap();
+
+        let state = AppState::for_test(&temp_base).unwrap();
+        let root = {
+            let conn = state.db.lock().unwrap();
+            queries::insert_library_root(&conn, &lib_dir.to_string_lossy()).unwrap()
+        };
+        let root_fid = root.root_folder_id.unwrap();
+        let (children, _) = scan_folder_shallow(&state, root_fid, true).unwrap();
+        let sub_fid = children[0].id;
+        let _ = scan_folder_shallow(&state, sub_fid, true).unwrap();
+
+        // Delete subfolder from disk, parent/root remains online
+        std::fs::remove_dir_all(&sub_dir).unwrap();
+        let out = refresh_folder_with_cleanup(&state, sub_fid).unwrap();
+        assert!(out.removed);
+        assert_eq!(out.folder_name.as_deref(), Some("DeletedSub"));
+        assert_eq!(out.parent_folder_id, Some(root_fid));
+
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(queries::get_folder(&conn, sub_fid).unwrap().is_none());
+            assert!(queries::get_folder(&conn, root_fid).unwrap().is_some());
+            let media_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM media_items", [], |r| r.get(0))
+                .unwrap();
+            let fts_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM media_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!((media_cnt, fts_cnt), (0, 0));
+        }
+
+        // Calling on deleted folder ID returns ERR_FOLDER_NOT_FOUND
+        assert!(refresh_folder_with_cleanup(&state, sub_fid)
+            .err()
+            .unwrap()
+            .starts_with("ERR_FOLDER_NOT_FOUND:"));
+
+        // Deleting root directory itself must NEVER delete root row from DB
+        std::fs::remove_dir_all(&lib_dir).unwrap();
+        assert!(refresh_folder_with_cleanup(&state, root_fid)
+            .err()
+            .unwrap()
+            .starts_with("ERR_ROOT_OFFLINE:"));
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(queries::get_folder(&conn, root_fid).unwrap().is_some());
+        }
+
+        drop(state);
         let _ = std::fs::remove_dir_all(&temp_base);
     }
 }

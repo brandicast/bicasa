@@ -6,22 +6,27 @@ import type {
   AiProviderStatus,
   BatchExportPreview,
   BatchExportProgress,
+  BatchRemovePersonMediaResult,
   ClusterStats,
   ClusterStrictness,
   CropRecipe,
   CustomLocalePack,
+  DbBackupResult,
   ExifInfo,
   FaceBbox,
   FaceScanCounts,
   FaceScanProgress,
   FolderNode,
   LibraryRoot,
+  LibraryRootAvailability,
   LocaleMeta,
   MediaItem,
   ModelDownloadProgress,
   Person,
   PersonFilterMode,
   PluginManifest,
+  RelocateFolderResult,
+  RelocateRootResult,
   SortOption,
   StorageMigrationProgress,
   StorageOverview,
@@ -121,6 +126,9 @@ export interface ScanProgressPayload {
 export interface RefreshFolderResult {
   children: BackendFolder[]
   updatedCount: number
+  removed: boolean
+  parentFolderId: number | null
+  folderName: string | null
 }
 
 export interface LibraryStats {
@@ -375,6 +383,29 @@ export async function saveJsonFileDialog(
   return typeof picked === 'string' ? picked : null
 }
 
+export function formatBackupDefaultFilename(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const yyyy = now.getFullYear()
+  const mm = pad(now.getMonth() + 1)
+  const dd = pad(now.getDate())
+  const hh = pad(now.getHours())
+  const min = pad(now.getMinutes())
+  return `bicasa-backup-${yyyy}${mm}${dd}-${hh}${min}.db`
+}
+
+export async function saveDbBackupDialog(
+  defaultFilename: string,
+  title: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null
+  const picked = await saveDialog({
+    title,
+    defaultPath: defaultFilename,
+    filters: [{ name: t('common.dbFilterName'), extensions: ['db'] }],
+  })
+  return typeof picked === 'string' ? picked : null
+}
+
 export async function pickJsonFileDialog(title: string): Promise<string | null> {
   if (!isTauriRuntime()) return null
   const picked = await openDialog({
@@ -419,6 +450,21 @@ export const backend = {
   getLibraryStats: () => invoke<LibraryStats>('get_library_stats'),
   addLibraryRoot: (path: string) => invoke<BackendLibraryRoot>('add_library_root', { path }),
   removeLibraryRoot: (rootId: number) => invoke<void>('remove_library_root', { rootId }),
+  checkLibraryRootsAvailability: () =>
+    invoke<LibraryRootAvailability[]>('check_library_roots_availability'),
+  relocateLibraryRoot: (rootId: number, newPath: string) =>
+    invoke<RelocateRootResult>('relocate_library_root', { rootId, newPath }),
+  relocateFolder: (folderId: number, newPath: string) =>
+    invoke<RelocateFolderResult>('relocate_folder', { folderId, newPath }),
+  openFolderInExplorer: (folderId: number) =>
+    invoke<void>('open_folder_in_explorer', { folderId }),
+  batchRemoveMediaFromPerson: (personId: number, mediaIds: number[]) =>
+    invoke<BatchRemovePersonMediaResult>('batch_remove_media_from_person', {
+      personId,
+      mediaIds,
+    }),
+  backupDatabaseToPath: (destPath: string) =>
+    invoke<DbBackupResult>('backup_database_to_path', { destPath }),
   getFolderChildren: (folderId: number | null, forceRefresh = false) =>
     invoke<BackendFolder[]>('get_folder_children', { folderId, forceRefresh }),
   getFolderAncestors: (folderId: number) =>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -25,6 +26,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { BICASA_THEMES, getLocalizedThemeName } from '@/lib/themes'
 import { useT } from '@/i18n'
+import { pickDirectoryDialog } from '@/lib/backend'
 import bicasaIcon from '@/assets/bicasa-icon-64.png'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
@@ -63,6 +65,7 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
   const backendMode = useBicasaStore((s) => s.backendMode)
   const folder = useBicasaStore((s) => s.folders[folderId])
   const folders = useBicasaStore((s) => s.folders)
+  const libraryRootStatuses = useBicasaStore((s) => s.libraryRootStatuses)
   const expandedFolders = useBicasaStore((s) => s.expandedFolders)
   const activeView = useBicasaStore((s) => s.activeView)
   const activeFolderId = useBicasaStore((s) => s.activeFolderId)
@@ -70,6 +73,10 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
   const toggleFolderExpanded = useBicasaStore((s) => s.toggleFolderExpanded)
   const navigateToFolder = useBicasaStore((s) => s.navigateToFolder)
   const refreshFolder = useBicasaStore((s) => s.refreshFolder)
+  const recheckLibraryRoots = useBicasaStore((s) => s.recheckLibraryRoots)
+  const relocateLibraryRoot = useBicasaStore((s) => s.relocateLibraryRoot)
+  const relocateFolder = useBicasaStore((s) => s.relocateFolder)
+  const openFolderInExplorer = useBicasaStore((s) => s.openFolderInExplorer)
   const startFaceScan = useBicasaStore((s) => s.startFaceScan)
   const pushToast = useBicasaStore((s) => s.pushToast)
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
@@ -95,16 +102,25 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
   const isActive = activeView === 'folder' && activeFolderId === folder.id
   const isRefreshing = refreshingFolderId === folder.id
   const isRoot = folder.parentId === null
+  const owningRootStatus = libraryRootStatuses[folder.rootId]
+  const isOwningRootOffline =
+    owningRootStatus === 'missing' || owningRootStatus === 'timeout'
+  const rootStatus = isRoot ? owningRootStatus : undefined
+  const isRootOffline = isRoot && isOwningRootOffline
   const isOnTrail = trailInfo.trailIdSet.has(folder.id)
   const isTrailFocus = trailInfo.deepestVisibleId === folder.id
   const isTrailTarget = isTrailFocus && folder.id === trailInfo.targetId
   const isTrailAncestor = isOnTrail && !isTrailFocus
   const trailSubpath = trailInfo.relativeSubpathById.get(folder.id)
-  const rowTitle = isTrailTarget
-    ? t('sidebar.trailTargetTitle', { path: folder.fullPath })
-    : isTrailFocus && trailSubpath
-      ? t('sidebar.trailFocusTitle', { subpath: trailSubpath })
-      : folder.fullPath
+  const rowTitle = isRootOffline
+    ? rootStatus === 'timeout'
+      ? t('sidebar.rootTimeoutTooltip', { path: folder.fullPath })
+      : t('sidebar.rootMissingTooltip', { path: folder.fullPath })
+    : isTrailTarget
+      ? t('sidebar.trailTargetTitle', { path: folder.fullPath })
+      : isTrailFocus && trailSubpath
+        ? t('sidebar.trailFocusTitle', { subpath: trailSubpath })
+        : folder.fullPath
   const displayCount =
     backendMode === 'tauri'
       ? (folder.subtreeMediaCount ?? folder.directMediaCount ?? 0)
@@ -178,12 +194,16 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
         </button>
 
         {isRoot ? (
-          <HardDrive
-            className={cn(
-              'h-3.5 w-3.5 shrink-0',
-              isActive || isTrailFocus ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
-            )}
-          />
+          isRootOffline ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--warning-text)]" />
+          ) : (
+            <HardDrive
+              className={cn(
+                'h-3.5 w-3.5 shrink-0',
+                isActive || isTrailFocus ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
+              )}
+            />
+          )
         ) : isExpanded && hasChildren ? (
           <FolderOpen
             className={cn(
@@ -200,7 +220,9 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
           />
         )}
 
-        <span className="min-w-0 flex-1 truncate">{folder.name}</span>
+        <span className={cn('min-w-0 flex-1 truncate', isRootOffline && 'opacity-75')}>
+          {folder.name}
+        </span>
 
         {isTrailTarget ? (
           <span
@@ -245,9 +267,43 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
           className="fixed z-50 min-w-[200px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 shadow-2xl backdrop-blur-md"
           style={{
             left: Math.min(ctxMenu.x, window.innerWidth - 216),
-            top: Math.min(ctxMenu.y, window.innerHeight - 132),
+            top: Math.min(ctxMenu.y, window.innerHeight - (isRootOffline ? 240 : 210)),
           }}
         >
+          {isRootOffline && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCtxMenu(null)
+                  void recheckLibraryRoots()
+                }}
+                className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--warning-text)] hover:bg-[var(--warning-soft)] cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                {t('sidebar.recheckConnection')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={async () => {
+                  setCtxMenu(null)
+                  const picked = await pickDirectoryDialog(
+                    t('settings.relocateRootDialogTitleNamed', { name: folder.name }),
+                  )
+                  if (picked) {
+                    await relocateLibraryRoot(folder.rootId, picked)
+                  }
+                }}
+                className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+              >
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                {t('sidebar.relocateRootFolder')}
+              </button>
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+            </>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -260,6 +316,25 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
             <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             {t('sidebar.refreshFolder')}
           </button>
+          {!isRoot && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={async () => {
+                setCtxMenu(null)
+                const picked = await pickDirectoryDialog(
+                  t('settings.relocateFolderDialogTitleNamed', { name: folder.name }),
+                )
+                if (picked) {
+                  await relocateFolder(folder.id, picked)
+                }
+              }}
+              className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            >
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              {t('sidebar.relocateSubfolder')}
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -277,6 +352,20 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
             <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             {t('sidebar.copyPath')}
           </button>
+          {!isOwningRootOffline && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setCtxMenu(null)
+                void openFolderInExplorer(folder.id)
+              }}
+              className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            >
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              {t('sidebar.openInExplorer')}
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

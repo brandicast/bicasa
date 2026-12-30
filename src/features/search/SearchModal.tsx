@@ -6,6 +6,7 @@ import { localizePersonName } from '@/i18n/localizeBackend'
 import { backend, mapMediaToUi, mapPersonToUi } from '@/lib/backend'
 import { cn, formatShortDate } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
+import type { CropRecipe, MediaItem } from '@/types/bicasa'
 
 type SearchScope = 'all' | 'keyword' | 'people'
 
@@ -17,6 +18,8 @@ interface SearchHit {
   thumbUrl: string
   isVideo?: boolean
   mediaId?: string
+  mediaItem?: MediaItem
+  editRecipe?: CropRecipe | null
   personId?: string
 }
 
@@ -28,6 +31,7 @@ export function SearchModal() {
   const mediaItems = useBicasaStore((s) => s.mediaItems)
   const persons = useBicasaStore((s) => s.persons)
   const openLightbox = useBicasaStore((s) => s.openLightbox)
+  const openMediaFromSearch = useBicasaStore((s) => s.openMediaFromSearch)
   const navigateToPersonDetail = useBicasaStore((s) => s.navigateToPersonDetail)
 
   const [query, setQuery] = useState('')
@@ -92,7 +96,7 @@ export function SearchModal() {
           .then((rows) => {
             if (cancelled) return
             const mapped = rows.map((r) => {
-              const { item } = mapMediaToUi(r)
+              const { item, recipe } = mapMediaToUi(r)
               return {
                 id: `media-${item.id}`,
                 kind: 'media' as const,
@@ -101,6 +105,8 @@ export function SearchModal() {
                 thumbUrl: item.thumbUrl,
                 isVideo: item.mediaType === 'video',
                 mediaId: item.id,
+                mediaItem: item,
+                editRecipe: recipe,
               }
             })
             setRemoteMediaHits(mapped)
@@ -172,6 +178,7 @@ export function SearchModal() {
           thumbUrl: m.thumbUrl,
           isVideo: m.mediaType === 'video',
           mediaId: m.id,
+          mediaItem: m,
         })
       }
     }
@@ -188,8 +195,12 @@ export function SearchModal() {
     setSearchOpen(false)
     if (hit.kind === 'person' && hit.personId) {
       navigateToPersonDetail(hit.personId)
-    } else if (hit.kind === 'media' && hit.mediaId) {
-      openLightbox(hit.mediaId)
+    } else if (hit.kind === 'media') {
+      if (hit.mediaItem) {
+        openMediaFromSearch(hit.mediaItem, hit.editRecipe ?? undefined)
+      } else if (hit.mediaId) {
+        openLightbox(hit.mediaId)
+      }
     }
   }
 

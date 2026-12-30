@@ -661,8 +661,16 @@ pub fn search_media_fts(
         return list_media(conn, "favorites", None, false, "date-desc", limit);
     }
 
-    // Build prefix-safe FTS5 query tokens, plus fallback LIKE for CJK substrings
-    let like_pattern = format!("%{}%", cleaned);
+    let max_items = limit.max(0) as usize;
+    let mut merged: Vec<MediaItemDto> = Vec::new();
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    // Build prefix-safe FTS5 query tokens, then ALWAYS merge LIKE fallback for CJK & EXIF taken_at/exif_json
+    let escaped_like = cleaned
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like_pattern = format!("%{}%", escaped_like);
     let tokens: Vec<String> = cleaned
         .split_whitespace()
         .map(|t| t.replace('"', "").replace('\'', ""))
@@ -687,16 +695,19 @@ pub fn search_media_fts(
             )
             .map_err(|e| e.to_string())?;
 
-        let results: Vec<MediaItemDto> = match stmt.query_map(params![fts_query, limit], map_media_row) {
-            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
+        if let Ok(rows) = stmt.query_map(params![fts_query, limit], map_media_row) {
+            for item in rows.flatten() {
+                if seen.insert(item.id) {
+                    merged.push(item);
+                    if merged.len() >= max_items {
+                        return Ok(merged);
+                    }
+                }
+            }
         };
-        if !results.is_empty() {
-            return Ok(results);
-        }
     }
 
-    // Fallback substring LIKE (especially helpful for CJK multi-character paths like 旅遊照片 or 1963)
+    // Always supplement with substring LIKE (EXIF taken_at/exif_json & CJK multi-character paths)
     let mut stmt = conn
         .prepare(
             "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
@@ -705,10 +716,10 @@ pub fn search_media_fts(
                     r.steps_json, m.face_scan_status
              FROM media_items m
              LEFT JOIN edit_recipes r ON r.media_id = m.id
-             WHERE m.filename LIKE ?1
-                OR m.full_path LIKE ?1
-                OR COALESCE(m.taken_at, '') LIKE ?1
-                OR COALESCE(m.exif_json, '') LIKE ?1
+             WHERE m.filename LIKE ?1 ESCAPE '\\'
+                OR m.full_path LIKE ?1 ESCAPE '\\'
+                OR COALESCE(m.taken_at, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(m.exif_json, '') LIKE ?1 ESCAPE '\\'
              ORDER BY COALESCE(m.taken_at, '') DESC
              LIMIT ?2",
         )
@@ -717,7 +728,16 @@ pub fn search_media_fts(
     let iter = stmt
         .query_map(params![like_pattern, limit], map_media_row)
         .map_err(|e| e.to_string())?;
-    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    for row in iter {
+        let item = row.map_err(|e| e.to_string())?;
+        if seen.insert(item.id) {
+            merged.push(item);
+            if merged.len() >= max_items {
+                break;
+            }
+        }
+    }
+    Ok(merged)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1581,6 +1601,766 @@ pub fn reset_error_face_scans(conn: &Connection) -> Result<u64, String> {
     Ok(changed as u64)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRootStatusDto {
+    pub root_id: i64,
+    pub root_folder_id: Option<i64>,
+    pub path: String,
+    pub status: String, // "online" | "missing" | "timeout"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelocateRootResultDto {
+    pub root_id: i64,
+    pub old_path: String,
+    pub new_path: String,
+    pub updated_folders: u64,
+    pub updated_media: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelocateFolderResultDto {
+    pub folder_id: i64,
+    pub root_id: i64,
+    pub old_path: String,
+    pub new_path: String,
+    pub updated_folders: u64,
+    pub updated_media: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRemovePersonMediaResultDto {
+    pub removed_faces: u64,
+    pub affected_media: u64,
+    pub person_deleted: bool,
+    pub new_person_id: Option<i64>,
+}
+
+/// Remaps `target` from `old_root` prefix to `new_root` prefix with Windows case-insensitive
+/// boundary-safe matching and UTF-8 `char_indices` slicing (never splits multi-byte chars or
+/// matches sibling prefixes like `D:\Photos` against `D:\Photos2\a.jpg`).
+pub fn remap_path_prefix(old_root: &str, new_root: &str, target: &str) -> Option<String> {
+    let old_norm = normalize_root_path(old_root);
+    let new_norm = normalize_root_path(new_root);
+    let target_norm = normalize_root_path(target);
+    if old_norm.is_empty() || new_norm.is_empty() || target_norm.is_empty() {
+        return None;
+    }
+
+    let mut target_iter = target_norm.char_indices().peekable();
+    for oc in old_norm.chars() {
+        let Some((_, tc)) = target_iter.next() else {
+            return None;
+        };
+        if !oc.to_lowercase().eq(tc.to_lowercase()) {
+            return None;
+        }
+    }
+
+    let next_byte = target_iter
+        .peek()
+        .map(|&(i, _)| i)
+        .unwrap_or(target_norm.len());
+    let rest = &target_norm[next_byte..];
+    if rest.is_empty() {
+        return Some(new_norm);
+    }
+
+    let rel = if old_norm.ends_with('\\') {
+        rest.trim_start_matches('\\')
+    } else if rest.starts_with('\\') {
+        rest.trim_start_matches('\\')
+    } else {
+        return None;
+    };
+
+    if rel.is_empty() {
+        Some(new_norm)
+    } else if new_norm.ends_with('\\') {
+        Some(format!("{}{}", new_norm, rel))
+    } else {
+        Some(format!("{}\\{}", new_norm, rel))
+    }
+}
+
+/// Atomically rewrites a library root's path, label, descendant `folders.full_path`,
+/// `media_items.full_path`, and `media_fts.folder_path` inside `BEGIN IMMEDIATE ... COMMIT`.
+/// Uses a two-phase sentinel prefix update to avoid transient `UNIQUE` collisions when
+/// old and new paths overlap. Never alters `media_items.id`, `is_favorite`, `edit_recipes`,
+/// `faces`, `persons`, or `face_scan_status`.
+pub fn relocate_library_root_tx(
+    conn: &Connection,
+    root_id: i64,
+    new_path_raw: &str,
+) -> Result<RelocateRootResultDto, String> {
+    let new_norm = normalize_root_path(new_path_raw);
+    if new_norm.is_empty() {
+        return Err("ERR_RELOCATE_NOT_DIR: 所選資料夾路徑無效".to_string());
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("無法開始重新定位圖庫交易：{}", e))?;
+
+    let tx_res = (|| -> Result<RelocateRootResultDto, String> {
+        let old_path: Option<String> = conn
+            .query_row(
+                "SELECT path FROM library_roots WHERE id = ?1",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("查詢圖庫根目錄失敗：{}", e))?;
+
+        let Some(old_path) = old_path else {
+            return Err("ERR_RELOCATE_NOT_FOUND: 找不到指定的圖庫根目錄".to_string());
+        };
+
+        if old_path == new_norm {
+            return Ok(RelocateRootResultDto {
+                root_id,
+                old_path,
+                new_path: new_norm,
+                updated_folders: 0,
+                updated_media: 0,
+            });
+        }
+
+        let new_label = Path::new(&new_norm)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| new_norm.clone());
+
+        conn.execute(
+            "UPDATE library_roots SET path = ?2, label = ?3 WHERE id = ?1",
+            params![root_id, new_norm, new_label],
+        )
+        .map_err(|e| format!("更新圖庫根目錄路徑失敗：{}", e))?;
+
+        conn.execute(
+            "UPDATE folders SET name = ?2 WHERE root_id = ?1 AND parent_id IS NULL",
+            params![root_id, new_label],
+        )
+        .map_err(|e| format!("更新根資料夾名稱失敗：{}", e))?;
+
+        // 1. Collect & remap folders under this root
+        let folder_rows: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, full_path FROM folders WHERE root_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut remapped_folders: Vec<(i64, String)> = Vec::with_capacity(folder_rows.len());
+        let mut folder_new_path_map: HashMap<i64, String> = HashMap::with_capacity(folder_rows.len());
+        for (fid, old_fp) in folder_rows {
+            let new_fp = remap_path_prefix(&old_path, &new_norm, &old_fp).unwrap_or(old_fp);
+            folder_new_path_map.insert(fid, new_fp.clone());
+            remapped_folders.push((fid, new_fp));
+        }
+
+        // Two-phase UNIQUE-safe update for folders.full_path
+        for (fid, _) in &remapped_folders {
+            let sentinel = format!("__bicasa_reloc_f_{}_{}", root_id, fid);
+            conn.execute(
+                "UPDATE folders SET full_path = ?2 WHERE id = ?1",
+                params![fid, sentinel],
+            )
+            .map_err(|e| format!("暫存重寫資料夾路徑失敗：{}", e))?;
+        }
+        for (fid, new_fp) in &remapped_folders {
+            conn.execute(
+                "UPDATE folders SET full_path = ?2 WHERE id = ?1",
+                params![fid, new_fp],
+            )
+            .map_err(|e| format!("更新資料夾路徑失敗：{}", e))?;
+        }
+        let updated_folders = remapped_folders.len() as u64;
+
+        // 2. Capture existing media_fts extra columns before deleting them
+        let mut fts_extras: HashMap<i64, (String, String, String)> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT CAST(media_id AS INTEGER), camera_model, tags_text, ai_caption
+                     FROM media_fts
+                     WHERE CAST(media_id AS INTEGER) IN (
+                         SELECT m.id FROM media_items m
+                         JOIN folders f ON f.id = m.folder_id
+                         WHERE f.root_id = ?1
+                     )",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![root_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        (
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        ),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in iter.flatten() {
+                fts_extras.insert(row.0, row.1);
+            }
+        }
+
+        // 3. Collect & remap media_items under this root
+        let media_rows: Vec<(i64, i64, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.folder_id, m.full_path, m.filename
+                     FROM media_items m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE f.root_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![root_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| e.to_string())?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut remapped_media: Vec<(i64, i64, String, String)> =
+            Vec::with_capacity(media_rows.len());
+        for (mid, fid, old_mp, filename) in media_rows {
+            let new_mp = remap_path_prefix(&old_path, &new_norm, &old_mp).unwrap_or(old_mp);
+            remapped_media.push((mid, fid, new_mp, filename));
+        }
+
+        // Two-phase UNIQUE-safe update for media_items.full_path
+        for (mid, _, _, _) in &remapped_media {
+            let sentinel = format!("__bicasa_reloc_m_{}_{}", root_id, mid);
+            conn.execute(
+                "UPDATE media_items SET full_path = ?2 WHERE id = ?1",
+                params![mid, sentinel],
+            )
+            .map_err(|e| format!("暫存重寫媒體路徑失敗：{}", e))?;
+        }
+        for (mid, _, new_mp, _) in &remapped_media {
+            conn.execute(
+                "UPDATE media_items SET full_path = ?2 WHERE id = ?1",
+                params![mid, new_mp],
+            )
+            .map_err(|e| format!("更新媒體路徑失敗：{}", e))?;
+        }
+        let updated_media = remapped_media.len() as u64;
+
+        // 4. Rebuild media_fts rows for all affected media items so folder_path search stays fresh
+        conn.execute(
+            "DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
+                SELECT m.id FROM media_items m
+                JOIN folders f ON f.id = m.folder_id
+                WHERE f.root_id = ?1
+            )",
+            params![root_id],
+        )
+        .map_err(|e| format!("清除舊搜尋索引失敗：{}", e))?;
+
+        {
+            let mut insert_stmt = conn
+                .prepare(
+                    "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| e.to_string())?;
+            for (mid, fid, _, filename) in &remapped_media {
+                let folder_path = folder_new_path_map
+                    .get(fid)
+                    .map(|s| s.as_str())
+                    .unwrap_or(&new_norm);
+                let (cam, tags, caption) = fts_extras
+                    .get(mid)
+                    .map(|(c, t, a)| (c.as_str(), t.as_str(), a.as_str()))
+                    .unwrap_or(("", "", ""));
+                insert_stmt
+                    .execute(params![mid.to_string(), filename, folder_path, cam, tags, caption])
+                    .map_err(|e| format!("重建搜尋索引失敗：{}", e))?;
+            }
+        }
+
+        Ok(RelocateRootResultDto {
+            root_id,
+            old_path,
+            new_path: new_norm,
+            updated_folders,
+            updated_media,
+        })
+    })();
+
+    match tx_res {
+        Ok(result) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("提交重新定位圖庫交易失敗：{}", e))?;
+            Ok(result)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Atomically rewrites a non-root subfolder and its recursive subtree's `folders.full_path`,
+/// `media_items.full_path`, and `media_fts.folder_path` inside `BEGIN IMMEDIATE ... COMMIT`.
+/// Updates `name` and (if the new parent exists in the same root) `parent_id`.
+/// Never modifies sibling folders, `media_items.id`, `is_favorite`, `edit_recipes`, `faces`, `persons`, or `face_scan_status`.
+pub fn relocate_folder_tx(
+    conn: &Connection,
+    folder_id: i64,
+    new_path_raw: &str,
+) -> Result<RelocateFolderResultDto, String> {
+    let new_norm = normalize_root_path(new_path_raw);
+    if new_norm.is_empty() {
+        return Err("ERR_RELOCATE_NOT_DIR: 所選資料夾路徑無效".to_string());
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("無法開始重新定位資料夾交易：{}", e))?;
+
+    let tx_res = (|| -> Result<RelocateFolderResultDto, String> {
+        let row: Option<(i64, Option<i64>, String)> = conn
+            .query_row(
+                "SELECT root_id, parent_id, full_path FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查詢資料夾失敗：{}", e))?;
+
+        let Some((root_id, parent_id, old_path)) = row else {
+            return Err("ERR_FOLDER_NOT_FOUND: 找不到指定的資料夾".to_string());
+        };
+        if parent_id.is_none() {
+            return Err("ERR_RELOCATE_FOLDER_IS_ROOT: 此項目為圖庫根目錄，請改用根目錄重新定位功能".to_string());
+        }
+
+        if old_path == new_norm {
+            return Ok(RelocateFolderResultDto {
+                folder_id,
+                root_id,
+                old_path,
+                new_path: new_norm,
+                updated_folders: 0,
+                updated_media: 0,
+            });
+        }
+
+        let new_name = Path::new(&new_norm)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| new_norm.clone());
+
+        // 1. Collect all folders in recursive subtree
+        let folder_rows: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "WITH RECURSIVE sub(id) AS (
+                        SELECT ?1
+                        UNION ALL
+                        SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                     )
+                     SELECT f.id, f.full_path FROM folders f JOIN sub s ON f.id = s.id",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let subtree_ids: std::collections::HashSet<i64> =
+            folder_rows.iter().map(|(id, _)| *id).collect();
+
+        conn.execute(
+            "UPDATE folders SET name = ?2 WHERE id = ?1",
+            params![folder_id, new_name],
+        )
+        .map_err(|e| format!("更新資料夾名稱失敗：{}", e))?;
+
+        // Reparent if new path's parent directory maps to an existing folder in the same root outside the subtree
+        if let Some(new_parent_path) = Path::new(&new_norm).parent() {
+            let np_norm = normalize_root_path(&new_parent_path.to_string_lossy()).to_lowercase();
+            let mut candidate_parent: Option<i64> = None;
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id, full_path FROM folders WHERE root_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let iter = stmt
+                    .query_map(params![root_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for r in iter.flatten() {
+                    if !subtree_ids.contains(&r.0)
+                        && normalize_root_path(&r.1).to_lowercase() == np_norm
+                    {
+                        candidate_parent = Some(r.0);
+                        break;
+                    }
+                }
+            }
+            if let Some(new_pid) = candidate_parent {
+                if parent_id != Some(new_pid) {
+                    conn.execute(
+                        "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
+                        params![folder_id, new_pid],
+                    )
+                    .map_err(|e| format!("更新資料夾父層關聯失敗：{}", e))?;
+                    conn.execute(
+                        "UPDATE folders SET has_subfolders = 1 WHERE id = ?1",
+                        params![new_pid],
+                    )
+                    .map_err(|e| format!("更新父層資料夾標記失敗：{}", e))?;
+                    if let Some(old_pid) = parent_id {
+                        conn.execute(
+                            "UPDATE folders SET has_subfolders = EXISTS(SELECT 1 FROM folders WHERE parent_id = ?1) WHERE id = ?1",
+                            params![old_pid],
+                        )
+                        .map_err(|e| format!("更新舊父層資料夾標記失敗：{}", e))?;
+                    }
+                }
+            }
+        }
+
+        let mut remapped_folders: Vec<(i64, String)> = Vec::with_capacity(folder_rows.len());
+        let mut folder_new_path_map: HashMap<i64, String> = HashMap::with_capacity(folder_rows.len());
+        for (fid, old_fp) in folder_rows {
+            let new_fp = remap_path_prefix(&old_path, &new_norm, &old_fp).unwrap_or(old_fp);
+            folder_new_path_map.insert(fid, new_fp.clone());
+            remapped_folders.push((fid, new_fp));
+        }
+
+        for (fid, _) in &remapped_folders {
+            let sentinel = format!("__bicasa_reloc_sf_{}_{}", folder_id, fid);
+            conn.execute(
+                "UPDATE folders SET full_path = ?2 WHERE id = ?1",
+                params![fid, sentinel],
+            )
+            .map_err(|e| format!("暫存重寫子資料夾路徑失敗：{}", e))?;
+        }
+        for (fid, new_fp) in &remapped_folders {
+            conn.execute(
+                "UPDATE folders SET full_path = ?2 WHERE id = ?1",
+                params![fid, new_fp],
+            )
+            .map_err(|e| format!("更新子資料夾路徑失敗：{}", e))?;
+        }
+        let updated_folders = remapped_folders.len() as u64;
+
+        // 2. Capture existing media_fts extras for subtree media
+        let mut fts_extras: HashMap<i64, (String, String, String)> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "WITH RECURSIVE sub(id) AS (
+                        SELECT ?1
+                        UNION ALL
+                        SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                     )
+                     SELECT CAST(media_id AS INTEGER), camera_model, tags_text, ai_caption
+                     FROM media_fts
+                     WHERE CAST(media_id AS INTEGER) IN (
+                         SELECT id FROM media_items WHERE folder_id IN (SELECT id FROM sub)
+                     )",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![folder_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        (
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        ),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in iter.flatten() {
+                fts_extras.insert(row.0, row.1);
+            }
+        }
+
+        // 3. Collect & remap media_items inside subtree
+        let media_rows: Vec<(i64, i64, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "WITH RECURSIVE sub(id) AS (
+                        SELECT ?1
+                        UNION ALL
+                        SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                     )
+                     SELECT m.id, m.folder_id, m.full_path, m.filename
+                     FROM media_items m
+                     WHERE m.folder_id IN (SELECT id FROM sub)",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![folder_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| e.to_string())?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut remapped_media: Vec<(i64, i64, String, String)> =
+            Vec::with_capacity(media_rows.len());
+        for (mid, fid, old_mp, filename) in media_rows {
+            let new_mp = remap_path_prefix(&old_path, &new_norm, &old_mp).unwrap_or(old_mp);
+            remapped_media.push((mid, fid, new_mp, filename));
+        }
+
+        for (mid, _, _, _) in &remapped_media {
+            let sentinel = format!("__bicasa_reloc_sm_{}_{}", folder_id, mid);
+            conn.execute(
+                "UPDATE media_items SET full_path = ?2 WHERE id = ?1",
+                params![mid, sentinel],
+            )
+            .map_err(|e| format!("暫存重寫媒體路徑失敗：{}", e))?;
+        }
+        for (mid, _, new_mp, _) in &remapped_media {
+            conn.execute(
+                "UPDATE media_items SET full_path = ?2 WHERE id = ?1",
+                params![mid, new_mp],
+            )
+            .map_err(|e| format!("更新媒體路徑失敗：{}", e))?;
+        }
+        let updated_media = remapped_media.len() as u64;
+
+        // 4. Rebuild media_fts rows for subtree media items
+        conn.execute(
+            "WITH RECURSIVE sub(id) AS (
+                SELECT ?1
+                UNION ALL
+                SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+             )
+             DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
+                SELECT id FROM media_items WHERE folder_id IN (SELECT id FROM sub)
+             )",
+            params![folder_id],
+        )
+        .map_err(|e| format!("清除舊搜尋索引失敗：{}", e))?;
+
+        {
+            let mut insert_stmt = conn
+                .prepare(
+                    "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| e.to_string())?;
+            for (mid, fid, _, filename) in &remapped_media {
+                let folder_path = folder_new_path_map
+                    .get(fid)
+                    .map(|s| s.as_str())
+                    .unwrap_or(&new_norm);
+                let (cam, tags, caption) = fts_extras
+                    .get(mid)
+                    .map(|(c, t, a)| (c.as_str(), t.as_str(), a.as_str()))
+                    .unwrap_or(("", "", ""));
+                insert_stmt
+                    .execute(params![mid.to_string(), filename, folder_path, cam, tags, caption])
+                    .map_err(|e| format!("重建搜尋索引失敗：{}", e))?;
+            }
+        }
+
+        Ok(RelocateFolderResultDto {
+            folder_id,
+            root_id,
+            old_path,
+            new_path: new_norm,
+            updated_folders,
+            updated_media,
+        })
+    })();
+
+    match tx_res {
+        Ok(result) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("提交重新定位資料夾交易失敗：{}", e))?;
+            Ok(result)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Detaches all non-ignored faces belonging to `person_id` on the given `media_ids` and groups
+/// them into ONE newly created unnamed person (`is_manual = 1`), so they appear cleanly as a single
+/// card in People for quick renaming/cleanup without being reabsorbed by clustering.
+/// Never modifies other persons' faces on the same group photo.
+pub fn batch_remove_media_from_person(
+    conn: &Connection,
+    person_id: i64,
+    media_ids: &[i64],
+) -> Result<BatchRemovePersonMediaResultDto, String> {
+    let mut uniq_ids: Vec<i64> = Vec::with_capacity(media_ids.len());
+    for &id in media_ids {
+        if !uniq_ids.contains(&id) {
+            uniq_ids.push(id);
+        }
+    }
+    if uniq_ids.is_empty() {
+        return Ok(BatchRemovePersonMediaResultDto {
+            removed_faces: 0,
+            affected_media: 0,
+            person_deleted: false,
+            new_person_id: None,
+        });
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("開始批次移出人臉交易失敗：{}", e))?;
+
+    let tx_res = (|| -> Result<BatchRemovePersonMediaResultDto, String> {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM persons WHERE id = ?1)",
+                params![person_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("驗證人物是否存在失敗：{}", e))?
+            != 0;
+        if !exists {
+            return Err("找不到指定的人物".to_string());
+        }
+
+        let mut matched_faces: Vec<(i64, i64, f64, Option<Vec<u8>>)> = Vec::new();
+        for chunk in uniq_ids.chunks(500) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let mut query_params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(chunk.len() + 1);
+            query_params.push(rusqlite::types::Value::Integer(person_id));
+            for &mid in chunk {
+                query_params.push(rusqlite::types::Value::Integer(mid));
+            }
+
+            let select_sql = format!(
+                "SELECT id, media_id, confidence, embedding
+                 FROM faces
+                 WHERE person_id = ? AND is_ignored = 0 AND media_id IN ({})",
+                placeholders
+            );
+            let mut stmt = conn
+                .prepare(&select_sql)
+                .map_err(|e| format!("查詢待移出人臉失敗：{}", e))?;
+            let iter = stmt
+                .query_map(rusqlite::params_from_iter(query_params), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| format!("讀取待移出人臉失敗：{}", e))?;
+            for row in iter {
+                matched_faces.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        if matched_faces.is_empty() {
+            return Ok(BatchRemovePersonMediaResultDto {
+                removed_faces: 0,
+                affected_media: 0,
+                person_deleted: false,
+                new_person_id: None,
+            });
+        }
+
+        // Order highest confidence first so cover_face_id picks the sharpest face
+        matched_faces.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let cover_face_id = matched_faces[0].0;
+        let affected_media_set: std::collections::HashSet<i64> =
+            matched_faces.iter().map(|(_, mid, _, _)| *mid).collect();
+        let affected_media = affected_media_set.len() as u64;
+        let removed_faces = matched_faces.len() as u64;
+
+        let decoded_embs: Vec<Vec<f32>> = matched_faces
+            .iter()
+            .filter_map(|(_, _, _, blob)| blob.as_deref())
+            .filter_map(|b| crate::ai::pipeline::embedding_from_le_bytes(b).ok())
+            .collect();
+        let emb_refs: Vec<&[f32]> = decoded_embs.iter().map(|v| v.as_slice()).collect();
+        let centroid_blob = crate::ai::cluster::compute_normalized_centroid(&emb_refs)
+            .map(|c| crate::ai::pipeline::embedding_to_le_bytes(&c));
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+             VALUES ('未命名人物', ?1, 0, ?2, 1, ?3)",
+            params![cover_face_id, now, centroid_blob],
+        )
+        .map_err(|e| format!("建立新未命名人物失敗：{}", e))?;
+        let new_pid = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE persons SET name = ?2 WHERE id = ?1",
+            params![new_pid, format!("未命名人物 #{}", new_pid)],
+        )
+        .map_err(|e| format!("更新未命名人物名稱失敗：{}", e))?;
+
+        let face_ids: Vec<i64> = matched_faces.iter().map(|(fid, _, _, _)| *fid).collect();
+        for chunk in face_ids.chunks(500) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut update_params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(chunk.len() + 1);
+            update_params.push(rusqlite::types::Value::Integer(new_pid));
+            for &fid in chunk {
+                update_params.push(rusqlite::types::Value::Integer(fid));
+            }
+            let update_sql = format!(
+                "UPDATE faces SET person_id = ?, is_manual = 1 WHERE id IN ({})",
+                placeholders
+            );
+            conn.execute(&update_sql, rusqlite::params_from_iter(update_params))
+                .map_err(|e| format!("更新移出人臉歸屬失敗：{}", e))?;
+        }
+
+        crate::ai::cluster::refresh_person_centroid_and_cover(conn, person_id)?;
+        let person_deleted =
+            crate::ai::cluster::cleanup_person_if_empty_unnamed(conn, person_id)?;
+
+        Ok(BatchRemovePersonMediaResultDto {
+            removed_faces,
+            affected_media,
+            person_deleted,
+            new_person_id: Some(new_pid),
+        })
+    })();
+
+    match tx_res {
+        Ok(res) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("提交批次移出人臉交易失敗：{}", e))?;
+            Ok(res)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1746,6 +2526,227 @@ mod tests {
         if let Some(parent) = dir.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn search_media_fts_merges_fts_and_exif_taken_at_without_duplicates() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Photos', 'Photos', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Photos', 'C:\\\\Photos')",
+            params![rid],
+        )
+        .unwrap();
+        let root_fid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, ?2, '2019 Trip', 'C:\\\\Photos\\\\2019 Trip')",
+            params![rid, root_fid],
+        )
+        .unwrap();
+        let f_2019 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, ?2, 'Unsorted', 'C:\\\\Photos\\\\Unsorted')",
+            params![rid, root_fid],
+        )
+        .unwrap();
+        let f_other = conn.last_insert_rowid();
+
+        // 1. Matches folder path FTS only (taken_at is 2024)
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\2019 Trip\\\\a.jpg', 'a.jpg', '.jpg', 'image', 100, 100, '2024-01-01T10:00:00', '2024-01-01')",
+            params![f_2019],
+        )
+        .unwrap();
+        let m_fts = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'a.jpg', 'C:\\\\Photos\\\\2019 Trip', '', '', '')",
+            params![m_fts.to_string()],
+        )
+        .unwrap();
+
+        // 2. Matches taken_at LIKE only (filename & folder have NO '2019')
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\Unsorted\\\\b.jpg', 'b.jpg', '.jpg', 'image', 100, 100, '2019-06-15T10:00:00', '2024-01-01')",
+            params![f_other],
+        )
+        .unwrap();
+        let m_date = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'b.jpg', 'C:\\\\Photos\\\\Unsorted', '', '', '')",
+            params![m_date.to_string()],
+        )
+        .unwrap();
+
+        // 3. Matches BOTH FTS and taken_at -> must NOT duplicate
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\2019 Trip\\\\c.jpg', 'c.jpg', '.jpg', 'image', 100, 100, '2019-09-01T10:00:00', '2024-01-01')",
+            params![f_2019],
+        )
+        .unwrap();
+        let m_both = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'c.jpg', 'C:\\\\Photos\\\\2019 Trip', '', '', '')",
+            params![m_both.to_string()],
+        )
+        .unwrap();
+
+        let hits = search_media_fts(&conn, "2019", 20).unwrap();
+        let ids: Vec<i64> = hits.iter().map(|m| m.id).collect();
+        assert_eq!(ids.len(), 3, "expected 3 unique hits, got {:?}", ids);
+        assert!(ids.contains(&m_fts));
+        assert!(ids.contains(&m_date));
+        assert!(ids.contains(&m_both));
+    }
+
+    #[test]
+    fn search_media_fts_escapes_like_wildcards() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Photos', 'Photos', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Photos', 'C:\\\\Photos')",
+            params![rid],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\IMG_2019.jpg', 'IMG_2019.jpg', '.jpg', 'image', 100, 100, '2024-01-01')",
+            params![fid],
+        )
+        .unwrap();
+        let m_under = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'IMG_2019.jpg', 'C:\\\\Photos', '', '', '')",
+            params![m_under.to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\IMGX2019.jpg', 'IMGX2019.jpg', '.jpg', 'image', 100, 100, '2024-01-01')",
+            params![fid],
+        )
+        .unwrap();
+        let m_alpha = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'IMGX2019.jpg', 'C:\\\\Photos', '', '', '')",
+            params![m_alpha.to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, exif_json, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\discount.jpg', 'discount.jpg', '.jpg', 'image', 100, 100, '{\"note\":\"50%off\"}', '2024-01-01')",
+            params![fid],
+        )
+        .unwrap();
+        let m_pct = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+             VALUES (?1, 'discount.jpg', 'C:\\\\Photos', '', '', '')",
+            params![m_pct.to_string()],
+        )
+        .unwrap();
+
+        // Underscore must not behave as a single-char wildcard
+        let hits_under = search_media_fts(&conn, "IMG_2019", 20).unwrap();
+        let under_ids: Vec<i64> = hits_under.iter().map(|m| m.id).collect();
+        assert_eq!(under_ids, vec![m_under], "expected only IMG_2019.jpg, got {:?}", under_ids);
+
+        // Percent must not behave as a multi-char wildcard
+        let hits_pct = search_media_fts(&conn, "%", 20).unwrap();
+        let pct_ids: Vec<i64> = hits_pct.iter().map(|m| m.id).collect();
+        assert_eq!(pct_ids, vec![m_pct], "expected only discount.jpg, got {:?}", pct_ids);
+
+        // Backslash literal must not crash or match unrelated rows
+        let hits_bs = search_media_fts(&conn, "\\\\Nope", 20).unwrap();
+        assert!(hits_bs.is_empty(), "expected no matches for backslash query");
+    }
+
+    #[test]
+    fn relocate_folder_cross_parent_updates_has_subfolders() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\Photos', 'Photos', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path, has_subfolders)
+             VALUES (?1, NULL, 'Photos', 'C:\\Photos', 1)",
+            params![rid],
+        )
+        .unwrap();
+        let root_fid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path, has_subfolders)
+             VALUES (?1, ?2, 'A', 'C:\\Photos\\A', 1)",
+            params![rid, root_fid],
+        )
+        .unwrap();
+        let fid_a = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path, has_subfolders)
+             VALUES (?1, ?2, 'B', 'C:\\Photos\\B', 0)",
+            params![rid, root_fid],
+        )
+        .unwrap();
+        let fid_b = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path, has_subfolders)
+             VALUES (?1, ?2, 'Sub', 'C:\\Photos\\A\\Sub', 0)",
+            params![rid, fid_a],
+        )
+        .unwrap();
+        let fid_sub = conn.last_insert_rowid();
+
+        // Move A\Sub -> B\Sub (A becomes empty of subfolders, B gains one)
+        relocate_folder_tx(&conn, fid_sub, "C:\\Photos\\B\\Sub").unwrap();
+
+        let a_has: i64 = conn
+            .query_row(
+                "SELECT has_subfolders FROM folders WHERE id = ?1",
+                params![fid_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let b_has: i64 = conn
+            .query_row(
+                "SELECT has_subfolders FROM folders WHERE id = ?1",
+                params![fid_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sub_parent: i64 = conn
+            .query_row(
+                "SELECT parent_id FROM folders WHERE id = ?1",
+                params![fid_sub],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_has, 0, "old parent A should have has_subfolders = 0");
+        assert_eq!(b_has, 1, "new parent B should have has_subfolders = 1");
+        assert_eq!(sub_parent, fid_b);
     }
 
     #[test]
@@ -1941,6 +2942,186 @@ mod tests {
         // Empty list returns empty
         assert_eq!(count_media_by_persons(&conn, &[], "and").unwrap(), 0);
         assert!(query_media_by_persons(&conn, &[], "or", "date-desc", 10, 0).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn remap_path_prefix_covers_drive_roots_subfolders_cjk_and_sibling_prefixes() {
+        // 1. E:\ -> D:\Backup
+        assert_eq!(
+            remap_path_prefix(r"E:\", r"D:\Backup", r"E:\").as_deref(),
+            Some(r"D:\Backup")
+        );
+        assert_eq!(
+            remap_path_prefix(r"E:\", r"D:\Backup", r"E:\2026\a.jpg").as_deref(),
+            Some(r"D:\Backup\2026\a.jpg")
+        );
+        // 2. D:\Photos -> E:\ (no double backslash E:\\2026)
+        assert_eq!(
+            remap_path_prefix(r"D:\Photos", r"E:\", r"D:\Photos").as_deref(),
+            Some(r"E:\")
+        );
+        assert_eq!(
+            remap_path_prefix(r"D:\Photos", r"E:\", r"D:\Photos\2026\a.jpg").as_deref(),
+            Some(r"E:\2026\a.jpg")
+        );
+        // 3. D:\Old -> D:\New (case-insensitive & forward slashes)
+        assert_eq!(
+            remap_path_prefix(r"D:\Old", r"D:\New", "d:/old/sub/pic.jpg").as_deref(),
+            Some(r"D:\New\sub\pic.jpg")
+        );
+        // 4. Traditional Chinese path
+        assert_eq!(
+            remap_path_prefix(r"D:\照片\家族", r"E:\備份\家族", r"D:\照片\家族\2026\過年.jpg")
+                .as_deref(),
+            Some(r"E:\備份\家族\2026\過年.jpg")
+        );
+        // 5. Sibling prefix must NOT match
+        assert_eq!(remap_path_prefix(r"D:\Photos", r"E:\Photos", r"D:\Photos2\a.jpg"), None);
+        assert_eq!(remap_path_prefix(r"D:\Photos", r"E:\Photos", r"D:\Photos_Backup"), None);
+    }
+
+    #[test]
+    fn batch_remove_media_from_person_preserves_group_others_updates_cover_and_cleans_empty_unnamed()
+    {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Photos', 'Photos', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Photos', 'C:\\\\Photos')",
+            params![rid],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\group.jpg', 'group.jpg', '.jpg', 'image', 100, 100, '2026-01-01')",
+            params![fid],
+        )
+        .unwrap();
+        let m_group = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at)
+             VALUES (?1, 'C:\\\\Photos\\\\solo_a.jpg', 'solo_a.jpg', '.jpg', 'image', 100, 100, '2026-01-01')",
+            params![fid],
+        )
+        .unwrap();
+        let m_solo_a = conn.last_insert_rowid();
+
+        let unit = |axis: usize| -> Vec<u8> {
+            let mut v = vec![0.0f32; 512];
+            v[axis] = 1.0;
+            crate::ai::pipeline::embedding_to_le_bytes(&v)
+        };
+
+        conn.execute(
+            "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+             VALUES ('人物A', NULL, 0, '2026-01-01', 0, ?1)",
+            params![unit(0)],
+        )
+        .unwrap();
+        let pa = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+             VALUES ('未命名人物 #2', NULL, 0, '2026-01-01', 1, ?1)",
+            params![unit(1)],
+        )
+        .unwrap();
+        let pb = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, is_manual, is_ignored)
+             VALUES (?1, ?2, '{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2}', 0.99, ?3, 0, 0)",
+            params![m_group, pa, unit(0)],
+        )
+        .unwrap();
+        let fa_group = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, is_manual, is_ignored)
+             VALUES (?1, ?2, '{\"x\":0.5,\"y\":0.1,\"w\":0.2,\"h\":0.2}', 0.95, ?3, 0, 0)",
+            params![m_group, pb, unit(1)],
+        )
+        .unwrap();
+        let fb_group = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, is_manual, is_ignored)
+             VALUES (?1, ?2, '{\"x\":0.2,\"y\":0.2,\"w\":0.2,\"h\":0.2}', 0.90, ?3, 0, 0)",
+            params![m_solo_a, pa, unit(2)],
+        )
+        .unwrap();
+        let fa_solo = conn.last_insert_rowid();
+
+        // Set pa's cover to the group photo face
+        set_person_cover_face(&conn, pa, fa_group).unwrap();
+
+        // Empty list returns zeros
+        let empty_res = batch_remove_media_from_person(&conn, pa, &[]).unwrap();
+        assert_eq!(
+            (
+                empty_res.removed_faces,
+                empty_res.affected_media,
+                empty_res.person_deleted,
+                empty_res.new_person_id
+            ),
+            (0, 0, false, None)
+        );
+
+        // Remove group photo (with duplicate ID) from A -> grouped into 1 new unnamed person (is_manual=1),
+        // B intact, A's cover updated
+        let res_a = batch_remove_media_from_person(&conn, pa, &[m_group, m_group]).unwrap();
+        assert_eq!(res_a.removed_faces, 1);
+        assert_eq!(res_a.affected_media, 1);
+        assert!(!res_a.person_deleted);
+        let new_pid_a = res_a.new_person_id.expect("expected new unnamed person id");
+        assert_ne!(new_pid_a, pa);
+        assert_ne!(new_pid_a, pb);
+
+        let new_person_a = get_person_by_id(&conn, new_pid_a).unwrap().unwrap();
+        assert!(new_person_a.is_unnamed);
+        assert_eq!(new_person_a.cover_face_id, Some(fa_group));
+        assert_eq!(new_person_a.face_count, 1);
+
+        let fa_state: (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT person_id, is_manual FROM faces WHERE id = ?1",
+                params![fa_group],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fa_state, (Some(new_pid_a), 1));
+
+        let fb_state: (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT person_id, is_manual FROM faces WHERE id = ?1",
+                params![fb_group],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fb_state, (Some(pb), 0));
+
+        let pa_after = get_person_by_id(&conn, pa).unwrap().unwrap();
+        assert_eq!(pa_after.cover_face_id, Some(fa_solo));
+        assert_eq!(pa_after.face_count, 1);
+
+        // Remove group photo from unnamed B -> empties B, deletes B, creates 1 new unnamed person for B's face
+        let res_b = batch_remove_media_from_person(&conn, pb, &[m_group]).unwrap();
+        assert_eq!(res_b.removed_faces, 1);
+        assert_eq!(res_b.affected_media, 1);
+        assert!(res_b.person_deleted);
+        let new_pid_b = res_b.new_person_id.expect("expected new unnamed person id for B");
+        assert!(get_person_by_id(&conn, pb).unwrap().is_none());
+        let fb_after: (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT person_id, is_manual FROM faces WHERE id = ?1",
+                params![fb_group],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fb_after, (Some(new_pid_b), 1));
     }
 }
 

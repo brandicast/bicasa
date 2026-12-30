@@ -9,9 +9,10 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::ai::{cluster, models, pipeline, runtime, worker};
 use crate::db::queries::{
-    self, FaceScanCountsDto, FolderAncestorDto, FolderCountDto, FolderDto, LibraryRootDto,
-    LibraryStatsDto, MediaFaceDto, MediaItemDto, PersonDto, PersonFaceThumbDto,
-    PersonMediaQueryResult,
+    self, BatchRemovePersonMediaResultDto, FaceScanCountsDto, FolderAncestorDto, FolderCountDto,
+    FolderDto, LibraryRootDto, LibraryRootStatusDto, LibraryStatsDto, MediaFaceDto, MediaItemDto,
+    PersonDto, PersonFaceThumbDto, PersonMediaQueryResult, RelocateFolderResultDto,
+    RelocateRootResultDto,
 };
 use crate::media::{export, scanner, thumbs};
 use crate::plugins::{self, crop, PluginManifestDto};
@@ -33,6 +34,9 @@ pub struct RuntimeInfo {
 pub struct RefreshFolderResult {
     pub children: Vec<FolderDto>,
     pub updated_count: usize,
+    pub removed: bool,
+    pub parent_folder_id: Option<i64>,
+    pub folder_name: Option<String>,
 }
 
 #[tauri::command]
@@ -85,6 +89,481 @@ pub fn remove_library_root(root_id: i64, state: State<'_, Arc<AppState>>) -> Res
 }
 
 #[tauri::command]
+pub async fn check_library_roots_availability(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<LibraryRootStatusDto>, String> {
+    let roots = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::list_library_roots(&conn)?
+    };
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    tokio::task::spawn_blocking(move || {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let probes: Vec<(LibraryRootDto, mpsc::Receiver<bool>)> = roots
+            .into_iter()
+            .map(|root| {
+                let (tx, rx) = mpsc::channel();
+                let path = root.path.clone();
+                std::thread::spawn(move || {
+                    let exists = Path::new(&path).is_dir();
+                    let _ = tx.send(exists);
+                });
+                (root, rx)
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let mut statuses = Vec::with_capacity(probes.len());
+        for (root, rx) in probes {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let status = match rx.recv_timeout(remaining) {
+                Ok(true) => "online",
+                Ok(false) => "missing",
+                Err(_) => "timeout",
+            };
+            statuses.push(LibraryRootStatusDto {
+                root_id: root.id,
+                root_folder_id: root.root_folder_id,
+                path: root.path,
+                status: status.to_string(),
+            });
+        }
+        statuses
+    })
+    .await
+    .map_err(|e| format!("檢查圖庫根目錄連線失敗：{}", e))
+}
+
+pub(crate) fn relocate_library_root_inner(
+    state: &AppState,
+    root_id: i64,
+    new_path: &str,
+) -> Result<RelocateRootResultDto, String> {
+    let check_busy = || {
+        if state.index_running.load(Ordering::SeqCst)
+            || state.face_scan_running.load(Ordering::SeqCst)
+            || state.batch_export_running.load(Ordering::SeqCst)
+            || state.storage_migration_running.load(Ordering::SeqCst)
+        {
+            return Err(
+                "ERR_RELOCATE_BUSY: 背景掃描、人臉辨識、匯出或搬移作業進行中，請稍候再重新定位圖庫目錄"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    };
+    check_busy()?;
+
+    let new_norm = queries::normalize_root_path(new_path);
+    if new_norm.is_empty() || !Path::new(&new_norm).is_dir() {
+        return Err("ERR_RELOCATE_NOT_DIR: 所選資料夾不存在或無法存取".to_string());
+    }
+
+    let new_cmp = thumbs::normalize_path_for_compare(Path::new(&new_norm));
+    let forbidden_internal_dirs = [
+        state.current_storage_dir(),
+        state.default_storage_dir.clone(),
+        state.locales_dir.clone(),
+        state.current_cache_dir(),
+        state.current_face_thumbs_dir(),
+        state.current_models_dir(),
+        state.current_semantic_dir(),
+    ];
+    for dir in &forbidden_internal_dirs {
+        let d_cmp = thumbs::normalize_path_for_compare(dir);
+        if new_cmp == d_cmp || new_cmp.starts_with(&d_cmp) || d_cmp.starts_with(&new_cmp) {
+            return Err(
+                "ERR_RELOCATE_INTERNAL_OVERLAP: 不可重新定位至 Bicasa 內部資料庫、快取、模型或語言包目錄"
+                    .to_string(),
+            );
+        }
+    }
+
+    let (old_root_path, sample_paths) = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        check_busy()?;
+
+        let existing_roots = queries::list_library_roots(&conn)?;
+        let Some(old_root) = existing_roots.iter().find(|r| r.id == root_id) else {
+            return Err("ERR_RELOCATE_NOT_FOUND: 找不到指定的圖庫根目錄".to_string());
+        };
+        for other in existing_roots.iter().filter(|r| r.id != root_id) {
+            let other_cmp = thumbs::normalize_path_for_compare(Path::new(&other.path));
+            if new_cmp == other_cmp
+                || new_cmp.starts_with(&other_cmp)
+                || other_cmp.starts_with(&new_cmp)
+            {
+                return Err(
+                    "ERR_RELOCATE_ROOT_OVERLAP: 目標資料夾與其他圖庫根目錄相同或互為上下層重疊"
+                        .to_string(),
+                );
+            }
+        }
+
+        // Guard 1: forbid relocating an online root into one of its own subfolders
+        let old_cmp = thumbs::normalize_path_for_compare(Path::new(&old_root.path));
+        if Path::new(&old_root.path).is_dir() && new_cmp != old_cmp && new_cmp.starts_with(&old_cmp)
+        {
+            return Err(
+                "ERR_RELOCATE_MISMATCH: 原圖庫根目錄仍在線，不可重新定位至其自身的子資料夾；若僅為子資料夾改名或搬移，請改用該子資料夾的重新定位功能"
+                    .to_string(),
+            );
+        }
+
+        let mut samples: Vec<String> = Vec::new();
+        if old_root.path != new_norm {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT m.full_path FROM media_items m
+                 JOIN folders f ON f.id = m.folder_id
+                 WHERE f.root_id = ?1
+                 ORDER BY m.id ASC
+                 LIMIT 10",
+            ) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![root_id], |r| r.get::<_, String>(0))
+                {
+                    samples.extend(rows.flatten());
+                }
+            }
+            if samples.is_empty() {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT full_path FROM folders
+                     WHERE root_id = ?1 AND parent_id IS NOT NULL
+                     ORDER BY id ASC
+                     LIMIT 10",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(rusqlite::params![root_id], |r| r.get::<_, String>(0))
+                    {
+                        samples.extend(rows.flatten());
+                    }
+                }
+            }
+        }
+
+        (old_root.path.clone(), samples)
+    };
+
+    // Guard 2: sample existence verification outside the DB lock
+    if !sample_paths.is_empty() {
+        let mut hits = 0usize;
+        for sp in &sample_paths {
+            if let Some(remapped) = queries::remap_path_prefix(&old_root_path, &new_norm, sp) {
+                if Path::new(&remapped).exists() {
+                    hits += 1;
+                    break;
+                }
+            }
+        }
+        if hits == 0 {
+            return Err(
+                "ERR_RELOCATE_MISMATCH: 在所選資料夾下找不到原本的圖庫檔案結構，請確認是否選錯層級（例如選到子資料夾而非整個根目錄）"
+                    .to_string(),
+            );
+        }
+    }
+
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    check_busy()?;
+
+    // Cancel any ongoing subtree scan or video transcode only after all validations pass.
+    state.subtree_gen.fetch_add(1, Ordering::SeqCst);
+    state.cancel_all_video_transcodes();
+
+    queries::relocate_library_root_tx(&conn, root_id, &new_norm)
+}
+
+#[tauri::command]
+pub async fn relocate_library_root(
+    root_id: i64,
+    new_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RelocateRootResultDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || relocate_library_root_inner(&st, root_id, &new_path))
+        .await
+        .map_err(|e| format!("重新定位圖庫根目錄失敗：{}", e))?
+}
+
+pub(crate) fn relocate_folder_inner(
+    state: &AppState,
+    folder_id: i64,
+    new_path: &str,
+) -> Result<RelocateFolderResultDto, String> {
+    let check_busy = || {
+        if state.index_running.load(Ordering::SeqCst)
+            || state.face_scan_running.load(Ordering::SeqCst)
+            || state.batch_export_running.load(Ordering::SeqCst)
+            || state.storage_migration_running.load(Ordering::SeqCst)
+        {
+            return Err(
+                "ERR_RELOCATE_BUSY: 背景掃描、人臉辨識、匯出或搬移作業進行中，請稍候再重新定位資料夾"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    };
+    check_busy()?;
+
+    let new_norm = queries::normalize_root_path(new_path);
+    if new_norm.is_empty() || !Path::new(&new_norm).is_dir() {
+        return Err("ERR_RELOCATE_NOT_DIR: 所選資料夾不存在或無法存取".to_string());
+    }
+
+    let new_cmp = thumbs::normalize_path_for_compare(Path::new(&new_norm));
+    let forbidden_internal_dirs = [
+        state.current_storage_dir(),
+        state.default_storage_dir.clone(),
+        state.locales_dir.clone(),
+        state.current_cache_dir(),
+        state.current_face_thumbs_dir(),
+        state.current_models_dir(),
+        state.current_semantic_dir(),
+    ];
+    for dir in &forbidden_internal_dirs {
+        let d_cmp = thumbs::normalize_path_for_compare(dir);
+        if new_cmp == d_cmp || new_cmp.starts_with(&d_cmp) || d_cmp.starts_with(&new_cmp) {
+            return Err(
+                "ERR_RELOCATE_INTERNAL_OVERLAP: 不可重新定位至 Bicasa 內部資料庫、快取、模型或語言包目錄"
+                    .to_string(),
+            );
+        }
+    }
+
+    let (old_folder_path, sample_paths) = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        check_busy()?;
+
+        let Some(folder) = queries::get_folder(&conn, folder_id)? else {
+            return Err("ERR_FOLDER_NOT_FOUND: 找不到指定的資料夾".to_string());
+        };
+        if folder.parent_id.is_none() {
+            return Err(
+                "ERR_RELOCATE_FOLDER_IS_ROOT: 此項目為圖庫根目錄，請改用根目錄重新定位功能"
+                    .to_string(),
+            );
+        }
+
+        let root_path: String = conn
+            .query_row(
+                "SELECT path FROM library_roots WHERE id = ?1",
+                rusqlite::params![folder.root_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "ERR_RELOCATE_NOT_FOUND: 找不到所屬圖庫根目錄".to_string())?;
+
+        let root_cmp = thumbs::normalize_path_for_compare(Path::new(&root_path));
+        if new_cmp == root_cmp
+            || !new_cmp.starts_with(&root_cmp)
+            || queries::remap_path_prefix(&root_path, &root_path, &new_norm).is_none()
+        {
+            return Err(
+                "ERR_RELOCATE_OUTSIDE_ROOT: 子資料夾必須位於原本的圖庫根目錄內".to_string(),
+            );
+        }
+
+        let old_cmp = thumbs::normalize_path_for_compare(Path::new(&folder.full_path));
+        if Path::new(&folder.full_path).is_dir()
+            && new_cmp != old_cmp
+            && new_cmp.starts_with(&old_cmp)
+        {
+            return Err(
+                "ERR_RELOCATE_MISMATCH: 原資料夾仍在線，不可重新定位至其自身的子資料夾"
+                    .to_string(),
+            );
+        }
+
+        // Check conflict with any folder outside this subtree (ancestors are allowed)
+        let other_paths: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "WITH RECURSIVE sub(id) AS (
+                        SELECT ?1
+                        UNION ALL
+                        SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                     )
+                     SELECT full_path FROM folders WHERE id NOT IN (SELECT id FROM sub)",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![folder_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        for other_fp in other_paths {
+            let other_cmp = thumbs::normalize_path_for_compare(Path::new(&other_fp));
+            if new_cmp == other_cmp || other_cmp.starts_with(&new_cmp) {
+                return Err(
+                    "ERR_RELOCATE_FOLDER_CONFLICT: 目標路徑已存在於目錄樹中，請先重新整理或清理重複資料夾"
+                        .to_string(),
+                );
+            }
+        }
+
+        let mut samples: Vec<String> = Vec::new();
+        if folder.full_path != new_norm {
+            if let Ok(mut stmt) = conn.prepare(
+                "WITH RECURSIVE sub(id) AS (
+                    SELECT ?1
+                    UNION ALL
+                    SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                 )
+                 SELECT m.full_path FROM media_items m
+                 WHERE m.folder_id IN (SELECT id FROM sub)
+                 ORDER BY m.id ASC
+                 LIMIT 10",
+            ) {
+                if let Ok(rows) =
+                    stmt.query_map(rusqlite::params![folder_id], |r| r.get::<_, String>(0))
+                {
+                    samples.extend(rows.flatten());
+                }
+            }
+            if samples.is_empty() {
+                if let Ok(mut stmt) = conn.prepare(
+                    "WITH RECURSIVE sub(id) AS (
+                        SELECT ?1
+                        UNION ALL
+                        SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+                     )
+                     SELECT f.full_path FROM folders f
+                     JOIN sub s ON f.id = s.id
+                     WHERE f.id != ?1
+                     ORDER BY f.id ASC
+                     LIMIT 10",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(rusqlite::params![folder_id], |r| r.get::<_, String>(0))
+                    {
+                        samples.extend(rows.flatten());
+                    }
+                }
+            }
+        }
+
+        (folder.full_path, samples)
+    };
+
+    if !sample_paths.is_empty() {
+        let mut hits = 0usize;
+        for sp in &sample_paths {
+            if let Some(remapped) = queries::remap_path_prefix(&old_folder_path, &new_norm, sp) {
+                if Path::new(&remapped).exists() {
+                    hits += 1;
+                    break;
+                }
+            }
+        }
+        if hits == 0 {
+            return Err(
+                "ERR_RELOCATE_MISMATCH: 在所選資料夾下找不到原本的檔案或子資料夾結構，請確認是否選錯資料夾"
+                    .to_string(),
+            );
+        }
+    }
+
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    check_busy()?;
+
+    state.subtree_gen.fetch_add(1, Ordering::SeqCst);
+    state.cancel_all_video_transcodes();
+
+    queries::relocate_folder_tx(&conn, folder_id, &new_norm)
+}
+
+#[tauri::command]
+pub async fn relocate_folder(
+    folder_id: i64,
+    new_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RelocateFolderResultDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || relocate_folder_inner(&st, folder_id, &new_path))
+        .await
+        .map_err(|e| format!("重新定位資料夾失敗：{}", e))?
+}
+
+pub(crate) fn validate_open_folder_target(
+    conn: &rusqlite::Connection,
+    folder_id: i64,
+) -> Result<PathBuf, String> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT f.full_path, r.path, r.enabled
+             FROM folders f
+             JOIN library_roots r ON r.id = f.root_id
+             WHERE f.id = ?1",
+            rusqlite::params![folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| format!("查詢資料夾路徑失敗：{}", e))?;
+
+    let Some((folder_path, root_path, enabled)) = row else {
+        return Err("ERR_FOLDER_NOT_FOUND: 找不到指定的資料夾".to_string());
+    };
+    if enabled == 0 {
+        return Err("ERR_FOLDER_OFFLINE: 所屬圖庫根目錄已停用".to_string());
+    }
+    let f_path = Path::new(&folder_path);
+    if !f_path.is_dir() {
+        return Err("ERR_FOLDER_OFFLINE: 資料夾不存在或暫時無法存取".to_string());
+    }
+    let canon_folder = std::fs::canonicalize(f_path)
+        .map_err(|_| "ERR_FOLDER_OFFLINE: 無法解析資料夾路徑".to_string())?;
+    let canon_root = std::fs::canonicalize(Path::new(&root_path))
+        .map_err(|_| "ERR_FOLDER_OFFLINE: 無法解析所屬圖庫根目錄路徑".to_string())?;
+
+    let norm_folder = thumbs::normalize_path_for_compare(&canon_folder);
+    let norm_root = thumbs::normalize_path_for_compare(&canon_root);
+    if norm_folder != norm_root && !norm_folder.starts_with(&norm_root) {
+        return Err("ERR_FOLDER_OFFLINE: 資料夾超出所屬圖庫根目錄範圍".to_string());
+    }
+
+    Ok(thumbs::strip_verbatim_prefix(&canon_folder))
+}
+
+#[tauri::command]
+pub fn open_folder_in_explorer(
+    folder_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let safe_dir = {
+        let conn = state.open_read_conn()?;
+        validate_open_folder_target(&conn, folder_id)?
+    };
+    crate::storage::open_dir_in_explorer(&safe_dir)
+}
+
+#[tauri::command]
+pub fn batch_remove_media_from_person(
+    person_id: i64,
+    media_ids: Vec<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BatchRemovePersonMediaResultDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::batch_remove_media_from_person(&conn, person_id, &media_ids)
+}
+
+#[tauri::command]
+pub async fn backup_database_to_path(
+    dest_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::db::backup::DbBackupResultDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::db::backup::backup_database_to_path_inner(&st, Path::new(&dest_path))
+    })
+    .await
+    .map_err(|e| format!("ERR_BACKUP_IO: 備份資料庫失敗：{}", e))?
+}
+
+#[tauri::command]
 pub fn get_folder_children(
     folder_id: Option<i64>,
     force_refresh: Option<bool>,
@@ -127,10 +606,13 @@ pub fn refresh_folder(
     folder_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<RefreshFolderResult, String> {
-    let (children, updated_count) = scanner::scan_folder_shallow(&state, folder_id, true)?;
+    let out = scanner::refresh_folder_with_cleanup(&state, folder_id)?;
     Ok(RefreshFolderResult {
-        children,
-        updated_count,
+        children: out.children,
+        updated_count: out.updated_count,
+        removed: out.removed,
+        parent_folder_id: out.parent_folder_id,
+        folder_name: out.folder_name,
     })
 }
 
@@ -1570,6 +2052,415 @@ mod tests {
         assert!(validated.is_file());
         assert!(!validated.to_string_lossy().starts_with(r"\\?\"));
         assert!(validate_external_target_path(&conn, &safe_mp4.to_string_lossy()).is_ok());
+
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relocate_library_root_updates_paths_fts_and_preserves_metadata_and_guards() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "bicasa_reloc_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let app_dir = base.join("app");
+        let old_root_dir = base.join("OldLibrary");
+        let old_sub_dir = old_root_dir.join("2026");
+        let other_root_dir = base.join("OtherLibrary");
+        let new_root_dir = base.join("新圖庫備份");
+        std::fs::create_dir_all(&old_sub_dir).unwrap();
+        std::fs::create_dir_all(&other_root_dir).unwrap();
+        std::fs::create_dir_all(&new_root_dir).unwrap();
+
+        let state = AppState::for_test(&app_dir).unwrap();
+        let (root_id, mid, pid, fid_sub) = {
+            let conn = state.db.lock().unwrap();
+            let root = queries::insert_library_root(&conn, &old_root_dir.to_string_lossy()).unwrap();
+            let _other =
+                queries::insert_library_root(&conn, &other_root_dir.to_string_lossy()).unwrap();
+            let rfid = root.root_folder_id.unwrap();
+            conn.execute(
+                "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, ?2, '2026', ?3)",
+                rusqlite::params![root.id, rfid, old_sub_dir.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            let fid_sub = conn.last_insert_rowid();
+            let media_fp = old_sub_dir.join("family.jpg").to_string_lossy().to_string();
+            conn.execute(
+                "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, is_favorite, updated_at)
+                 VALUES (?1, ?2, 'family.jpg', '.jpg', 'image', 2048, 100, 1, '2026-12-29')",
+                rusqlite::params![fid_sub, media_fp],
+            )
+            .unwrap();
+            let mid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+                 VALUES (?1, 'family.jpg', ?2, 'Canon R6', '', '')",
+                rusqlite::params![mid.to_string(), old_sub_dir.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            queries::save_edit_recipe(&conn, mid, r#"{"x":0.1,"y":0.1,"w":0.8,"h":0.8,"rotate90":0}"#)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO persons (name, is_unnamed, created_at) VALUES ('爸爸', 0, '2026-12-29')",
+                [],
+            )
+            .unwrap();
+            let pid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO faces (media_id, person_id, bbox_json, confidence, is_manual, is_ignored)
+                 VALUES (?1, ?2, '{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2}', 0.95, 1, 0)",
+                rusqlite::params![mid, pid],
+            )
+            .unwrap();
+            (root.id, mid, pid, fid_sub)
+        };
+
+        // 1. Concurrency guard blocks relocation when face_scan_running is true
+        state.face_scan_running.store(true, Ordering::SeqCst);
+        let busy_err =
+            relocate_library_root_inner(&state, root_id, &new_root_dir.to_string_lossy())
+                .unwrap_err();
+        assert!(busy_err.starts_with("ERR_RELOCATE_BUSY:"));
+        state.face_scan_running.store(false, Ordering::SeqCst);
+
+        // 2. Missing target, other root overlap, and internal dir overlaps rejected
+        //    without cancelling ongoing subtree scan or video transcodes.
+        let initial_subtree_gen = state.subtree_gen.load(Ordering::SeqCst);
+        let transcode_cancel = state.register_transcode_cancel();
+        assert!(
+            relocate_library_root_inner(&state, root_id, &base.join("DoesNotExist").to_string_lossy())
+                .unwrap_err()
+                .starts_with("ERR_RELOCATE_NOT_DIR:")
+        );
+        assert!(
+            relocate_library_root_inner(&state, root_id, &other_root_dir.to_string_lossy())
+                .unwrap_err()
+                .starts_with("ERR_RELOCATE_ROOT_OVERLAP:")
+        );
+        assert!(
+            relocate_library_root_inner(&state, root_id, &app_dir.to_string_lossy())
+                .unwrap_err()
+                .starts_with("ERR_RELOCATE_INTERNAL_OVERLAP:")
+        );
+        assert!(
+            relocate_library_root_inner(&state, root_id, &state.locales_dir.to_string_lossy())
+                .unwrap_err()
+                .starts_with("ERR_RELOCATE_INTERNAL_OVERLAP:")
+        );
+        assert_eq!(state.subtree_gen.load(Ordering::SeqCst), initial_subtree_gen);
+        assert!(!transcode_cancel.load(Ordering::SeqCst));
+
+        // 2b. Online root cannot be relocated into its own subfolder, and missing structure is rejected without modifying DB
+        assert!(
+            relocate_library_root_inner(&state, root_id, &old_sub_dir.to_string_lossy())
+                .unwrap_err()
+                .starts_with("ERR_RELOCATE_MISMATCH:")
+        );
+        assert!(
+            relocate_library_root_inner(&state, root_id, &new_root_dir.to_string_lossy())
+                .unwrap_err()
+                .starts_with("ERR_RELOCATE_MISMATCH:")
+        );
+        assert_eq!(state.subtree_gen.load(Ordering::SeqCst), initial_subtree_gen);
+        assert!(!transcode_cancel.load(Ordering::SeqCst));
+
+        // Create matching structure inside new_root_dir so sample verification passes
+        std::fs::create_dir_all(new_root_dir.join("2026")).unwrap();
+        std::fs::write(new_root_dir.join("2026").join("family.jpg"), b"img").unwrap();
+
+        // 3. Valid relocation cancels ongoing subtree scan/transcodes and updates paths, labels & FTS while preserving IDs, favorites, recipes, faces, persons
+        let res =
+            relocate_library_root_inner(&state, root_id, &new_root_dir.to_string_lossy()).unwrap();
+        assert_eq!(state.subtree_gen.load(Ordering::SeqCst), initial_subtree_gen + 1);
+        assert!(transcode_cancel.load(Ordering::SeqCst));
+        state.unregister_transcode_cancel(&transcode_cancel);
+        assert_eq!(res.updated_folders, 2);
+        assert_eq!(res.updated_media, 1);
+
+        let conn = state.open_read_conn().unwrap();
+        let (r_path, r_label): (String, String) = conn
+            .query_row(
+                "SELECT path, label FROM library_roots WHERE id = ?1",
+                rusqlite::params![root_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(r_path, queries::normalize_root_path(&new_root_dir.to_string_lossy()));
+        assert_eq!(r_label, "新圖庫備份");
+
+        let sub_path: String = conn
+            .query_row(
+                "SELECT full_path FROM folders WHERE id = ?1",
+                rusqlite::params![fid_sub],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sub_path,
+            queries::normalize_root_path(&new_root_dir.join("2026").to_string_lossy())
+        );
+
+        let (m_path, m_fav): (String, i64) = conn
+            .query_row(
+                "SELECT full_path, is_favorite FROM media_items WHERE id = ?1",
+                rusqlite::params![mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            m_path,
+            queries::normalize_root_path(&new_root_dir.join("2026").join("family.jpg").to_string_lossy())
+        );
+        assert_eq!(m_fav, 1);
+        assert!(queries::get_edit_recipe_json(&conn, mid).unwrap().is_some());
+
+        let face_pid: i64 = conn
+            .query_row(
+                "SELECT person_id FROM faces WHERE media_id = ?1",
+                rusqlite::params![mid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(face_pid, pid);
+
+        let fts_hits = queries::search_media_fts(&conn, "新圖庫備份", 10).unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].id, mid);
+        let cam_hits = queries::search_media_fts(&conn, "Canon", 10).unwrap();
+        assert_eq!(cam_hits.len(), 1);
+
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relocate_folder_updates_subtree_only_and_enforces_guards() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "bicasa_reloc_folder_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let app_dir = base.join("app");
+        let root_dir = base.join("MyAlbums");
+        let f_2024_dir = root_dir.join("2024");
+        let f_2025_dir = root_dir.join("2025");
+        let f_2026_dir = root_dir.join("2026");
+        let f_2023_dir = root_dir.join("2023");
+        let outside_dir = base.join("Outside");
+        std::fs::create_dir_all(&f_2024_dir).unwrap();
+        std::fs::create_dir_all(&f_2025_dir).unwrap();
+        std::fs::create_dir_all(&f_2026_dir).unwrap();
+        std::fs::create_dir_all(&f_2023_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let state = AppState::for_test(&app_dir).unwrap();
+        let (root_fid, fid_2024, fid_2025, mid_2024, mid_2025, pid) = {
+            let conn = state.db.lock().unwrap();
+            let root = queries::insert_library_root(&conn, &root_dir.to_string_lossy()).unwrap();
+            let rfid = root.root_folder_id.unwrap();
+            let insert_sub = |name: &str, path: &Path| {
+                conn.execute(
+                    "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![root.id, rfid, name, path.to_string_lossy().to_string()],
+                )
+                .unwrap();
+                conn.last_insert_rowid()
+            };
+            let f24 = insert_sub("2024", &f_2024_dir);
+            let f25 = insert_sub("2025", &f_2025_dir);
+            let _f26 = insert_sub("2026", &f_2026_dir);
+
+            let m24_path = f_2024_dir.join("kyoto.jpg").to_string_lossy().to_string();
+            conn.execute(
+                "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, is_favorite, updated_at)
+                 VALUES (?1, ?2, 'kyoto.jpg', '.jpg', 'image', 100, 100, 1, '2026-12-30')",
+                rusqlite::params![f24, m24_path],
+            )
+            .unwrap();
+            let m24 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
+                 VALUES (?1, 'kyoto.jpg', ?2, 'Sony A7', '', '')",
+                rusqlite::params![m24.to_string(), f_2024_dir.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            queries::save_edit_recipe(&conn, m24, r#"{"x":0.1,"y":0.1,"w":0.8,"h":0.8,"rotate90":0}"#)
+                .unwrap();
+
+            conn.execute(
+                "INSERT INTO persons (name, is_unnamed, created_at) VALUES ('媽媽', 0, '2026-12-30')",
+                [],
+            )
+            .unwrap();
+            let pid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO faces (media_id, person_id, bbox_json, confidence, is_manual, is_ignored)
+                 VALUES (?1, ?2, '{\"x\":0.1,\"y\":0.1,\"w\":0.2,\"h\":0.2}', 0.95, 1, 0)",
+                rusqlite::params![m24, pid],
+            )
+            .unwrap();
+
+            let m25_path = f_2025_dir.join("osaka.jpg").to_string_lossy().to_string();
+            conn.execute(
+                "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, is_favorite, updated_at)
+                 VALUES (?1, ?2, 'osaka.jpg', '.jpg', 'image', 100, 100, 0, '2026-12-30')",
+                rusqlite::params![f25, m25_path],
+            )
+            .unwrap();
+            let m25 = conn.last_insert_rowid();
+            (rfid, f24, f25, m24, m25, pid)
+        };
+
+        // Guards: root rejected, outside root rejected, existing sibling conflict rejected, mismatch rejected
+        assert!(relocate_folder_inner(&state, root_fid, &f_2023_dir.to_string_lossy())
+            .unwrap_err()
+            .starts_with("ERR_RELOCATE_FOLDER_IS_ROOT:"));
+        assert!(relocate_folder_inner(&state, fid_2024, &outside_dir.to_string_lossy())
+            .unwrap_err()
+            .starts_with("ERR_RELOCATE_OUTSIDE_ROOT:"));
+        assert!(relocate_folder_inner(&state, fid_2024, &f_2025_dir.to_string_lossy())
+            .unwrap_err()
+            .starts_with("ERR_RELOCATE_FOLDER_CONFLICT:"));
+        assert!(relocate_folder_inner(&state, fid_2024, &f_2023_dir.to_string_lossy())
+            .unwrap_err()
+            .starts_with("ERR_RELOCATE_MISMATCH:"));
+
+        // Place expected file inside 2023 and remove old 2024 dir -> valid relocate succeeds
+        std::fs::remove_dir_all(&f_2024_dir).unwrap();
+        std::fs::write(f_2023_dir.join("kyoto.jpg"), b"img").unwrap();
+        let res = relocate_folder_inner(&state, fid_2024, &f_2023_dir.to_string_lossy()).unwrap();
+        assert_eq!(res.updated_folders, 1);
+        assert_eq!(res.updated_media, 1);
+
+        let conn = state.open_read_conn().unwrap();
+        let (f24_name, f24_path): (String, String) = conn
+            .query_row(
+                "SELECT name, full_path FROM folders WHERE id = ?1",
+                rusqlite::params![fid_2024],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(f24_name, "2023");
+        assert_eq!(f24_path, queries::normalize_root_path(&f_2023_dir.to_string_lossy()));
+
+        // Sibling 2025 is completely untouched
+        let f25_path: String = conn
+            .query_row(
+                "SELECT full_path FROM folders WHERE id = ?1",
+                rusqlite::params![fid_2025],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(f25_path, queries::normalize_root_path(&f_2025_dir.to_string_lossy()));
+        let m25_path: String = conn
+            .query_row(
+                "SELECT full_path FROM media_items WHERE id = ?1",
+                rusqlite::params![mid_2025],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            m25_path,
+            queries::normalize_root_path(&f_2025_dir.join("osaka.jpg").to_string_lossy())
+        );
+
+        // Relocated media metadata & FTS preserved/updated
+        let (m24_path, m24_fav): (String, i64) = conn
+            .query_row(
+                "SELECT full_path, is_favorite FROM media_items WHERE id = ?1",
+                rusqlite::params![mid_2024],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            m24_path,
+            queries::normalize_root_path(&f_2023_dir.join("kyoto.jpg").to_string_lossy())
+        );
+        assert_eq!(m24_fav, 1);
+        assert!(queries::get_edit_recipe_json(&conn, mid_2024).unwrap().is_some());
+        let face_pid: i64 = conn
+            .query_row(
+                "SELECT person_id FROM faces WHERE media_id = ?1",
+                rusqlite::params![mid_2024],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(face_pid, pid);
+        let fts_hits = queries::search_media_fts(&conn, "2023", 10).unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].id, mid_2024);
+
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_open_folder_target_checks_db_enabled_and_disk() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "bicasa_open_dir_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let app_dir = base.join("app");
+        let enabled_root = base.join("Enabled");
+        let enabled_sub = enabled_root.join("Sub");
+        let disabled_root = base.join("Disabled");
+        std::fs::create_dir_all(&enabled_sub).unwrap();
+        std::fs::create_dir_all(&disabled_root).unwrap();
+
+        let state = AppState::for_test(&app_dir).unwrap();
+        let (sub_fid, dis_fid) = {
+            let conn = state.db.lock().unwrap();
+            let er = queries::insert_library_root(&conn, &enabled_root.to_string_lossy()).unwrap();
+            let dr = queries::insert_library_root(&conn, &disabled_root.to_string_lossy()).unwrap();
+            conn.execute(
+                "UPDATE library_roots SET enabled = 0 WHERE id = ?1",
+                rusqlite::params![dr.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, ?2, 'Sub', ?3)",
+                rusqlite::params![
+                    er.id,
+                    er.root_folder_id.unwrap(),
+                    enabled_sub.to_string_lossy().to_string()
+                ],
+            )
+            .unwrap();
+            (conn.last_insert_rowid(), dr.root_folder_id.unwrap())
+        };
+
+        let conn = state.open_read_conn().unwrap();
+        assert!(validate_open_folder_target(&conn, 999_999)
+            .unwrap_err()
+            .starts_with("ERR_FOLDER_NOT_FOUND:"));
+        assert!(validate_open_folder_target(&conn, dis_fid)
+            .unwrap_err()
+            .starts_with("ERR_FOLDER_OFFLINE:"));
+        let ok_dir = validate_open_folder_target(&conn, sub_fid).unwrap();
+        assert!(ok_dir.is_dir());
+
+        std::fs::remove_dir_all(&enabled_sub).unwrap();
+        assert!(validate_open_folder_target(&conn, sub_fid)
+            .unwrap_err()
+            .starts_with("ERR_FOLDER_OFFLINE:"));
 
         drop(conn);
         drop(state);

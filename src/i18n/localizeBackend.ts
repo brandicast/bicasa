@@ -257,6 +257,39 @@ export function localizeBackendError(err: unknown, translate: TranslateFn = t): 
       : translate('errors.storageMigrateFailedGeneric')
   }
 
+  // Structured library root relocate error codes
+  if (raw.startsWith('ERR_RELOCATE_BUSY:')) return translate('errors.relocateBusy')
+  if (raw.startsWith('ERR_RELOCATE_NOT_DIR:')) return translate('errors.relocateNotDir')
+  if (raw.startsWith('ERR_RELOCATE_NOT_FOUND:')) return translate('errors.relocateNotFound')
+  if (raw.startsWith('ERR_RELOCATE_ROOT_OVERLAP:')) return translate('errors.relocateRootOverlap')
+  if (raw.startsWith('ERR_RELOCATE_INTERNAL_OVERLAP:')) return translate('errors.relocateInternalOverlap')
+  if (raw.startsWith('ERR_RELOCATE_MISMATCH:')) return translate('errors.relocateMismatch')
+  if (raw.startsWith('ERR_RELOCATE_FOLDER_IS_ROOT:')) return translate('errors.relocateFolderIsRoot')
+  if (raw.startsWith('ERR_RELOCATE_OUTSIDE_ROOT:')) return translate('errors.relocateOutsideRoot')
+  if (raw.startsWith('ERR_RELOCATE_FOLDER_CONFLICT:')) return translate('errors.relocateFolderConflict')
+  if (raw.startsWith('ERR_FOLDER_NOT_FOUND:')) return translate('errors.folderNotFound')
+  if (raw.startsWith('ERR_ROOT_OFFLINE:')) return translate('errors.rootOffline')
+  if (raw.startsWith('ERR_FOLDER_OFFLINE:')) return translate('errors.folderOffline')
+
+  // Structured SQLite database backup error codes
+  if (raw.startsWith('ERR_BACKUP_BUSY:')) return translate('errors.backupBusy')
+  if (raw.startsWith('ERR_BACKUP_INVALID_PATH:')) return translate('errors.backupInvalidPath')
+  if (raw.startsWith('ERR_BACKUP_NETWORK_PATH:')) return translate('errors.backupNetworkPath')
+  if (raw.startsWith('ERR_BACKUP_IS_DIR:')) return translate('errors.backupIsDir')
+  if (raw.startsWith('ERR_BACKUP_INVALID_EXT:')) return translate('errors.backupInvalidExt')
+  if (raw.startsWith('ERR_BACKUP_PARENT_MISSING:')) return translate('errors.backupParentMissing')
+  if (raw.startsWith('ERR_BACKUP_SYSTEM_DIR:')) return translate('errors.backupSystemDir')
+  if (raw.startsWith('ERR_BACKUP_LIBRARY_OVERLAP:')) return translate('errors.backupLibraryOverlap')
+  if (raw.startsWith('ERR_BACKUP_INTERNAL_OVERLAP:')) return translate('errors.backupInternalOverlap')
+  if (raw.startsWith('ERR_BACKUP_SAME_AS_SOURCE:')) return translate('errors.backupSameAsSource')
+  if (raw.startsWith('ERR_BACKUP_INSUFFICIENT_SPACE:')) return translate('errors.backupInsufficientSpace')
+  if (raw.startsWith('ERR_BACKUP_IO:')) {
+    const detail = raw.slice('ERR_BACKUP_IO:'.length).trim()
+    return detail
+      ? translate('errors.backupIo', { detail })
+      : translate('errors.backupIoGeneric')
+  }
+
   // Predictable batch export target validation errors
   if (raw.includes('UNC 網路路徑')) return translate('errors.exportUncBlocked')
   if (raw.includes('網路磁碟機（NAS）')) return translate('errors.exportNasBlocked')

@@ -1,6 +1,6 @@
 [package]
 name = "bicasa"
-version = "0.3.3"
+version = "0.3.4"
 description = "Bicasa v2 - Modern darkroom photo manager"
 authors = ["brandicast"]
 edition = "2021"

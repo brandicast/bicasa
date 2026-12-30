@@ -9,6 +9,7 @@ import {
   Info,
   Maximize2,
   SlidersHorizontal,
+  UserMinus,
 } from 'lucide-react'
 import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
@@ -20,6 +21,11 @@ interface MediaContextMenuProps {
   x: number
   y: number
   inLightbox?: boolean
+  personRemovalContext?: {
+    personName: string
+    count: number
+    onRemove: () => void
+  }
   onClose: () => void
 }
 
@@ -28,6 +34,7 @@ export function MediaContextMenu({
   x,
   y,
   inLightbox = false,
+  personRemovalContext,
   onClose,
 }: MediaContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
@@ -72,7 +79,7 @@ export function MediaContextMenu({
 
   // Viewport clamping so menu never clips off right/bottom edges
   const menuW = 248
-  const menuH = 348
+  const menuH = !inLightbox && personRemovalContext ? 396 : 348
   const left = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - menuW - 8))
   const top = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - menuH - 8))
 
@@ -229,6 +236,32 @@ export function MediaContextMenu({
         <span className="flex-1 whitespace-nowrap">{t('contextMenu.inspectInfo')}</span>
         <span className="text-[10px] text-[var(--text-muted)]">i</span>
       </button>
+
+      {!inLightbox && personRemovalContext && (
+        <>
+          <div className="my-1 h-px bg-[var(--border-subtle)]" />
+          <button
+            type="button"
+            className="flex w-full items-center gap-2.5 rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--danger-text)] transition-colors hover:bg-[var(--danger-soft)] cursor-pointer"
+            onClick={() => {
+              onClose()
+              personRemovalContext.onRemove()
+            }}
+          >
+            <UserMinus className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">
+              {personRemovalContext.count > 1
+                ? t('contextMenu.removeMultipleFromPerson', {
+                    name: personRemovalContext.personName,
+                    count: personRemovalContext.count,
+                  })
+                : t('contextMenu.removeSingleFromPerson', {
+                    name: personRemovalContext.personName,
+                  })}
+            </span>
+          </button>
+        </>
+      )}
     </div>
   )
 }

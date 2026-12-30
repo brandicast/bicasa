@@ -16,6 +16,44 @@ export type AspectPreset = 'free' | 'original' | '1:1' | '4:3' | '3:2' | '16:9'
 
 export type PluginCategory = 'decoder' | 'editor' | 'search'
 
+export type LibraryRootStatus = 'online' | 'missing' | 'timeout'
+
+export interface LibraryRootAvailability {
+  rootId: number
+  rootFolderId: number | null
+  path: string
+  status: LibraryRootStatus
+}
+
+export interface RelocateRootResult {
+  rootId: number
+  oldPath: string
+  newPath: string
+  updatedFolders: number
+  updatedMedia: number
+}
+
+export interface RelocateFolderResult {
+  folderId: number
+  rootId: number
+  oldPath: string
+  newPath: string
+  updatedFolders: number
+  updatedMedia: number
+}
+
+export interface BatchRemovePersonMediaResult {
+  removedFaces: number
+  affectedMedia: number
+  personDeleted: boolean
+  newPersonId: number | null
+}
+
+export interface DbBackupResult {
+  path: string
+  sizeBytes: number
+}
+
 export interface LibraryRoot {
   id: string
   path: string

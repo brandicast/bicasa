@@ -14,6 +14,7 @@ import type {
   FolderTrailStep,
   HardwareMode,
   LibraryRoot,
+  LibraryRootStatus,
   MediaItem,
   ModelDownloadProgress,
   Person,
@@ -164,6 +165,8 @@ interface BicasaState {
 
   // Data
   libraryRoots: LibraryRoot[]
+  libraryRootStatuses: Record<string, LibraryRootStatus>
+  isCheckingRoots: boolean
   folders: Record<string, FolderNode>
   mediaItems: MediaItem[]
   persons: Person[]
@@ -250,6 +253,7 @@ interface BicasaState {
   syncSelectedPhotoFolderTrail: (mediaId: string | null) => void
   revealMediaFolderInTree: (mediaId: string) => Promise<void>
   openLightbox: (mediaId: string) => void
+  openMediaFromSearch: (item: MediaItem, recipe?: CropRecipe) => void
   closeLightbox: () => void
   stepLightbox: (delta: number, visibleIds: string[]) => void
   enterCropMode: () => void
@@ -299,6 +303,11 @@ interface BicasaState {
   clearCacheNow: () => Promise<void>
   addLibraryRoot: (path: string) => Promise<LibraryRoot | null>
   removeLibraryRoot: (rootId: string) => Promise<void>
+  recheckLibraryRoots: (options?: { silent?: boolean }) => Promise<void>
+  relocateLibraryRoot: (rootId: string, newPath: string) => Promise<boolean>
+  relocateFolder: (folderId: string, newPath: string) => Promise<boolean>
+  openFolderInExplorer: (folderId: string) => Promise<void>
+  batchRemoveMediaFromPerson: (personId: string, mediaIds: string[]) => Promise<boolean>
   saveOriginalCopy: (mediaId: string) => Promise<void>
   copyImageToClipboard: (mediaId: string) => Promise<void>
   openWithExternalApp: (path: string) => void
@@ -326,6 +335,74 @@ function getAllDescendantFolderIds(folders: Record<string, FolderNode>, rootId: 
     }
   }
   return result
+}
+
+function normalizeWinRootPath(raw: string): string {
+  const trimmed = raw.trim().replace(/\//g, '\\')
+  if (/^[A-Za-z]:\\$/.test(trimmed)) return trimmed
+  return trimmed.replace(/\\+$/, '')
+}
+
+function remapWindowsPathPrefix(oldRoot: string, newRoot: string, target: string): string | null {
+  const oldNorm = normalizeWinRootPath(oldRoot)
+  const newNorm = normalizeWinRootPath(newRoot)
+  const targetNorm = normalizeWinRootPath(target)
+  if (!oldNorm || !newNorm || !targetNorm) return null
+  if (!targetNorm.toLowerCase().startsWith(oldNorm.toLowerCase())) return null
+  const rest = targetNorm.slice(oldNorm.length)
+  if (rest.length === 0) return newNorm
+  if (!oldNorm.endsWith('\\') && !rest.startsWith('\\')) return null
+  const rel = rest.replace(/^\\+/, '')
+  if (!rel) return newNorm
+  return newNorm.endsWith('\\') ? `${newNorm}${rel}` : `${newNorm}\\${rel}`
+}
+
+function removeFolderSubtreeFromMaps(
+  folders: Record<string, FolderNode>,
+  expandedFolders: string[],
+  lazyLoadedFolders: string[],
+  targetId: string,
+): {
+  folders: Record<string, FolderNode>
+  expandedFolders: string[]
+  lazyLoadedFolders: string[]
+  removedIds: Set<string>
+} {
+  const removedIds = new Set<string>()
+  const queue = [targetId]
+  while (queue.length > 0) {
+    const id = queue.shift()!
+    if (removedIds.has(id)) continue
+    removedIds.add(id)
+    const node = folders[id]
+    if (node) {
+      for (const cid of node.childrenIds) {
+        queue.push(cid)
+      }
+    }
+  }
+
+  const nextFolders: Record<string, FolderNode> = {}
+  for (const [id, node] of Object.entries(folders)) {
+    if (removedIds.has(id)) continue
+    const nextChildren = node.childrenIds.filter((cid) => !removedIds.has(cid))
+    if (nextChildren.length !== node.childrenIds.length) {
+      nextFolders[id] = {
+        ...node,
+        childrenIds: nextChildren,
+        hasSubfolders: nextChildren.length > 0,
+      }
+    } else {
+      nextFolders[id] = node
+    }
+  }
+
+  return {
+    folders: nextFolders,
+    expandedFolders: expandedFolders.filter((id) => !removedIds.has(id)),
+    lazyLoadedFolders: lazyLoadedFolders.filter((id) => !removedIds.has(id)),
+    removedIds,
+  }
 }
 
 function mergeBackendFolders(
@@ -515,6 +592,8 @@ export const useBicasaStore = create<BicasaState>()(
       settingsTab: 'general',
 
       libraryRoots: [],
+      libraryRootStatuses: {},
+      isCheckingRoots: false,
       folders: {},
       mediaItems: [],
       persons: [],
@@ -753,8 +832,88 @@ export const useBicasaStore = create<BicasaState>()(
               backend.onScanProgress(async (payload) => {
                 if (payload.done) {
                   set({ scanProgress: null })
-                  const roots = await backend.getLibraryRoots()
-                  set({ libraryRoots: roots.map(mapRootToUi) })
+                  const rootIdStr = String(payload.rootId)
+                  const [roots, rootFolders] = await Promise.all([
+                    backend.getLibraryRoots(),
+                    backend.getFolderChildren(null, false).catch(() => []),
+                  ])
+                  const mappedRoots = roots.map(mapRootToUi)
+                  const prevState = get()
+                  let nextFolders: Record<string, FolderNode> = { ...prevState.folders }
+                  let nextExpanded = [...prevState.expandedFolders]
+                  let nextLazy = [...prevState.lazyLoadedFolders]
+
+                  for (const rf of rootFolders) {
+                    const rfId = String(rf.id)
+                    nextFolders[rfId] = mapFolderToUi(rf, nextFolders[rfId]?.childrenIds ?? [])
+                  }
+
+                  // BFS refresh expanded folders under the scanned root and prune deleted child subtrees
+                  const targetRoot = mappedRoots.find((r) => r.id === rootIdStr)
+                  const rootFolderId = targetRoot?.rootFolderId
+                  const allPrunedIds = new Set<string>()
+                  if (rootFolderId && nextFolders[rootFolderId]) {
+                    const queue: string[] = [rootFolderId]
+                    const visited = new Set<string>()
+                    while (queue.length > 0) {
+                      const fid = queue.shift()!
+                      if (visited.has(fid) || !nextFolders[fid]) continue
+                      visited.add(fid)
+                      const fidNum = Number(fid)
+                      if (Number.isNaN(fidNum)) continue
+                      const oldChildrenIds = nextFolders[fid].childrenIds
+                      const freshChildren = await backend.getFolderChildren(fidNum, false).catch(() => null)
+                      if (!freshChildren) continue
+                      const freshIdSet = new Set(freshChildren.map((c) => String(c.id)))
+                      for (const oldCid of oldChildrenIds) {
+                        if (!freshIdSet.has(oldCid) && nextFolders[oldCid]) {
+                          const pruned = removeFolderSubtreeFromMaps(
+                            nextFolders,
+                            nextExpanded,
+                            nextLazy,
+                            oldCid,
+                          )
+                          nextFolders = pruned.folders
+                          nextExpanded = pruned.expandedFolders
+                          nextLazy = pruned.lazyLoadedFolders
+                          for (const rid of pruned.removedIds) allPrunedIds.add(rid)
+                        }
+                      }
+                      nextFolders = mergeBackendFolders(nextFolders, fid, freshChildren)
+                      for (const child of freshChildren) {
+                        const cid = String(child.id)
+                        if (nextExpanded.includes(cid)) {
+                          queue.push(cid)
+                        }
+                      }
+                    }
+                  }
+
+                  const curActiveView = get().activeView
+                  const curActiveFolderId = get().activeFolderId
+                  const activeWasPruned =
+                    curActiveView === 'folder' && allPrunedIds.has(curActiveFolderId)
+
+                  set({
+                    libraryRoots: mappedRoots,
+                    folders: nextFolders,
+                    expandedFolders: nextExpanded,
+                    lazyLoadedFolders: nextLazy,
+                    ...(activeWasPruned
+                      ? {
+                          activeView: rootFolderId ? 'folder' : 'all',
+                          activeFolderId: rootFolderId ?? '',
+                          lightboxMediaId: null,
+                          isCropMode: false,
+                          selectedMediaId: null,
+                          selectedPhotoFolderTrail: [],
+                        }
+                      : {}),
+                  })
+
+                  if (payload.scannedFolders === 0 && !payload.cancelled) {
+                    void get().recheckLibraryRoots({ silent: true })
+                  }
                   await Promise.all([
                     get().refreshLibraryStats(),
                     get().refreshFolderCounts(),
@@ -803,7 +962,7 @@ export const useBicasaStore = create<BicasaState>()(
               expanded.push(rfId)
               lazyLoaded.push(rfId)
               // Eagerly fetch 1st level children of each root so year folders appear immediately
-              const firstChildren = await backend.getFolderChildren(rf.id, false)
+              const firstChildren = await backend.getFolderChildren(rf.id, false).catch(() => [])
               folderMap = mergeBackendFolders(folderMap, rfId, firstChildren)
             }
 
@@ -842,6 +1001,8 @@ export const useBicasaStore = create<BicasaState>()(
               get().refreshStorageOverview(),
               get().ensurePersonsClustered(),
             ])
+            // Non-blocking background availability probe for library roots (never stalls startup)
+            void get().recheckLibraryRoots({ silent: true })
           } catch (err) {
             get().pushToast(t('toast.initFailed', { error: localizeBackendError(err) }), 'error')
           } finally {
@@ -1735,11 +1896,15 @@ export const useBicasaStore = create<BicasaState>()(
                 // Auto-scan subfolders for any folder (including roots like `2026` or `2010`)
                 // with <= 40 immediate subfolders so empty parent directories immediately reveal media.
                 const cur = get()
+                const curNode = cur.folders[folderId]
+                const rootStatus = curNode ? cur.libraryRootStatuses[curNode.rootId] : undefined
+                const isRootOffline = rootStatus === 'missing' || rootStatus === 'timeout'
                 const hasUnscannedChild = children.some((c) => !c.lastScannedAt)
                 const shouldAutoScan =
                   hasUnscannedChild ||
                   (cur.mediaItems.length === 0 && children.some((c) => c.hasSubfolders))
                 if (
+                  !isRootOffline &&
                   cur.activeView === 'folder' &&
                   cur.activeFolderId === folderId &&
                   children.length > 0 &&
@@ -2029,15 +2194,148 @@ export const useBicasaStore = create<BicasaState>()(
             return
           }
           const fidNum = Number(folderId)
+          const handleRemovedFolder = async (
+            fallbackParentId: string | null,
+            displayName: string,
+          ) => {
+            const curState = get()
+            const pruned = removeFolderSubtreeFromMaps(
+              curState.folders,
+              curState.expandedFolders,
+              curState.lazyLoadedFolders,
+              folderId,
+            )
+            const activeAffected =
+              curState.activeView === 'folder' &&
+              pruned.removedIds.has(curState.activeFolderId)
+            const safeParentId =
+              fallbackParentId && pruned.folders[fallbackParentId]
+                ? fallbackParentId
+                : null
+            set({
+              folders: pruned.folders,
+              expandedFolders: pruned.expandedFolders,
+              lazyLoadedFolders: pruned.lazyLoadedFolders,
+              ...(activeAffected
+                ? {
+                    activeView: safeParentId ? 'folder' : 'all',
+                    activeFolderId: safeParentId ?? '',
+                    lightboxMediaId: null,
+                    isCropMode: false,
+                    selectedMediaId: null,
+                    selectedPhotoFolderTrail: [],
+                  }
+                : {}),
+            })
+            await Promise.all([
+              get().refreshFolderCounts(),
+              get().refreshLibraryStats(),
+              get().refreshPersons(),
+              get().reloadMediaForCurrentView(),
+            ])
+            get().pushToast(
+              t('toast.folderRemovedSynced', { name: displayName }),
+              'info',
+            )
+          }
+
           void backend
             .refreshFolder(fidNum)
             .then(async (res) => {
-              set((s) => ({
-                folders: mergeBackendFolders(s.folders, folderId, res.children),
-              }))
-              if (get().activeView === 'folder' && get().activeFolderId === folderId) {
+              if (res.removed) {
+                await handleRemovedFolder(
+                  res.parentFolderId != null ? String(res.parentFolderId) : (node?.parentId ?? null),
+                  res.folderName || folderName,
+                )
+                return
+              }
+
+              const curBefore = get()
+              let nextFolders = { ...curBefore.folders }
+              let nextExpanded = [...curBefore.expandedFolders]
+              let nextLazy = [...curBefore.lazyLoadedFolders]
+              const prevChildIds = nextFolders[folderId]?.childrenIds ?? []
+              const freshIdSet = new Set(res.children.map((c) => String(c.id)))
+              const allPrunedIds = new Set<string>()
+              for (const oldCid of prevChildIds) {
+                if (!freshIdSet.has(oldCid) && nextFolders[oldCid]) {
+                  const pruned = removeFolderSubtreeFromMaps(
+                    nextFolders,
+                    nextExpanded,
+                    nextLazy,
+                    oldCid,
+                  )
+                  nextFolders = pruned.folders
+                  nextExpanded = pruned.expandedFolders
+                  nextLazy = pruned.lazyLoadedFolders
+                  for (const rid of pruned.removedIds) allPrunedIds.add(rid)
+                }
+              }
+              nextFolders = mergeBackendFolders(nextFolders, folderId, res.children)
+
+              // Also refresh already-expanded child subtrees so renamed grandchildren stay synced
+              for (const child of res.children) {
+                const cid = String(child.id)
+                if (!nextExpanded.includes(cid)) continue
+                const grandChildren = await backend.getFolderChildren(child.id, false).catch(() => null)
+                if (!grandChildren) continue
+                const grandFreshSet = new Set(grandChildren.map((g) => String(g.id)))
+                for (const oldGid of nextFolders[cid]?.childrenIds ?? []) {
+                  if (!grandFreshSet.has(oldGid) && nextFolders[oldGid]) {
+                    const pruned = removeFolderSubtreeFromMaps(
+                      nextFolders,
+                      nextExpanded,
+                      nextLazy,
+                      oldGid,
+                    )
+                    nextFolders = pruned.folders
+                    nextExpanded = pruned.expandedFolders
+                    nextLazy = pruned.lazyLoadedFolders
+                    for (const rid of pruned.removedIds) allPrunedIds.add(rid)
+                  }
+                }
+                nextFolders = mergeBackendFolders(nextFolders, cid, grandChildren)
+              }
+
+              const activeWasPruned =
+                get().activeView === 'folder' && allPrunedIds.has(get().activeFolderId)
+
+              set({
+                folders: nextFolders,
+                expandedFolders: nextExpanded,
+                lazyLoadedFolders: nextLazy,
+                ...(activeWasPruned
+                  ? {
+                      activeFolderId: folderId,
+                      lightboxMediaId: null,
+                      isCropMode: false,
+                      selectedMediaId: null,
+                    }
+                  : {}),
+              })
+
+              // Reload current view if viewing All, Favorites, this folder, or any ancestor/descendant of this folder
+              const curAfter = get()
+              let shouldReload =
+                curAfter.activeView === 'all' ||
+                curAfter.activeView === 'favorites' ||
+                activeWasPruned ||
+                (curAfter.activeView === 'folder' && curAfter.activeFolderId === folderId)
+              if (!shouldReload && curAfter.activeView === 'folder' && curAfter.activeFolderId) {
+                const descIds = new Set(getAllDescendantFolderIds(curAfter.folders, folderId))
+                if (descIds.has(curAfter.activeFolderId)) {
+                  shouldReload = true
+                } else {
+                  const activeDescIds = new Set(
+                    getAllDescendantFolderIds(curAfter.folders, curAfter.activeFolderId),
+                  )
+                  if (activeDescIds.has(folderId)) shouldReload = true
+                }
+              }
+              if (shouldReload) {
                 await get().reloadMediaForCurrentView()
               }
+
               if (res.children.length > 0) {
                 set({ autoScanningFolderId: folderId })
                 void backend.scanFolderSubtree(fidNum, 40, true).catch(() => {
@@ -2056,8 +2354,13 @@ export const useBicasaStore = create<BicasaState>()(
                 'success',
               )
             })
-            .catch((err) => {
-              get().pushToast(t('toast.refreshFailed', { error: localizeBackendError(err) }), 'error')
+            .catch(async (err) => {
+              const rawErr = String(err ?? '')
+              if (rawErr.includes('ERR_FOLDER_NOT_FOUND')) {
+                await handleRemovedFolder(node?.parentId ?? null, folderName)
+              } else {
+                get().pushToast(t('toast.refreshFailed', { error: localizeBackendError(err) }), 'error')
+              }
             })
             .finally(() => {
               set((s) => ({
@@ -2281,6 +2584,92 @@ export const useBicasaStore = create<BicasaState>()(
         if (get().backendMode === 'tauri') {
           void get().loadFacesForMedia(mediaId)
         }
+      },
+      openMediaFromSearch: (item, recipe) => {
+        if (get().backendMode === 'tauri') {
+          void backend.cancelVideoTranscodes().catch(() => {})
+        }
+        const seq = ++mediaLoadSeq
+        trailRequestSeq += 1
+        set((s) => {
+          const exists = s.mediaItems.some((m) => m.id === item.id)
+          const nextMedia = exists ? s.mediaItems : [item, ...s.mediaItems]
+          return {
+            activeView: 'folder',
+            activeFolderId: item.folderId,
+            mediaItems: nextMedia,
+            editRecipes: recipe ? { ...s.editRecipes, [item.id]: recipe } : s.editRecipes,
+            selectedMediaId: item.id,
+            userSelectedInView: true,
+            lightboxMediaId: item.id,
+            isCropMode: false,
+            personReturnStack: [],
+          }
+        })
+        get().syncSelectedPhotoFolderTrail(item.id)
+        if (get().backendMode !== 'tauri') return
+
+        void get().loadFacesForMedia(item.id)
+        const fidNum = Number(item.folderId)
+        if (Number.isNaN(fidNum)) return
+
+        // Background expand ancestor tree nodes & load full sibling folder media without blanking Lightbox
+        void (async () => {
+          try {
+            const ancestors = await backend.getFolderAncestors(fidNum).catch(() => [])
+            let nextFolders = { ...get().folders }
+            const nextExpanded = new Set(get().expandedFolders)
+            const nextLazy = new Set(get().lazyLoadedFolders)
+            for (const anc of ancestors) {
+              const ancId = String(anc.id)
+              nextExpanded.add(ancId)
+              if (!nextLazy.has(ancId) || !nextFolders[ancId]) {
+                const kids = await backend.getFolderChildren(anc.id, false).catch(() => null)
+                if (kids) {
+                  nextFolders = mergeBackendFolders(nextFolders, ancId, kids)
+                  nextLazy.add(ancId)
+                }
+              }
+            }
+            if (seq === mediaLoadSeq) {
+              set({
+                folders: nextFolders,
+                expandedFolders: Array.from(nextExpanded),
+                lazyLoadedFolders: Array.from(nextLazy),
+              })
+            }
+
+            const rawList = await backend.getMediaList({
+              scope: 'folder',
+              folderId: fidNum,
+              includeSubfolders: true,
+              sortBy: get().sortBy,
+              limit: get().mediaLoadLimit,
+            })
+            if (seq !== mediaLoadSeq) return
+
+            const latest = get()
+            const mapped: MediaItem[] = []
+            const nextRecipes: Record<string, CropRecipe> = { ...latest.editRecipes }
+            for (const raw of rawList) {
+              const res = mapMediaToUi(raw)
+              mapped.push(res.item)
+              if (res.recipe) nextRecipes[res.item.id] = res.recipe
+            }
+            // Keep the searched item pinned even if folder exceeds mediaLoadLimit
+            if (!mapped.some((m) => m.id === item.id)) {
+              mapped.unshift(item)
+            }
+            const sorted = sortMediaItems(mapped, latest.sortBy)
+            set({
+              mediaItems: sorted,
+              editRecipes: nextRecipes,
+            })
+            void get().loadFacesForMedia(item.id)
+          } catch {
+            // Keep searched item displayed even if background folder load fails
+          }
+        })()
       },
       closeLightbox: () => {
         if (get().backendMode === 'tauri') {
@@ -3040,7 +3429,14 @@ export const useBicasaStore = create<BicasaState>()(
       },
       removeLibraryRoot: async (rootId) => {
         if (get().backendMode !== 'tauri') {
-          set((s) => ({ libraryRoots: s.libraryRoots.filter((r) => r.id !== rootId) }))
+          set((s) => {
+            const nextStatuses = { ...s.libraryRootStatuses }
+            delete nextStatuses[rootId]
+            return {
+              libraryRoots: s.libraryRoots.filter((r) => r.id !== rootId),
+              libraryRootStatuses: nextStatuses,
+            }
+          })
           return
         }
         try {
@@ -3050,17 +3446,354 @@ export const useBicasaStore = create<BicasaState>()(
           for (const [k, f] of Object.entries(nextFolders)) {
             if (f.rootId === rootId) delete nextFolders[k]
           }
+          const nextStatuses = { ...get().libraryRootStatuses }
+          delete nextStatuses[rootId]
           set({
             libraryRoots: roots.map(mapRootToUi),
+            libraryRootStatuses: nextStatuses,
             folders: nextFolders,
             activeView: 'all',
             activeFolderId: '',
             personReturnStack: [],
           })
-          await get().reloadMediaForCurrentView()
+          await Promise.all([
+            get().reloadMediaForCurrentView(),
+            get().refreshLibraryStats(),
+            get().refreshPersons(),
+          ])
           get().pushToast(t('toast.rootRemoved'), 'info')
         } catch (err) {
           get().pushToast(t('toast.rootRemoveFailed', { error: localizeBackendError(err) }), 'error')
+        }
+      },
+      recheckLibraryRoots: async (options) => {
+        if (get().backendMode !== 'tauri') {
+          if (!options?.silent) {
+            get().pushToast(t('toast.rootsRecheckAllOnline'), 'success')
+          }
+          return
+        }
+        set({ isCheckingRoots: true })
+        try {
+          const rows = await backend.checkLibraryRootsAvailability()
+          const nextStatuses: Record<string, LibraryRootStatus> = {}
+          let offlineCount = 0
+          for (const row of rows) {
+            nextStatuses[String(row.rootId)] = row.status
+            if (row.status !== 'online') offlineCount += 1
+          }
+          set({ libraryRootStatuses: nextStatuses })
+          if (!options?.silent) {
+            if (offlineCount > 0) {
+              get().pushToast(t('toast.rootsRecheckOffline', { count: offlineCount }), 'info')
+            } else {
+              get().pushToast(t('toast.rootsRecheckAllOnline'), 'success')
+            }
+          }
+        } catch (err) {
+          if (!options?.silent) {
+            get().pushToast(t('toast.rootsRecheckFailed', { error: localizeBackendError(err) }), 'error')
+          }
+        } finally {
+          set({ isCheckingRoots: false })
+        }
+      },
+      relocateLibraryRoot: async (rootId, newPath) => {
+        const trimmed = newPath.trim()
+        if (!trimmed) return false
+        if (get().backendMode !== 'tauri') {
+          get().pushToast(t('toast.rootRelocatedMock', { path: trimmed }), 'success')
+          return true
+        }
+        try {
+          const res = await backend.relocateLibraryRoot(Number(rootId), trimmed)
+          const [rootsRaw, rootFoldersRaw] = await Promise.all([
+            backend.getLibraryRoots(),
+            backend.getFolderChildren(null, false),
+          ])
+          const prevFolders = get().folders
+          const expandedIds = get().expandedFolders
+          const refreshedIds = new Set<string>()
+          let nextFolders: Record<string, FolderNode> = { ...prevFolders }
+          for (const rf of rootFoldersRaw) {
+            const rfId = String(rf.id)
+            refreshedIds.add(rfId)
+            nextFolders[rfId] = mapFolderToUi(rf, prevFolders[rfId]?.childrenIds ?? [])
+          }
+          // Refresh loaded/expanded subfolders under the relocated root so fullPath stays fresh
+          const affectedExpanded = expandedIds.filter((id) => prevFolders[id]?.rootId === rootId)
+          for (const fid of affectedExpanded) {
+            const fidNum = Number(fid)
+            if (Number.isNaN(fidNum)) continue
+            const children = await backend.getFolderChildren(fidNum, false).catch(() => null)
+            if (children) {
+              for (const child of children) {
+                refreshedIds.add(String(child.id))
+              }
+              nextFolders = mergeBackendFolders(nextFolders, fid, children)
+            }
+          }
+          // Remap fullPath for any remaining cached (unexpanded) folders under this root
+          // so stale old-root prefixes never linger while keeping childrenIds & counts intact
+          for (const [fid, node] of Object.entries(nextFolders)) {
+            if (node.rootId !== rootId || refreshedIds.has(fid)) continue
+            const remapped = remapWindowsPathPrefix(res.oldPath, res.newPath, node.fullPath)
+            if (remapped && remapped !== node.fullPath) {
+              nextFolders[fid] = { ...node, fullPath: remapped }
+            }
+          }
+          set((s) => ({
+            libraryRoots: rootsRaw.map(mapRootToUi),
+            folders: nextFolders,
+            libraryRootStatuses: { ...s.libraryRootStatuses, [rootId]: 'online' },
+          }))
+          await Promise.all([
+            get().refreshLibraryStats(),
+            get().refreshFolderCounts(),
+            get().reloadMediaForCurrentView(),
+          ])
+          const activeId = get().lightboxMediaId ?? get().selectedMediaId
+          if (activeId) {
+            get().syncSelectedPhotoFolderTrail(activeId)
+          }
+          get().pushToast(
+            t('toast.rootRelocated', { path: res.newPath, media: res.updatedMedia }),
+            'success',
+          )
+          return true
+        } catch (err) {
+          get().pushToast(t('toast.rootRelocateFailed', { error: localizeBackendError(err) }), 'error')
+          return false
+        }
+      },
+      relocateFolder: async (folderId, newPath) => {
+        const trimmed = newPath.trim()
+        if (!trimmed) return false
+        if (get().backendMode !== 'tauri') {
+          get().pushToast(t('toast.folderRelocatedMock', { path: trimmed }), 'success')
+          return true
+        }
+        try {
+          const res = await backend.relocateFolder(Number(folderId), trimmed)
+          const fidNum = Number(folderId)
+          const prevFolders = get().folders
+          const oldParentId = prevFolders[folderId]?.parentId ?? null
+          const refreshedIds = new Set<string>()
+          const refreshedParentIds = new Set<string>()
+          let nextFolders: Record<string, FolderNode> = { ...prevFolders }
+
+          // Refresh ancestors so updated name/parent_id/childrenIds stay accurate
+          const ancestors = await backend.getFolderAncestors(fidNum).catch(() => [])
+          const newLabel = res.newPath.split('\\').filter(Boolean).pop() ?? res.newPath
+          if (nextFolders[folderId]) {
+            nextFolders[folderId] = {
+              ...nextFolders[folderId],
+              name: newLabel,
+              fullPath: res.newPath,
+            }
+            refreshedIds.add(folderId)
+          }
+          for (const anc of ancestors) {
+            const ancId = String(anc.id)
+            if (ancId === folderId) {
+              nextFolders[ancId] = {
+                ...(nextFolders[ancId] ?? {
+                  id: ancId,
+                  rootId: String(res.rootId),
+                  parentId: anc.parentId != null ? String(anc.parentId) : null,
+                  name: anc.name,
+                  fullPath: anc.fullPath,
+                  childrenIds: [],
+                }),
+                name: anc.name,
+                fullPath: anc.fullPath,
+                parentId: anc.parentId != null ? String(anc.parentId) : null,
+              }
+              refreshedIds.add(ancId)
+            }
+            const kids = await backend.getFolderChildren(anc.id, false).catch(() => null)
+            if (kids) {
+              refreshedParentIds.add(ancId)
+              for (const k of kids) refreshedIds.add(String(k.id))
+              nextFolders = mergeBackendFolders(nextFolders, ancId, kids)
+            }
+          }
+
+          // P3G-R28-01: If moved across parents, refresh old parent's childrenIds & hasSubfolders
+          if (oldParentId && !refreshedParentIds.has(oldParentId) && nextFolders[oldParentId]) {
+            const oldKids = await backend
+              .getFolderChildren(Number(oldParentId), false)
+              .catch(() => null)
+            if (oldKids) {
+              nextFolders = mergeBackendFolders(nextFolders, oldParentId, oldKids)
+            } else {
+              const filteredChildren = nextFolders[oldParentId].childrenIds.filter(
+                (id) => id !== folderId,
+              )
+              nextFolders[oldParentId] = {
+                ...nextFolders[oldParentId],
+                childrenIds: filteredChildren,
+                hasSubfolders: filteredChildren.length > 0,
+              }
+            }
+          }
+
+          // Remap fullPath for any remaining cached descendants under this folder
+          const oldDescIds = new Set(getAllDescendantFolderIds(prevFolders, folderId))
+          for (const [fid, node] of Object.entries(nextFolders)) {
+            if (!oldDescIds.has(fid) || refreshedIds.has(fid)) continue
+            const remapped = remapWindowsPathPrefix(res.oldPath, res.newPath, node.fullPath)
+            if (remapped && remapped !== node.fullPath) {
+              nextFolders[fid] = { ...node, fullPath: remapped }
+            }
+          }
+
+          set({ folders: nextFolders })
+          await Promise.all([
+            get().refreshLibraryStats(),
+            get().refreshFolderCounts(),
+            get().reloadMediaForCurrentView(),
+          ])
+          const activeId = get().lightboxMediaId ?? get().selectedMediaId
+          if (activeId) {
+            get().syncSelectedPhotoFolderTrail(activeId)
+          }
+          get().pushToast(
+            t('toast.folderRelocated', { path: res.newPath, media: res.updatedMedia }),
+            'success',
+          )
+          return true
+        } catch (err) {
+          get().pushToast(t('toast.folderRelocateFailed', { error: localizeBackendError(err) }), 'error')
+          return false
+        }
+      },
+      openFolderInExplorer: async (folderId) => {
+        if (get().backendMode !== 'tauri') {
+          const name = get().folders[folderId]?.name ?? folderId
+          get().pushToast(t('toast.openFolderExplorerMock', { name }), 'info')
+          return
+        }
+        const fidNum = Number(folderId)
+        if (Number.isNaN(fidNum)) return
+        try {
+          await backend.openFolderInExplorer(fidNum)
+        } catch (err) {
+          get().pushToast(
+            t('toast.openFolderExplorerFailed', { error: localizeBackendError(err) }),
+            'error',
+          )
+        }
+      },
+      batchRemoveMediaFromPerson: async (personId, mediaIds) => {
+        const uniqIds = Array.from(new Set(mediaIds))
+        if (uniqIds.length === 0) return false
+        const person = get().persons.find((p) => p.id === personId)
+        const personDisplayName = person
+          ? localizePersonName(person.name, person.isUnnamed)
+          : t('toolbar.peopleShort')
+
+        if (get().backendMode !== 'tauri') {
+          const removeSet = new Set(uniqIds)
+          const newPid = `p-u-${Date.now()}`
+          const fallbackAvatar =
+            get().mediaItems.find((m) => removeSet.has(m.id))?.thumbUrl ?? ''
+          set((s) => ({
+            persons: [
+              ...s.persons,
+              {
+                id: newPid,
+                name: t('people.unnamedDefault'),
+                isUnnamed: true,
+                isHidden: false,
+                coverAvatarUrl: fallbackAvatar,
+                accentTone: 'var(--accent)',
+              },
+            ],
+            mediaItems: s.mediaItems.map((m) =>
+              removeSet.has(m.id)
+                ? {
+                    ...m,
+                    faces: m.faces.map((f) =>
+                      f.personId === personId ? { ...f, personId: newPid, isManual: true } : f,
+                    ),
+                  }
+                : m,
+            ),
+          }))
+          get().pushToast(
+            t('toast.personMediaRemoved', { count: uniqIds.length, name: personDisplayName }),
+            'success',
+          )
+          return true
+        }
+
+        try {
+          const res = await backend.batchRemoveMediaFromPerson(
+            Number(personId),
+            uniqIds.map(Number).filter((n) => !Number.isNaN(n)),
+          )
+          await get().refreshPersons()
+          if (res.personDeleted) {
+            set((s) => ({
+              selectedPersonIds: s.selectedPersonIds.filter((id) => id !== personId),
+              personFilterIds: s.personFilterIds.filter((id) => id !== personId),
+              personReturnStack: s.personReturnStack.flatMap((entry) => {
+                if (entry.view === 'person-detail') {
+                  return entry.personId === personId ? [] : [entry]
+                }
+                if (entry.view === 'people-filter') {
+                  const nextIds = entry.personFilterIds.filter((id) => id !== personId)
+                  if (nextIds.length === 0) return []
+                  if (nextIds.length === 1) {
+                    return [
+                      {
+                        ...entry,
+                        view: 'person-detail',
+                        personId: nextIds[0],
+                        personFilterIds: [],
+                      },
+                    ]
+                  }
+                  return [{ ...entry, personFilterIds: nextIds }]
+                }
+                return [entry]
+              }),
+            }))
+            if (get().activeView === 'person-detail' && get().activePersonId === personId) {
+              get().navigateBackFromPersonView()
+            } else if (get().activeView === 'people-filter') {
+              const remainingFilter = get().personFilterIds
+              if (remainingFilter.length === 0) {
+                get().navigateBackFromPersonView()
+              } else if (remainingFilter.length === 1) {
+                set({ activeView: 'person-detail', activePersonId: remainingFilter[0] })
+                await get().reloadMediaForCurrentView()
+              } else {
+                await get().reloadMediaForCurrentView()
+              }
+            }
+          } else {
+            await get().reloadMediaForCurrentView()
+          }
+          const activeId = get().lightboxMediaId ?? get().selectedMediaId
+          if (activeId && get().mediaItems.some((m) => m.id === activeId)) {
+            void get().loadFacesForMedia(activeId)
+          }
+          get().pushToast(
+            t('toast.personMediaRemoved', {
+              count: res.affectedMedia || uniqIds.length,
+              name: personDisplayName,
+            }),
+            'success',
+          )
+          return true
+        } catch (err) {
+          get().pushToast(
+            t('toast.personMediaRemoveFailed', { error: localizeBackendError(err) }),
+            'error',
+          )
+          return false
         }
       },
       saveOriginalCopy: async (mediaId) => {

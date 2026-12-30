@@ -13,6 +13,7 @@ import {
   HardDrive,
   Info,
   Keyboard,
+  Loader2,
   Palette,
   Pause,
   Play,
@@ -33,10 +34,12 @@ import {
 } from '@/lib/themes'
 import {
   backend,
+  formatBackupDefaultFilename,
   pickDirectoryDialog,
   pickExecutableDialog,
   pickFileDialog,
   pickJsonFileDialog,
+  saveDbBackupDialog,
   saveJsonFileDialog,
 } from '@/lib/backend'
 import {
@@ -98,8 +101,12 @@ export function SettingsModal() {
   const activeFolderId = useBicasaStore((s) => s.activeFolderId)
   const folders = useBicasaStore((s) => s.folders)
   const libraryRoots = useBicasaStore((s) => s.libraryRoots)
+  const libraryRootStatuses = useBicasaStore((s) => s.libraryRootStatuses)
+  const isCheckingRoots = useBicasaStore((s) => s.isCheckingRoots)
   const addLibraryRoot = useBicasaStore((s) => s.addLibraryRoot)
   const removeLibraryRoot = useBicasaStore((s) => s.removeLibraryRoot)
+  const recheckLibraryRoots = useBicasaStore((s) => s.recheckLibraryRoots)
+  const relocateLibraryRoot = useBicasaStore((s) => s.relocateLibraryRoot)
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
   const gentleBgIndex = useBicasaStore((s) => s.gentleBgIndex)
   const setGentleBgIndex = useBicasaStore((s) => s.setGentleBgIndex)
@@ -198,6 +205,7 @@ export function SettingsModal() {
   const [pendingStorageTarget, setPendingStorageTarget] = useState<{ path: string | null; label: string } | null>(null)
   const [isMigratingStorage, setIsMigratingStorage] = useState(false)
   const [migrationProgress, setMigrationProgress] = useState<StorageMigrationProgress | null>(null)
+  const [isBackingUpDb, setIsBackingUpDb] = useState(false)
   const [cpuThreadsDraft, setCpuThreadsDraft] = useState(cpuThreadLimit)
 
   // AI confirmation dialogs
@@ -402,22 +410,66 @@ export function SettingsModal() {
                 <h3 className="text-[13px] font-medium text-[var(--text-primary)]">{t('settings.libraryRootsTitle')}</h3>
 
                 <div className="space-y-2">
-                  {libraryRoots.map((root) => (
+                  {libraryRoots.map((root) => {
+                    const status = libraryRootStatuses[root.id]
+                    const isOffline = status === 'missing' || status === 'timeout'
+                    return (
                     <div
                       key={root.id}
-                      className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5"
+                      className={cn(
+                        'flex flex-wrap items-center justify-between gap-3 rounded-[10px] border px-3.5 py-2.5',
+                        isOffline
+                          ? 'border-[var(--warning-border)] bg-[var(--warning-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]',
+                      )}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                          {root.path}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                            {root.path}
+                          </span>
+                          {isOffline && (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-[var(--warning-border)] bg-[var(--bg-canvas)]/60 px-1.5 py-0.5 text-[10px] font-medium text-[var(--warning-text)]">
+                              <AlertTriangle className="h-3 w-3" />
+                              {status === 'timeout'
+                                ? t('settings.rootStatusTimeout')
+                                : t('settings.rootStatusMissing')}
+                            </span>
+                          )}
                         </div>
                         <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
                           {t('settings.rootStats', { folders: root.folderCount, media: root.mediaCount })}
                         </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         {backendMode === 'tauri' && (
                           <>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={isCheckingRoots}
+                              onClick={() => void recheckLibraryRoots()}
+                              title={t('settings.recheckRootTitle')}
+                            >
+                              <RefreshCw className={cn('h-3 w-3', isCheckingRoots && 'animate-spin')} />
+                              {t('grid.offlineRecheckBtn')}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={async () => {
+                                const picked = await pickDirectoryDialog(
+                                  t('settings.relocateRootDialogTitleNamed', { name: root.label }),
+                                )
+                                if (picked) {
+                                  await relocateLibraryRoot(root.id, picked)
+                                }
+                              }}
+                              title={t('settings.relocateRootTitle')}
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              {t('settings.relocateButton')}
+                            </Button>
                             <Button
                               variant="ghost"
                               size="sm"
@@ -448,7 +500,8 @@ export function SettingsModal() {
                         )}
                       </div>
                     </div>
-                  ))}
+                    )
+                  })}
                   {libraryRoots.length === 0 && (
                     <div className="rounded-[10px] border border-dashed border-[var(--border-strong)] px-4 py-5 text-center text-[12px] text-[var(--text-muted)]">
                       {t('settings.noRoots')}
@@ -845,8 +898,44 @@ export function SettingsModal() {
                     {t('settings.databaseDesc')}
                   </p>
                 </div>
-                <div className="shrink-0 tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
-                  {formatFileSize(storageOverview?.database.totalBytes ?? 0)}
+                <div className="flex shrink-0 items-center gap-3">
+                  <div className="tabular-nums text-[13px] font-semibold text-[var(--text-primary)]">
+                    {formatFileSize(storageOverview?.database.totalBytes ?? 0)}
+                  </div>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    disabled={isBackingUpDb || backendMode !== 'tauri'}
+                    onClick={async () => {
+                      const dest = await saveDbBackupDialog(
+                        formatBackupDefaultFilename(),
+                        t('settings.backupDbDialogTitle'),
+                      )
+                      if (!dest) return
+                      setIsBackingUpDb(true)
+                      try {
+                        const res = await backend.backupDatabaseToPath(dest)
+                        pushToast(
+                          t('toast.dbBackupDone', { size: formatFileSize(res.sizeBytes) }),
+                          'success',
+                        )
+                      } catch (err) {
+                        pushToast(
+                          t('toast.dbBackupFailed', { error: localizeBackendError(err, t) }),
+                          'error',
+                        )
+                      } finally {
+                        setIsBackingUpDb(false)
+                      }
+                    }}
+                  >
+                    {isBackingUpDb ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Download className="h-3 w-3" />
+                    )}
+                    {t('settings.backupDbButton')}
+                  </Button>
                 </div>
               </section>
             </TabsContent>

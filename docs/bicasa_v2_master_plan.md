@@ -14,6 +14,7 @@
 2. **嚴格執行「分階段 + 關卡確認（Gate）」**：
    - 每個 Phase 完成後**必須停下來**，展示成果並等待使用者實際操作確認通過，**禁止擅自跨進下一個 Phase**。
    - **先讓 UI 有樣子再寫後端**：Phase 0 先完成獨立視窗與完整假資料可互動 UI 原型，使用者拍板後才開發真實掃描、DB 與外掛邏輯。
+   - **UI 變更／正式版發布前強制瀏覽器 Full Regression Test**：凡涉及 UI 變更或任何正式版本發布前，獨立 QA 除自動化基線與二進位檢查外，必須同步啟動前端瀏覽器對實際渲染畫面執行 Full Regression Test（詳見 `QA/REGRESSION_CHECKLIST.md` `REG-09`）。
 3. **第一輪環境檢查**：
    - 動工建立專案前，先檢查使用者電腦的環境是否備妥：`node` / `pnpm`（或 `npm`）、`rustc` / `cargo`、Windows `WebView2` 與 MSVC C++ Build Tools。
    - 若缺少 Rust / Build Tools，先列出精確安裝方式讓使用者確認，或先啟動前端 Vite 原型讓 UI 驗證先行。
@@ -117,7 +118,7 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
 - 頂部工具列直接搜尋框（`Ctrl+K` 聚焦輸入，結果直呈於主畫布縮圖牆）面向統一的 `SearchProvider` 介面，支援模式切換與範圍過濾：
   - **Phase 1 內建**：`KeywordSearchProvider`（SQLite FTS5：檔名、資料夾路徑、副檔名、拍攝日期、相機型號）。
   - **Phase 3 新增**：`FaceSearchProvider`（AI 人臉辨識與搜尋：以人物／人臉 ID 篩選、跨資料夾找同一個人，並支援**多選人物「交集 AND（合照）」與「聯集 OR（任一人）」**條件查詢）。
-  - **Phase 4A 規劃**：`SemanticSearchProvider`（本機多語 ONNX **SigLIP 2**，支援繁體中文與英文、雙模型檔位按需下載、純 Rust 向量檢索、搭配頂部工具列即時搜尋與目前範圍過濾）。
+  - **Phase 5（v0.5.0）規劃**：`SemanticSearchProvider`（本機多語 ONNX **SigLIP 2**，支援繁體中文與英文、雙模型檔位按需下載、純 Rust 向量檢索、搭配頂部工具列即時搜尋與目前範圍過濾）。
 - *設計取捨紀錄*：已移除原規劃之 `LlmQueryProvider`（Ollama / LM Studio），避免增加一般使用者的外部服務安裝與維運門檻。
 
 ---
@@ -136,7 +137,7 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
   - `cache/previews/`（HEIC/RAW 轉出的檢視快取）
   - `face_thumbs/`（獨立 160×160 人臉頭像，與一般縮圖快取及 LRU 清理完全隔離）
   - `models/`（按需下載的 ONNX 模型）
-  - `semantic/`（Phase 4A 獨立的語意向量索引檔，不膨脹 `bicasa.db`）
+  - `semantic/`（Phase 5 獨立的語意向量索引檔，不膨脹 `bicasa.db`）
 
 ### 5.2 SQLite Schema 藍圖（WAL + 完整索引 + `user_version` Migration）
 
@@ -153,9 +154,10 @@ Bicasa 致敬經典 **Picasa** 的輕快、直覺與零干擾相片管理體驗�
   - 索引：`idx_faces_media(media_id)`, `idx_faces_person(person_id)`, `idx_faces_ignored(is_ignored)`
 - `edit_recipes`：`id`, `media_id` (UNIQUE), `steps_json` (TEXT，有序外掛操作陣列), `updated_at`
 - `plugin_configs`：`plugin_id` (PK), `enabled`, `config_json`, `updated_at`
-- **預留擴充（Phase 4A 啟用）**：
-  - `<storage_dir>/semantic/`（Phase 4A 語意向量獨立儲存於此目錄的向量索引檔，**不膨脹 `bicasa.db`**；主資料庫僅透過 `media_items.semantic_scan_status` 記錄掃描狀態，搭配純 Rust 記憶體點積檢索）
-  - `media_annotations`（選用，僅保留人工標籤／備註，如 `media_id`, `source` (`manual`), `tags_json`, `caption`, `updated_at`）
+- **預留擴充**：
+  - `albums` / `album_items`（Phase 4A / `v0.4.0` 啟用：非破壞性虛擬相簿，`albums(id, name, cover_media_id, created_at, updated_at)` 與 `album_items(album_id, media_id, sort_order, added_at)`，不搬移／複製原檔）。
+  - `<storage_dir>/semantic/`（Phase 5 / `v0.5.0` 啟用：語意向量獨立儲存於此目錄的向量索引檔，**不膨脹 `bicasa.db`**；主資料庫僅透過 `media_items.semantic_scan_status` 記錄掃描狀態，搭配純 Rust 記憶體點積檢索）。
+  - `media_annotations`（選用，僅保留人工標籤／備註，如 `media_id`, `source` (`manual`), `tags_json`, `caption`, `updated_at`）。
 
 ### 5.3 針對 `z:\` NAS（2,300+ 目錄）的效能策略
 
@@ -264,7 +266,7 @@ bicasa/
   - 完成前端全元件文案、日期格式與後端外掛／模型／未命名人物／常見錯誤訊息本地化。
 
 ### Phase 3D — 統一快取與 AI 儲存目錄重構（已完成 · `v0.3.0-phase3d`）
-- **目標**：將原本分散的縮圖快取目錄、AI 模型目錄與固定人臉頭像目錄，收斂為單一可自訂「快取與 AI 資料目錄（`storage_dir`）」，同時維持 `bicasa.db` 輕量固定於 `%LOCALAPPDATA%\Bicasa\`，並為 Phase 4A 語意向量預留獨立 `semantic/` 子目錄。
+- **目標**：將原本分散的縮圖快取目錄、AI 模型目錄與固定人臉頭像目錄，收斂為單一可自訂「快取與 AI 資料目錄（`storage_dir`）」，同時維持 `bicasa.db` 輕量固定於 `%LOCALAPPDATA%\Bicasa\`，並為後續語意向量預留獨立 `semantic/` 子目錄。
 - **交付內容**：
   - 後端 `AppState` 整合為單一 `storage_dir`（自動建立並管理 `cache/`、`face_thumbs/`、`models/`），將 `set_cache_dir` + `set_ai_models_dir` 合併為單一 `set_storage_dir(path, migrate_existing)`（免重啟熱切換、禁止 NAS/UNC 與路徑重疊），並保持既有舊設定（`cache_dir` / `ai_models_dir`）向下相容。
   - 前端「設定 → 儲存與快取」改為頂部單一「快取與 AI 資料目錄」選擇器＋下方各子項目（縮圖與預覽、人臉頭像、AI 模型、主資料庫唯讀卡片含「開啟所在資料夾」按鈕）容量總覽與各自獨立的清理／管理按鈕。
@@ -298,26 +300,44 @@ bicasa/
   - **正式版 `1024×1024` App Icon（已完成）**：已於 `v0.3.3` 定案並保存為 `src-tauri/icons/icon-1024.png`（B2 無底框四片光學玻璃光圈），Phase 3F 直接由此檔衍生 Microsoft Store Visual Assets 即可。
 - **🚪 Gate 3F（使用者確認）**：Microsoft Store 通過審核並成功從 Store 安裝與驗證運作。
 
-### Phase 4A — 頂部即時搜尋、本機語意搜圖（SigLIP 2）與誤判臉批次移出
-- **目標**：提升日常找圖效率，純本機免外部服務實現繁中／英文畫面搜尋，並補齊人臉誤判整理體驗。
+### Phase 3G — 核心穩定度與日常整理修補（已完成 · `v0.3.4`）
+- **狀態**：QA Round 29（`PASS` · `0 OPEN`、`95 passed`、937 鍵 i18n、5 件安裝包二進位 `REG-01`–`REG-08` 全數通過）＋前端瀏覽器 QA（4 項全 `PASS`、`0` console/page 錯誤）＋使用者實機驗收（Gate 3G 通過）。
+- **目標**：在推展大型新功能前，專注把日常瀏覽、斷線／搬移容錯、搜尋、人臉整理與資料備份打磨到極度穩固（零新 AI 模型，發布 `v0.3.4` 至 GitHub Releases 與 Microsoft Store）。
+- **交付內容**：
+  - **修正縮圖牆臨界高度捲軸震盪抖動（`PhotoGrid.tsx`）**：捲動容器改為 `overflow-y-scroll`（透明 `8px` 固定槽位）＋ `ResizeObserver` `Math.floor` 過濾，根治臨界高度 60fps 畫面抖動。
+  - **遺失／離線圖庫根目錄背景偵測＋根目錄／子資料夾重新定位（`relocate_library_root` / `relocate_folder`）**：啟動後背景執行緒平行非同步檢查（每根目錄 `2.5s` 逾時保護、**絕不自動刪除**既有 DB／人臉／收藏／裁切紀錄）；區分根目錄離線與在線子資料夾改名，均具抽樣檔案結構防呆（`ERR_RELOCATE_MISMATCH`）與兩階段交易式路徑／FTS 重寫，100% 保留人臉與編輯紀錄。
+  - **單人相簿右鍵／多選批次移出誤判照片（方案 5A）**：單人相簿支援 `Ctrl`/`Shift` 多選與右鍵批次移出，自動合建 **1 個新的「未命名人物 #N」**（`is_manual = 1`，立即可於人物牆找回改名、不洗版，且 `cluster.rs` 補齊 `AND is_manual = 0` 確保重分群絕不吸回原人物）。
+  - **一鍵安全匯出資料庫備份（`bicasa.db`）**：設定頁主資料庫卡片維持唯讀並新增「備份資料庫…」按鈕，後端以參數化 SQLite `VACUUM INTO ?1` ＋ 併發鎖 ＋ 檔頭驗證 ＋ `.prev_bak` 安全原子替換產出完整單檔快照。
+  - **日常瀏覽與搜尋體驗補強**：修正 `Ctrl+K` 跨資料夾搜尋點開黑畫面（0ms 注入開圖＋背景切夾）與 FTS5 短路漏搜 EXIF `taken_at`（合併查詢並跳脫 `LIKE` 萬用字元）；修正重新整理強制同步目錄樹與畫布、已刪子夾友善退回父夾並以資料夾名稱提示（消除原始 `Folder 11xxx not found`）；目錄樹右鍵新增「在檔案總管中開啟」（直接開啟資料夾內部，MSIX 相容）。
+- **🚪 Gate 3G（已通過）**：QA Round 29 + 瀏覽器前端 QA + 使用者實機驗收全數通過，準備提交／標記 `v0.3.4` 並發布（`Bicasa_0.3.4.0_x64_store.msix` 待 Store 首審通過後直接推送更新）。
+
+### Phase 4A — 自訂虛擬相簿與批次匯出模式切換（`v0.4.0` 第一階段）
+- **目標**：補足經典相片管理的「自訂相簿挑選與一鍵匯出」核心場景，維持 100% 非破壞性架構。
+- **交付內容**：
+  - **自訂虛擬相簿（Custom Albums）**：新增 SQLite `albums` / `album_items` 表（絕不搬移或複製 NAS／本機原檔，同一張照片可同時歸入多個相簿）；左側邊欄新增「相簿」獨立分區，支援建立／改名／刪除相簿與更換封面，並於縮圖牆與 Lightbox 支援右鍵與多選「加入相簿／從相簿移出」。
+  - **批次匯出支援「扁平同目錄」與「保留原目錄結構」二選一**：擴充既有安全批次匯出引擎（本機／USB 防護、容量檢查、`.tmp` 原子寫入、可選套用非破壞性裁切），新增匯出結構選項——「全部匯出至同一資料夾（遇同名自動編號 `_1`）」或「保留原目錄結構」——讓自訂相簿、收藏夾、人物相簿與多人篩選匯出同步受惠。
+- **🚪 Gate 4A（使用者確認）**：驗證自訂相簿建立／挑選動線、兩種匯出結構結果與原檔零變動。
+
+### Phase 4B — 進階調圖、濾鏡與相片 AI Upscale（`v0.4.0` 第二階段）
+- **目標**：在 `EditPlugin` 非破壞性管線上整合進階調色、預設濾鏡與按需下載的相片超解析度放大。
+- **交付內容**：
+  - **進階調圖與預設濾鏡（`EditPlugin` 套件）**：曝光、對比、高光／陰影、飽和度、色溫／色調、旋轉與預設濾鏡，沿用既有 `edit_recipes` 非破壞性管線與另存匯出。
+  - **相片 AI Upscale（按需下載 ONNX，切片 Tiling DirectML 推理）**：針對老照片、低解析度掃描檔或裁切後小圖提供 2×／4× 超解析度放大（如輕量 `realesr-general-x4v3` / `Real-ESRGAN-x2plus` ONNX 模型按需下載並驗證 SHA-256）；採 `256×256`／`512×512` 切片＋重疊羽化拼接，將 VRAM 峰值壓在 ~1–2 GB 以內（獨顯與現代內顯皆可執行，純 CPU 降級附進度條與隨時取消），僅允許「另存高解析副本」（絕不覆寫原圖，並對超高畫素原圖提示防呆）。
+  - *架構取捨紀錄*：**不內建影片 Upscale**（算力需求為相片千倍以上、逐幀套相片模型會產生嚴重時間閃爍，且 VFR 音畫同步與硬體編碼管線過重，不符 Bicasa 輕量穩定定位）。
+- **🚪 Gate 4B（使用者確認）**：驗證調圖預覽與匯出畫質、切片 Upscale 的 VRAM／速度表現與取消回應性，發布 `v0.4.0`。
+
+### Phase 5 — 頂部即時搜尋列與本機多語語意搜圖（`v0.5.0` · 壓軸）
+- **目標**：在核心瀏覽、整理與編輯功能久經實測穩定後，再導入純本機、免外部服務的繁中／英文畫面語意搜圖與頂部即時搜尋體驗。
 - **交付內容**：
   - **頂部工具列直接輸入搜尋**：取代原遮蔽式 `Ctrl+K` 彈窗，`Ctrl+K` 改為直接聚焦並全選頂部輸入框；支援切換「關鍵字／語意 (AI)」與「目前範圍（含所有子資料夾）／全部圖庫」；結果直接呈現在主畫布縮圖牆並支援批次結構化匯出（下拉僅保留輕量人物捷徑建議）。
   - **本機多語語意搜圖（SigLIP 2 ONNX · Apache-2.0）**：
     - 提供「標準 FP16 推薦版」與「輕量量化版」雙模型檔位按需下載與移除，與人臉模型及人臉資料庫完全獨立。
     - 語意向量獨立儲存於 `<storage_dir>/semantic/`（不膨脹 `bicasa.db`，更換模型或清空語意索引皆不影響主資料庫）；圖片編碼走 DirectML（GPU）→ CPU 降級，單次文字查詢走 CPU（毫秒級不搶顯存）；手動觸發掃描、僅掃圖片、瀏覽時自動讓位、純 Rust 記憶體向量點積。
-  - **單人相簿右鍵／多選批次移出誤判照片**：在單人相簿縮圖牆支援單張右鍵或 `Ctrl` / `Shift` 多選後「移出『人物名稱』」，將歸屬該人物的人臉解除歸屬（`person_id = NULL`）並標記 `is_manual = 1`（重新分群不會吸回，之後仍可於 Lightbox 改派），同步更新人物封面與質心。
-  - **修正縮圖牆臨界高度捲軸震盪抖動（`PhotoGrid.tsx`）**：將捲動容器由 `overflow-y-auto` 改為 `overflow-y-scroll`（搭配透明 `8px` 固定捲軸槽位，並於 `ResizeObserver` 以 `Math.floor` 過濾無實質變動），徹底斷開「捲軸顯示 ↔ 容器寬度 -8px ↔ 等比縮圖高度縮小 ↔ 捲軸隱藏」造成的 60fps 畫面抖動。
+- **🚪 Gate 5（使用者確認）**：實測繁中／英文語意檢索準確度、顯存／記憶體控制與瀏覽讓位流暢度，發布 `v0.5.0`。
 
-### Phase 4B — 進階調圖與濾鏡（EditPlugin 套件）
-- **目標**：將基礎調色與濾鏡整合為一致的非破壞性編輯體驗，不拆散成多套工具面板。
-- **交付內容**：
-  - 進階調圖（曝光、對比、高光／陰影、飽和度、色溫／色調、旋轉）與預設濾鏡套件，沿用既有 `edit_recipes` 非破壞性管線與另存匯出。
-  - 選用擴充：ONNX **AI 影像放大（Real-ESRGAN）** 2× / 4× 超解析度重建。
-
-### 待排程 Backlog（Phase 4A 完成後再議）
+### 待排程 Backlog（隨時視需求穿插）
 1. **團體合照高解析重掃（2×2 重疊切片 Tiling）**：於單張照片手動觸發，直讀原圖（最大邊 `2560px`）執行「全圖 + 2×2 重疊 20% 切片」共 5 塊偵測並以 NMS 去重；透過 IoU 比對保留既有標記，僅補插漏偵測的小臉，完全不影響日常整庫掃描速度與 DB Schema。
 2. **嬰兒／跨年齡人臉辨識體驗強化**：提供 Picasa 風格「尋找可能是『XXX』的候選臉」（約 `0.32–0.49` 相似度區間批次確認），以及單人多原型特徵向量（Multi-prototype embeddings）。
-3. **安全匯出資料庫備份（選配）**：自動執行 SQLite WAL checkpoint 後匯出完整單檔備份，取代手動開啟內部目錄操作 `bicasa.db`。
-4. **macOS 跨平台版本評估（Apple Silicon / CoreML）**：程式碼約 85% 已跨平台，估計僅需 **1–2 工作天** 改動（`Cargo.toml`/`runtime.rs` 條件切換 `coreml`、拆出 `tauri.windows.conf.json` 與 `tauri.macos.conf.json` 並補 `icon.icns`、放寬 Unix 外掛執行權限檢查與補 `/Volumes` SMB/AFP/NFS 偵測、`reveal_in_explorer` 改用 Finder `open -R`、實測 WKWebView `bicasa://` Range 串流）。主要門檻為 **Apple Developer Program 年費（US\$99/年）** 以通過 Gatekeeper 簽章與 Notarization（未簽章 `.dmg` 在現代 macOS 會直接顯示「已損毀無法打開」）以及實體 Mac 驗收環境；建議待 Windows Store（Phase 3F）與 Phase 4A 穩定後再評估。
-5. **NSIS 首次啟動語系初始化（選配）**：評估於 App 首次啟動且尚未儲存語言偏好時，讀取 NSIS 已寫入的 `HKCU\Software\brandicast\Bicasa\Installer Language`（`1028` = `zh-TW` / `1033` = `en`），無值或 MSIX 版則維持 `system`；待實際收集用戶回饋後再決定是否啟用。
-6. **遺失／離線圖庫根目錄背景偵測與重新定位（Offline Detection & Relocate）**：於 App 啟動後在背景執行緒非同步檢查各 `library_roots` 是否存在（設逾時保護，避免斷線 NAS 或未接外接硬碟阻塞啟動，且**絕不自動刪除**既有 DB、人臉歸屬、人物命名、收藏與裁切紀錄）。若路徑找不到，於左側目錄樹顯示「離線 / 找不到路徑」標記，並在檢視該目錄或照片時顯示友善提示取代生硬破圖，提供 3 個明確操作：**重新檢查**、**重新定位資料夾**（改名或搬家時更新路徑前綴，完整保留所有人臉與編輯紀錄）、**從圖庫移除**（確認已刪除時清除索引與快取）。
+3. **macOS 跨平台版本評估（Apple Silicon / CoreML）**：程式碼約 85% 已跨平台，估計僅需 **1–2 工作天** 改動（`Cargo.toml`/`runtime.rs` 條件切換 `coreml`、拆出 `tauri.windows.conf.json` 與 `tauri.macos.conf.json` 並補 `icon.icns`、放寬 Unix 外掛執行權限檢查與補 `/Volumes` SMB/AFP/NFS 偵測、`reveal_in_explorer` 改用 Finder `open -R`、實測 WKWebView `bicasa://` Range 串流）。主要門檻為 **Apple Developer Program 年費（US\$99/年）** 以通過 Gatekeeper 簽章與 Notarization（未簽章 `.dmg` 在現代 macOS 會直接顯示「已損毀無法打開」）以及實體 Mac 驗收環境；建議待 Windows Store 與核心體驗穩定後再評估。
+4. **NSIS 首次啟動語系初始化（選配）**：評估於 App 首次啟動且尚未儲存語言偏好時，讀取 NSIS 已寫入的 `HKCU\Software\brandicast\Bicasa\Installer Language`（`1028` = `zh-TW` / `1033` = `en`），無值或 MSIX 版則維持 `system`；待實際收集用戶回饋後再決定是否啟用。
+5. **工程品質強化（低優先）**：補建前端 Vitest 自動化測試框架（`BUG-08`），並視實機體感為 Lightbox 單張人臉即時偵測（`scan_single_media_face`）加入 ONNX Session 快取。
