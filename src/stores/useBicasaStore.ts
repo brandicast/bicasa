@@ -4,6 +4,7 @@ import type {
   ActiveView,
   AiModelProfile,
   AiProviderStatus,
+  Album,
   BatchExportProgress,
   ClusterStrictness,
   CropRecipe,
@@ -16,10 +17,11 @@ import type {
   LibraryRoot,
   LibraryRootStatus,
   MediaItem,
+  MemoriesOverview,
   ModelDownloadProgress,
   Person,
   PersonFilterMode,
-  PersonReturnContext,
+  ViewReturnContext,
   PluginManifest,
   SettingsTab,
   SortOption,
@@ -39,15 +41,19 @@ import {
 } from '@/i18n'
 import {
   localizeBackendError,
+  localizeMemoryTitle,
   localizePersonName,
   localizePlugin,
 } from '@/i18n/localizeBackend'
 import {
   backend,
   bicasaFaceUrl,
+  bicasaThumbUrl,
   isTauriRuntime,
+  mapAlbumToUi,
   mapFolderToUi,
   mapMediaToUi,
+  mapMemoryCardToUi,
   mapPersonToUi,
   mapRootToUi,
   saveFileDialog,
@@ -75,8 +81,21 @@ let unlistenBatchExport: (() => void) | null = null
 let initAppSeq = 0
 let initAppInFlight: Promise<void> | null = null
 let lastGentleRefreshAt = 0
+let lastGentleReloadAt = 0
+let lastSubtreeRefreshAt = 0
+let lastLightboxFaceLoadAt = 0
+let lastLightboxFacesFound = 0
+let lastFaceScanStatusAt = 0
 let trailRequestSeq = 0
 let mediaLoadSeq = 0
+let selectSideEffectTimer: number | null = null
+
+function clearSelectSideEffectTimer() {
+  if (selectSideEffectTimer !== null) {
+    window.clearTimeout(selectSideEffectTimer)
+    selectSideEffectTimer = null
+  }
+}
 
 interface BicasaState {
   // Runtime mode
@@ -91,6 +110,8 @@ interface BicasaState {
   unscannedFolderCount: number
   gentleBgIndex: boolean
   gentleIndexStatus: GentleIndexStatusPayload | null
+  isCancellingIndex: boolean
+  isPausingGentleIndex: boolean
   mediaLoadLimit: number
 
   // Persisted UI layout preferences
@@ -135,7 +156,11 @@ interface BicasaState {
   personFilterMode: PersonFilterMode
   personFilterIds: string[]
   personFilterTotalCount: number
-  personReturnStack: PersonReturnContext[]
+  viewReturnStack: ViewReturnContext[]
+  pendingFocusMediaId: string | null
+  memorySortBy: 'curated' | SortOption
+  selectedMediaIds: string[]
+  selectionAnchorId: string | null
   batchExportOpen: boolean
   batchExportTitle: string
   batchExportMediaIds: string[]
@@ -170,6 +195,15 @@ interface BicasaState {
   folders: Record<string, FolderNode>
   mediaItems: MediaItem[]
   persons: Person[]
+  albums: Album[]
+  albumMediaIdsMap: Record<string, string[]>
+  activeAlbumId: string | null
+  memoriesOverview: MemoriesOverview | null
+  memoriesEnabled: boolean
+  memoriesSeedSalt: number
+  memoriesCoverUrls: Record<string, string>
+  activeMemoryCardId: string | null
+  addToAlbumDialogMediaIds: string[] | null
   editRecipes: Record<string, CropRecipe>
   plugins: PluginManifest[]
   toasts: ToastMessage[]
@@ -230,10 +264,22 @@ interface BicasaState {
   navigateToAll: () => void
   navigateToFavorites: () => void
   navigateToPeople: () => void
-  navigateToFolder: (folderId: string) => void
+  navigateToMemories: () => void
+  navigateToMemoryDetail: (cardId: string) => void
+  navigateToAlbums: () => void
+  navigateToAlbumDetail: (albumId: string) => void
+  navigateToFolder: (folderId: string, options?: { preserveReturnStack?: boolean }) => void
+  navigateToFolderFromInspector: (folderId: string, sourceMediaId: string) => void
   navigateToPersonDetail: (personId: string) => void
   navigateToPeopleFilter: (personIds: string[], mode: PersonFilterMode) => void
+  navigateBackFromReturnStack: () => void
   navigateBackFromPersonView: () => void
+  clearPendingFocusMediaId: () => void
+  setMemorySortBy: (sort: 'curated' | SortOption) => void
+  setSelectedMediaIds: (ids: string[] | ((prev: string[]) => string[])) => void
+  setSelectionAnchorId: (id: string | null) => void
+  clearMediaSelection: () => void
+  toggleSelectMediaId: (id: string) => void
   toggleSelectPersonId: (personId: string) => void
   clearSelectedPersonIds: () => void
   setPersonFilterMode: (mode: PersonFilterMode) => void
@@ -242,7 +288,7 @@ interface BicasaState {
   cancelBatchExport: () => Promise<void>
   toggleFolderExpanded: (folderId: string) => void
   refreshFolder: (folderId: string) => void
-  startIndexRoot: (rootId: string) => void
+  startIndexRoot: (rootId: string, mode?: 'quick' | 'deep') => void
   cancelIndexRoot: () => void
   scanFolderSubtreeNow: (folderId: string) => void
   setGentleBgIndex: (enabled: boolean) => Promise<void>
@@ -264,6 +310,7 @@ interface BicasaState {
 
   // Media mutations
   toggleFavorite: (mediaId: string) => void
+  batchSetFavorite: (mediaIds: string[], isFavorite: boolean) => Promise<void>
   saveCropRecipe: (mediaId: string, recipe: CropRecipe) => Promise<void>
   resetCropRecipe: (mediaId: string) => Promise<void>
 
@@ -278,7 +325,25 @@ interface BicasaState {
   keepPendingRenameDuplicate: () => void
   mergePersons: (sourceId: string, targetId: string) => void
   toggleHidePerson: (personId: string) => void
+  togglePersonFavorite: (personId: string) => void
   setShowHiddenPersons: (show: boolean) => void
+
+  // Phase 4A: Virtual Albums & Memories actions
+  refreshAlbums: () => Promise<void>
+  refreshMemories: (opts?: { seedSalt?: number; silent?: boolean }) => Promise<void>
+  setMemoriesEnabled: (enabled: boolean) => Promise<void>
+  markMemoriesSeen: (dateKey?: string) => Promise<void>
+  shuffleMemories: () => Promise<void>
+  createAlbum: (name: string, initialMediaIds?: string[]) => Promise<Album | null>
+  renameAlbum: (albumId: string, name: string) => Promise<Album | null>
+  deleteAlbum: (albumId: string) => Promise<boolean>
+  setAlbumCover: (albumId: string, mediaId: string | null) => Promise<boolean>
+  addMediaToAlbum: (albumId: string, mediaIds: string[]) => Promise<number>
+  removeMediaFromAlbum: (albumId: string, mediaIds: string[]) => Promise<number>
+  getMediaAlbumIds: (mediaId: string) => Promise<string[]>
+  saveMemoryAsAlbum: (cardId: string) => Promise<Album | null>
+  openAddToAlbumDialog: (mediaIds: string[]) => void
+  closeAddToAlbumDialog: () => void
   setPersonCoverFace: (personId: string, faceId: string) => Promise<void>
   assignFaceToPerson: (
     mediaId: string,
@@ -476,7 +541,12 @@ export function getVisibleMediaItems(state: {
   activePersonId: string | null
   personFilterIds?: string[]
   personFilterMode?: PersonFilterMode
+  activeAlbumId?: string | null
+  albumMediaIdsMap?: Record<string, string[]>
+  activeMemoryCardId?: string | null
+  memoriesOverview?: MemoriesOverview | null
   sortBy: SortOption
+  memorySortBy?: 'curated' | SortOption
 }): MediaItem[] {
   let list = state.mediaItems
 
@@ -502,7 +572,29 @@ export function getVisibleMediaItems(state: {
           ? req.every((pid) => present.has(pid))
           : req.some((pid) => present.has(pid))
       })
+    } else if (state.activeView === 'album-detail' && state.activeAlbumId) {
+      const ids = new Set(state.albumMediaIdsMap?.[state.activeAlbumId] ?? [])
+      list = list.filter((m) => ids.has(m.id))
+    } else if (state.activeView === 'memory-detail' && state.activeMemoryCardId) {
+      const card = state.memoriesOverview?.cards.find((c) => c.id === state.activeMemoryCardId)
+      if (!card) return []
+      const byId = new Map(list.map((m) => [m.id, m]))
+      const curated = card.mediaIds.map((id) => byId.get(id)).filter((m): m is MediaItem => Boolean(m))
+      const memSort = state.memorySortBy ?? 'curated'
+      return memSort === 'curated' ? curated : sortMediaItems(curated, memSort)
     }
+  }
+
+  // Memory detail local sort override applies in Tauri mode too without mutating global sortBy.
+  if (state.activeView === 'memory-detail') {
+    const memSort = state.memorySortBy ?? 'curated'
+    return memSort === 'curated' ? list : sortMediaItems(list, memSort)
+  }
+
+  // In Tauri mode, backend queries (and reloadMediaForCurrentView/openMediaFromSearch) already return sorted lists.
+  // Skipping re-sorting prevents O(N log N) work whenever single-item face metadata updates create a new mediaItems reference.
+  if (state.backendMode === 'tauri') {
+    return list
   }
 
   return sortMediaItems(list, state.sortBy)
@@ -524,6 +616,8 @@ export const useBicasaStore = create<BicasaState>()(
       unscannedFolderCount: 0,
       gentleBgIndex: true,
       gentleIndexStatus: null,
+      isCancellingIndex: false,
+      isPausingGentleIndex: false,
       mediaLoadLimit: 5000,
 
       leftSidebarOpen: true,
@@ -564,7 +658,11 @@ export const useBicasaStore = create<BicasaState>()(
       personFilterMode: 'and',
       personFilterIds: [],
       personFilterTotalCount: 0,
-      personReturnStack: [],
+      viewReturnStack: [],
+      pendingFocusMediaId: null,
+      memorySortBy: 'curated',
+      selectedMediaIds: [],
+      selectionAnchorId: null,
       batchExportOpen: false,
       batchExportTitle: '',
       batchExportMediaIds: [],
@@ -597,6 +695,15 @@ export const useBicasaStore = create<BicasaState>()(
       folders: {},
       mediaItems: [],
       persons: [],
+      albums: [],
+      albumMediaIdsMap: {},
+      activeAlbumId: null,
+      memoriesOverview: null,
+      memoriesEnabled: true,
+      memoriesSeedSalt: 0,
+      memoriesCoverUrls: {},
+      activeMemoryCardId: null,
+      addToAlbumDialogMediaIds: null,
       editRecipes: {},
       plugins: [],
       toasts: [],
@@ -618,6 +725,11 @@ export const useBicasaStore = create<BicasaState>()(
               folders: mock.INITIAL_FOLDERS,
               mediaItems: mock.INITIAL_MEDIA_ITEMS,
               persons: mock.INITIAL_PERSONS,
+              albums: mock.INITIAL_ALBUMS,
+              albumMediaIdsMap: mock.INITIAL_ALBUM_MEDIA_IDS,
+              memoriesOverview: mock.buildMockMemoriesOverview(true, '', 0),
+              memoriesEnabled: true,
+              memoriesSeedSalt: 0,
               editRecipes: mock.INITIAL_EDIT_RECIPES,
               plugins: mock.INITIAL_PLUGINS,
             })
@@ -728,6 +840,9 @@ export const useBicasaStore = create<BicasaState>()(
             await registerListener(
               backend.onFaceScanProgress((payload) => {
                 if (!payload.running) {
+                  lastLightboxFaceLoadAt = 0
+                  lastLightboxFacesFound = 0
+                  lastFaceScanStatusAt = 0
                   set({ faceScanProgress: null })
                   if (payload.error) {
                     get().pushToast(
@@ -735,32 +850,67 @@ export const useBicasaStore = create<BicasaState>()(
                       'error',
                     )
                   } else if (payload.total > 0) {
-                    get().pushToast(
-                      t('toast.faceScanDone', {
-                        processed: payload.processed,
-                        total: payload.total,
-                        faces: payload.facesFound,
-                      }),
-                      'success',
-                    )
+                    if (payload.isResuming && payload.overallTotal > 0) {
+                      const overallDone = Math.min(
+                        payload.overallTotal,
+                        payload.alreadyScanned + payload.processed,
+                      )
+                      get().pushToast(
+                        t('toast.faceScanDoneResuming', {
+                          done: overallDone,
+                          overallTotal: payload.overallTotal,
+                          faces: payload.facesFound,
+                        }),
+                        'success',
+                      )
+                    } else {
+                      get().pushToast(
+                        t('toast.faceScanDone', {
+                          processed: payload.processed,
+                          total: payload.total,
+                          faces: payload.facesFound,
+                        }),
+                        'success',
+                      )
+                    }
                   }
                   void get().refreshAiState()
                   void get().refreshStorageOverview()
                   const activeId = get().lightboxMediaId ?? get().selectedMediaId
                   if (activeId) {
-                    void get().loadFacesForMedia(activeId)
+                    const item = get().mediaItems.find((m) => m.id === activeId)
+                    if (!item || item.mediaType === 'image') {
+                      void get().loadFacesForMedia(activeId)
+                    }
                   }
                 } else {
                   set({ faceScanProgress: payload })
-                  if (payload.processed === 1 || payload.processed % 5 === 0) {
+                  const statusNow = Date.now()
+                  if (payload.processed === 1 || statusNow - lastFaceScanStatusAt >= 4000) {
+                    lastFaceScanStatusAt = statusNow
                     void backend
                       .getFaceScanStatus()
                       .then((counts) => set({ faceScanCounts: counts }))
                       .catch(() => {})
                   }
-                  if (payload.facesFound > 0) {
-                    const activeId = get().lightboxMediaId
-                    if (activeId) {
+                  const activeId = get().lightboxMediaId
+                  if (activeId) {
+                    const item = get().mediaItems.find((m) => m.id === activeId)
+                    const isUnscannedImage =
+                      item &&
+                      item.mediaType === 'image' &&
+                      item.faceScanStatus !== 1 &&
+                      item.faceScanStatus !== 2
+                    const hasNewFaces = payload.facesFound > lastLightboxFacesFound
+                    const now = Date.now()
+                    if (
+                      item &&
+                      item.mediaType === 'image' &&
+                      (isUnscannedImage || hasNewFaces) &&
+                      now - lastLightboxFaceLoadAt >= 600
+                    ) {
+                      lastLightboxFaceLoadAt = now
+                      lastLightboxFacesFound = payload.facesFound
                       void get().loadFacesForMedia(activeId)
                     }
                   }
@@ -773,21 +923,25 @@ export const useBicasaStore = create<BicasaState>()(
             )
             await registerListener(
               backend.onGentleIndexStatus(async (payload) => {
-                set({ gentleIndexStatus: payload })
+                set((s) => ({
+                  gentleIndexStatus: payload,
+                  isPausingGentleIndex: payload.active ? s.isPausingGentleIndex : false,
+                }))
                 const now = Date.now()
-                const shouldRefresh =
-                  payload.remainingUnscanned === 0 ||
-                  payload.mediaAdded > 0 ||
-                  now - lastGentleRefreshAt > 1200
-                if (shouldRefresh) {
+                const isFinished = payload.remainingUnscanned === 0
+                if (isFinished || now - lastGentleRefreshAt >= 8000) {
                   lastGentleRefreshAt = now
                   void get().refreshFolderCounts()
                   void get().refreshLibraryStats()
-                  if (payload.mediaAdded > 0) {
-                    const cur = get()
-                    if (cur.activeView === 'all' || cur.activeView === 'folder') {
-                      await get().reloadMediaForCurrentView()
-                    }
+                }
+                if (
+                  payload.mediaAdded > 0 &&
+                  (isFinished || now - lastGentleReloadAt >= 8000)
+                ) {
+                  const cur = get()
+                  if (cur.activeView === 'all' || cur.activeView === 'folder') {
+                    lastGentleReloadAt = now
+                    await get().reloadMediaForCurrentView()
                   }
                 }
               }),
@@ -800,7 +954,12 @@ export const useBicasaStore = create<BicasaState>()(
               backend.onSubtreeUpdated(async (payload) => {
                 const fidStr = String(payload.folderId)
                 const cur = get()
-                if (cur.activeView === 'folder' && cur.activeFolderId === fidStr) {
+                const now = Date.now()
+                const shouldRefresh = payload.done || now - lastSubtreeRefreshAt >= 3000
+                if (shouldRefresh) {
+                  lastSubtreeRefreshAt = now
+                }
+                if (cur.activeView === 'folder' && cur.activeFolderId === fidStr && shouldRefresh) {
                   if (payload.mediaAdded > 0 || payload.done) {
                     await get().reloadMediaForCurrentView()
                   }
@@ -813,7 +972,7 @@ export const useBicasaStore = create<BicasaState>()(
                     // ignore transient refresh errors
                   }
                 }
-                if (payload.mediaAdded > 0 || payload.done) {
+                if ((payload.mediaAdded > 0 || payload.done) && shouldRefresh) {
                   void get().refreshFolderCounts()
                 }
                 if (payload.done) {
@@ -831,7 +990,19 @@ export const useBicasaStore = create<BicasaState>()(
             await registerListener(
               backend.onScanProgress(async (payload) => {
                 if (payload.done) {
-                  set({ scanProgress: null })
+                  set({ scanProgress: null, isCancellingIndex: false })
+                  if (payload.cancelled) {
+                    // Skip expensive full-tree BFS getFolderChildren when cancelled; refresh lightweight counts only
+                    await Promise.all([
+                      get().refreshLibraryStats(),
+                      get().refreshFolderCounts(),
+                    ])
+                    get().pushToast(
+                      t('toast.scanCancelled', { count: payload.scannedFolders }),
+                      'success',
+                    )
+                    return
+                  }
                   const rootIdStr = String(payload.rootId)
                   const [roots, rootFolders] = await Promise.all([
                     backend.getLibraryRoots(),
@@ -840,75 +1011,53 @@ export const useBicasaStore = create<BicasaState>()(
                   const mappedRoots = roots.map(mapRootToUi)
                   const prevState = get()
                   let nextFolders: Record<string, FolderNode> = { ...prevState.folders }
-                  let nextExpanded = [...prevState.expandedFolders]
-                  let nextLazy = [...prevState.lazyLoadedFolders]
 
                   for (const rf of rootFolders) {
                     const rfId = String(rf.id)
                     nextFolders[rfId] = mapFolderToUi(rf, nextFolders[rfId]?.childrenIds ?? [])
                   }
 
-                  // BFS refresh expanded folders under the scanned root and prune deleted child subtrees
+                  // Avoid N× expanded-folder BFS storm: refresh only the scanned root's immediate children
+                  // and the currently active folder's direct children (if different).
                   const targetRoot = mappedRoots.find((r) => r.id === rootIdStr)
                   const rootFolderId = targetRoot?.rootFolderId
-                  const allPrunedIds = new Set<string>()
                   if (rootFolderId && nextFolders[rootFolderId]) {
-                    const queue: string[] = [rootFolderId]
-                    const visited = new Set<string>()
-                    while (queue.length > 0) {
-                      const fid = queue.shift()!
-                      if (visited.has(fid) || !nextFolders[fid]) continue
-                      visited.add(fid)
-                      const fidNum = Number(fid)
-                      if (Number.isNaN(fidNum)) continue
-                      const oldChildrenIds = nextFolders[fid].childrenIds
-                      const freshChildren = await backend.getFolderChildren(fidNum, false).catch(() => null)
-                      if (!freshChildren) continue
-                      const freshIdSet = new Set(freshChildren.map((c) => String(c.id)))
-                      for (const oldCid of oldChildrenIds) {
-                        if (!freshIdSet.has(oldCid) && nextFolders[oldCid]) {
-                          const pruned = removeFolderSubtreeFromMaps(
-                            nextFolders,
-                            nextExpanded,
-                            nextLazy,
-                            oldCid,
-                          )
-                          nextFolders = pruned.folders
-                          nextExpanded = pruned.expandedFolders
-                          nextLazy = pruned.lazyLoadedFolders
-                          for (const rid of pruned.removedIds) allPrunedIds.add(rid)
-                        }
+                    const rootFidNum = Number(rootFolderId)
+                    if (!Number.isNaN(rootFidNum)) {
+                      const freshRootChildren = await backend
+                        .getFolderChildren(rootFidNum, false)
+                        .catch(() => null)
+                      if (freshRootChildren) {
+                        nextFolders = mergeBackendFolders(nextFolders, rootFolderId, freshRootChildren)
                       }
-                      nextFolders = mergeBackendFolders(nextFolders, fid, freshChildren)
-                      for (const child of freshChildren) {
-                        const cid = String(child.id)
-                        if (nextExpanded.includes(cid)) {
-                          queue.push(cid)
-                        }
+                    }
+                  }
+                  const curActiveView = prevState.activeView
+                  const curActiveFolderId = prevState.activeFolderId
+                  if (
+                    curActiveView === 'folder' &&
+                    curActiveFolderId &&
+                    curActiveFolderId !== rootFolderId &&
+                    nextFolders[curActiveFolderId]
+                  ) {
+                    const activeFidNum = Number(curActiveFolderId)
+                    if (!Number.isNaN(activeFidNum)) {
+                      const freshActiveChildren = await backend
+                        .getFolderChildren(activeFidNum, false)
+                        .catch(() => null)
+                      if (freshActiveChildren) {
+                        nextFolders = mergeBackendFolders(
+                          nextFolders,
+                          curActiveFolderId,
+                          freshActiveChildren,
+                        )
                       }
                     }
                   }
 
-                  const curActiveView = get().activeView
-                  const curActiveFolderId = get().activeFolderId
-                  const activeWasPruned =
-                    curActiveView === 'folder' && allPrunedIds.has(curActiveFolderId)
-
                   set({
                     libraryRoots: mappedRoots,
                     folders: nextFolders,
-                    expandedFolders: nextExpanded,
-                    lazyLoadedFolders: nextLazy,
-                    ...(activeWasPruned
-                      ? {
-                          activeView: rootFolderId ? 'folder' : 'all',
-                          activeFolderId: rootFolderId ?? '',
-                          lightboxMediaId: null,
-                          isCropMode: false,
-                          selectedMediaId: null,
-                          selectedPhotoFolderTrail: [],
-                        }
-                      : {}),
                   })
 
                   if (payload.scannedFolders === 0 && !payload.cancelled) {
@@ -948,7 +1097,7 @@ export const useBicasaStore = create<BicasaState>()(
                 backend.getRuntimeInfo().catch(() => null),
                 backend.getLibraryRoots(),
                 backend.getFolderChildren(null, false),
-                backend.getCacheSettings(),
+                backend.getCacheSettings(false),
                 backend.getPlugins(),
                 backend.getGentleBgIndex(),
               ])
@@ -997,10 +1146,18 @@ export const useBicasaStore = create<BicasaState>()(
               get().reloadMediaForCurrentView(),
               get().refreshLibraryStats(),
               get().refreshFolderCounts(),
-              get().refreshAiState(),
-              get().refreshStorageOverview(),
-              get().ensurePersonsClustered(),
+              get().refreshAlbums(),
             ])
+            // Release splash screen immediately after first-screen data arrives
+            set({ isInitializing: false })
+            // Non-blocking background hydration (zero cache disk scan on startup)
+            void (async () => {
+              await get().refreshAiState()
+              if (seq !== initAppSeq) return
+              await get().ensurePersonsClustered()
+              if (seq !== initAppSeq) return
+              await get().refreshMemories({ silent: true })
+            })()
             // Non-blocking background availability probe for library roots (never stalls startup)
             void get().recheckLibraryRoots({ silent: true })
           } catch (err) {
@@ -1020,14 +1177,35 @@ export const useBicasaStore = create<BicasaState>()(
       reloadMediaForCurrentView: async () => {
         const state = get()
         if (state.backendMode !== 'tauri') return
-        if (state.activeView === 'people') return
+        if (
+          state.activeView === 'people' ||
+          state.activeView === 'albums' ||
+          state.activeView === 'memories'
+        ) {
+          return
+        }
 
         const seq = ++mediaLoadSeq
         set({ isLoadingMedia: true })
         try {
           let rawList
           let totalOverride: number | null = null
-          if (state.activeView === 'person-detail' && state.activePersonId) {
+          if (state.activeView === 'album-detail' && state.activeAlbumId) {
+            rawList = await backend.listAlbumMedia(
+              Number(state.activeAlbumId),
+              state.sortBy,
+              state.mediaLoadLimit,
+              0,
+            )
+            totalOverride = rawList.length
+          } else if (state.activeView === 'memory-detail' && state.activeMemoryCardId) {
+            const card = state.memoriesOverview?.cards.find(
+              (c) => c.id === state.activeMemoryCardId,
+            )
+            const ids = card ? card.mediaIds.map(Number).filter((n) => !Number.isNaN(n)) : []
+            rawList = ids.length > 0 ? await backend.getMemoryMediaItems(ids) : []
+            totalOverride = rawList.length
+          } else if (state.activeView === 'person-detail' && state.activePersonId) {
             const pidNum = Number(state.activePersonId)
             const res = await backend.queryMediaByPersons({
               personIds: [pidNum],
@@ -1080,7 +1258,10 @@ export const useBicasaStore = create<BicasaState>()(
             }
           }
 
-          const sortedItems = sortMediaItems(nextItems, latest.sortBy)
+          // Backend queries in Tauri mode already return rows in the requested sort order.
+          const sortedItems = latest.backendMode === 'tauri'
+            ? nextItems
+            : sortMediaItems(nextItems, latest.sortBy)
           const prevLightboxIdx = latest.lightboxMediaId
             ? latest.mediaItems.findIndex((m) => m.id === latest.lightboxMediaId)
             : -1
@@ -1247,6 +1428,25 @@ export const useBicasaStore = create<BicasaState>()(
             modelProfile: f.modelProfile,
             isManual: f.isManual,
           }))
+          const existing = get().mediaItems.find((m) => m.id === mediaId)
+          if (existing && existing.faces.length === mapped.length) {
+            const unchanged = existing.faces.every((prev, idx) => {
+              const next = mapped[idx]
+              return (
+                prev.id === next.id &&
+                prev.personId === next.personId &&
+                prev.personName === next.personName &&
+                prev.personIsUnnamed === next.personIsUnnamed &&
+                prev.bbox.x === next.bbox.x &&
+                prev.bbox.y === next.bbox.y &&
+                prev.bbox.w === next.bbox.w &&
+                prev.bbox.h === next.bbox.h &&
+                prev.thumbUrl === next.thumbUrl &&
+                prev.isManual === next.isManual
+              )
+            })
+            if (unchanged) return
+          }
           set((s) => ({
             mediaItems: s.mediaItems.map((m) =>
               m.id === mediaId ? { ...m, faces: mapped } : m,
@@ -1378,7 +1578,7 @@ export const useBicasaStore = create<BicasaState>()(
           await get().refreshPersons()
           const validIds = new Set(get().persons.map((p) => p.id))
           set((s) => ({
-            personReturnStack: s.personReturnStack.flatMap((entry) => {
+            viewReturnStack: s.viewReturnStack.flatMap((entry) => {
               if (entry.view === 'person-detail') {
                 return entry.personId && validIds.has(entry.personId) ? [entry] : []
               }
@@ -1516,7 +1716,7 @@ export const useBicasaStore = create<BicasaState>()(
                   persons: [],
                   selectedPersonIds: [],
                   personFilterIds: [],
-                  personReturnStack: s.personReturnStack.filter(
+                  viewReturnStack: s.viewReturnStack.filter(
                     (e) => e.view !== 'person-detail' && e.view !== 'people-filter',
                   ),
                 }
@@ -1552,7 +1752,7 @@ export const useBicasaStore = create<BicasaState>()(
                   persons: [],
                   selectedPersonIds: [],
                   personFilterIds: [],
-                  personReturnStack: s.personReturnStack.filter(
+                  viewReturnStack: s.viewReturnStack.filter(
                     (e) => e.view !== 'person-detail' && e.view !== 'people-filter',
                   ),
                 }
@@ -1625,7 +1825,7 @@ export const useBicasaStore = create<BicasaState>()(
               persons: [],
               selectedPersonIds: [],
               personFilterIds: [],
-              personReturnStack: s.personReturnStack.filter(
+              viewReturnStack: s.viewReturnStack.filter(
                 (e) => e.view !== 'person-detail' && e.view !== 'people-filter',
               ),
             }))
@@ -1810,6 +2010,7 @@ export const useBicasaStore = create<BicasaState>()(
       },
 
       navigateToAll: () => {
+        clearSelectSideEffectTimer()
         if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
         trailRequestSeq += 1
         set({
@@ -1819,15 +2020,18 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
-          personReturnStack: [],
+          viewReturnStack: [],
         })
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
         }
       },
       navigateToFavorites: () => {
+        clearSelectSideEffectTimer()
         if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
         trailRequestSeq += 1
         set({
@@ -1837,15 +2041,18 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
-          personReturnStack: [],
+          viewReturnStack: [],
         })
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
         }
       },
       navigateToPeople: () => {
+        clearSelectSideEffectTimer()
         if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
         trailRequestSeq += 1
         mediaLoadSeq += 1
@@ -1854,12 +2061,92 @@ export const useBicasaStore = create<BicasaState>()(
           lightboxMediaId: null,
           isCropMode: false,
           selectedPhotoFolderTrail: [],
-          personReturnStack: [],
+          viewReturnStack: [],
         })
       },
-      navigateToFolder: (folderId) => {
+      navigateToMemories: () => {
+        clearSelectSideEffectTimer()
         if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
         trailRequestSeq += 1
+        mediaLoadSeq += 1
+        const ov = get().memoriesOverview
+        set({
+          activeView: 'memories',
+          activeMemoryCardId: null,
+          lightboxMediaId: null,
+          isCropMode: false,
+          selectedPhotoFolderTrail: [],
+          viewReturnStack: [],
+        })
+        if (ov?.hasUnseen && ov.dateKey) {
+          void get().markMemoriesSeen(ov.dateKey)
+        }
+      },
+      navigateToMemoryDetail: (cardId) => {
+        clearSelectSideEffectTimer()
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        set({
+          activeView: 'memory-detail',
+          activeMemoryCardId: cardId,
+          memorySortBy: 'curated',
+          lightboxMediaId: null,
+          isCropMode: false,
+          savedGridScrollOffset: 0,
+          userSelectedInView: false,
+          selectedMediaId: null,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
+          selectedPhotoFolderTrail: [],
+          viewReturnStack: [],
+        })
+        if (get().backendMode === 'tauri') {
+          void get().reloadMediaForCurrentView()
+        }
+      },
+      navigateToAlbums: () => {
+        clearSelectSideEffectTimer()
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        mediaLoadSeq += 1
+        set({
+          activeView: 'albums',
+          activeAlbumId: null,
+          lightboxMediaId: null,
+          isCropMode: false,
+          selectedPhotoFolderTrail: [],
+          viewReturnStack: [],
+        })
+        if (get().backendMode === 'tauri') {
+          void get().refreshAlbums()
+        }
+      },
+      navigateToAlbumDetail: (albumId) => {
+        clearSelectSideEffectTimer()
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        set({
+          activeView: 'album-detail',
+          activeAlbumId: albumId,
+          lightboxMediaId: null,
+          isCropMode: false,
+          savedGridScrollOffset: 0,
+          userSelectedInView: false,
+          selectedMediaId: null,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
+          selectedPhotoFolderTrail: [],
+          viewReturnStack: [],
+        })
+        if (get().backendMode === 'tauri') {
+          void get().reloadMediaForCurrentView()
+        }
+      },
+      navigateToFolder: (folderId, options) => {
+        clearSelectSideEffectTimer()
+        if (get().backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        const preserveStack = Boolean(options?.preserveReturnStack)
         set((s) => ({
           activeView: 'folder',
           activeFolderId: folderId,
@@ -1868,9 +2155,11 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
-          personReturnStack: [],
+          viewReturnStack: preserveStack ? s.viewReturnStack : [],
           expandedFolders: s.expandedFolders.includes(folderId)
             ? s.expandedFolders
             : [...s.expandedFolders, folderId],
@@ -1931,7 +2220,107 @@ export const useBicasaStore = create<BicasaState>()(
           }
         }
       },
+      navigateToFolderFromInspector: (folderId, sourceMediaId) => {
+        clearSelectSideEffectTimer()
+        const cur = get()
+        const returnLabel =
+          cur.activeView === 'all'
+            ? t('toolbar.allMedia')
+            : cur.activeView === 'favorites'
+              ? t('toolbar.favorites')
+              : cur.activeView === 'folder'
+                ? cur.folders[cur.activeFolderId]?.name || t('toolbar.library')
+                : cur.activeView === 'person-detail' && cur.activePersonId
+                  ? (() => {
+                      const p = cur.persons.find((x) => x.id === cur.activePersonId)
+                      return p ? localizePersonName(p.name, p.isUnnamed) : t('toolbar.peopleShort')
+                    })()
+                  : cur.activeView === 'people-filter'
+                    ? cur.personFilterIds
+                        .map((id) => {
+                          const p = cur.persons.find((x) => x.id === id)
+                          return p ? localizePersonName(p.name, p.isUnnamed) : ''
+                        })
+                        .filter(Boolean)
+                        .join(cur.personFilterMode === 'and' ? ' ∩ ' : ' ∪ ') || t('toolbar.multiSelectFilter')
+                    : cur.activeView === 'album-detail' && cur.activeAlbumId
+                      ? cur.albums.find((a) => a.id === cur.activeAlbumId)?.name || t('toolbar.albums')
+                      : cur.activeView === 'memory-detail' && cur.activeMemoryCardId
+                        ? (() => {
+                            const c = cur.memoriesOverview?.cards.find((x) => x.id === cur.activeMemoryCardId)
+                            return c ? localizeMemoryTitle(c) : t('toolbar.memories')
+                          })()
+                        : undefined
+
+        const returnEntry: ViewReturnContext = {
+          view: cur.activeView,
+          folderId: cur.activeFolderId,
+          personId: cur.activePersonId,
+          personFilterIds: [...cur.personFilterIds],
+          personFilterMode: cur.personFilterMode,
+          albumId: cur.activeAlbumId,
+          memoryCardId: cur.activeMemoryCardId,
+          scrollOffset: cur.savedGridScrollOffset,
+          lightboxMediaId: cur.lightboxMediaId,
+          selectedMediaId: cur.selectedMediaId ?? sourceMediaId,
+          mediaLoadLimit: cur.mediaLoadLimit,
+          label: returnLabel,
+        }
+
+        if (cur.backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
+        trailRequestSeq += 1
+        mediaLoadSeq += 1
+        set((s) => ({
+          activeView: 'folder',
+          activeFolderId: folderId,
+          lightboxMediaId: null,
+          isCropMode: false,
+          savedGridScrollOffset: 0,
+          selectedMediaId: sourceMediaId,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
+          userSelectedInView: true,
+          pendingFocusMediaId: sourceMediaId,
+          mediaLoadLimit: 5000,
+          viewReturnStack: [...s.viewReturnStack.slice(-9), returnEntry],
+          expandedFolders: s.expandedFolders.includes(folderId)
+            ? s.expandedFolders
+            : [...s.expandedFolders, folderId],
+        }))
+
+        if (get().backendMode === 'tauri') {
+          void backend.cancelFolderSubtreeScan().catch(() => {})
+          set({ autoScanningFolderId: null })
+          const fidNum = Number(folderId)
+          if (!Number.isNaN(fidNum)) {
+            set({ refreshingFolderId: folderId })
+            void backend
+              .getFolderChildren(fidNum, false)
+              .then(async (children) => {
+                set((s) => ({
+                  folders: mergeBackendFolders(s.folders, folderId, children),
+                  lazyLoadedFolders: s.lazyLoadedFolders.includes(folderId)
+                    ? s.lazyLoadedFolders
+                    : [...s.lazyLoadedFolders, folderId],
+                }))
+                await get().reloadMediaForCurrentView()
+                const s = get()
+                if (s.mediaItems.some((m) => m.id === sourceMediaId)) {
+                  s.syncSelectedPhotoFolderTrail(sourceMediaId)
+                }
+              })
+              .finally(() => {
+                set((s) => ({
+                  refreshingFolderId: s.refreshingFolderId === folderId ? null : s.refreshingFolderId,
+                }))
+              })
+          }
+        } else {
+          get().syncSelectedPhotoFolderTrail(sourceMediaId)
+        }
+      },
       navigateToPersonDetail: (personId) => {
+        clearSelectSideEffectTimer()
         const cur = get()
         if (
           cur.activeView === 'person-detail' &&
@@ -1957,12 +2346,14 @@ export const useBicasaStore = create<BicasaState>()(
                     .filter(Boolean)
                     .join(cur.personFilterMode === 'and' ? ' ∩ ' : ' ∪ ') || undefined
                 : undefined
-        const returnEntry: PersonReturnContext = {
+        const returnEntry: ViewReturnContext = {
           view: cur.activeView,
           folderId: cur.activeFolderId,
           personId: cur.activePersonId,
           personFilterIds: [...cur.personFilterIds],
           personFilterMode: cur.personFilterMode,
+          albumId: cur.activeAlbumId,
+          memoryCardId: cur.activeMemoryCardId,
           scrollOffset: cur.savedGridScrollOffset,
           lightboxMediaId: cur.lightboxMediaId,
           selectedMediaId: cur.selectedMediaId,
@@ -1980,15 +2371,18 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
-          personReturnStack: [...s.personReturnStack.slice(-9), returnEntry],
+          viewReturnStack: [...s.viewReturnStack.slice(-9), returnEntry],
         }))
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
         }
       },
       navigateToPeopleFilter: (personIds, mode) => {
+        clearSelectSideEffectTimer()
         const uniq = Array.from(new Set(personIds))
         if (uniq.length === 0) return
         if (uniq.length === 1) {
@@ -2020,12 +2414,14 @@ export const useBicasaStore = create<BicasaState>()(
                     .filter(Boolean)
                     .join(cur.personFilterMode === 'and' ? ' ∩ ' : ' ∪ ') || undefined
                 : undefined
-        const returnEntry: PersonReturnContext = {
+        const returnEntry: ViewReturnContext = {
           view: cur.activeView,
           folderId: cur.activeFolderId,
           personId: cur.activePersonId,
           personFilterIds: [...cur.personFilterIds],
           personFilterMode: cur.personFilterMode,
+          albumId: cur.activeAlbumId,
+          memoryCardId: cur.activeMemoryCardId,
           scrollOffset: cur.savedGridScrollOffset,
           lightboxMediaId: cur.lightboxMediaId,
           selectedMediaId: cur.selectedMediaId,
@@ -2045,22 +2441,27 @@ export const useBicasaStore = create<BicasaState>()(
           savedGridScrollOffset: 0,
           userSelectedInView: false,
           selectedMediaId: null,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
           selectedPhotoFolderTrail: [],
           mediaLoadLimit: 5000,
-          personReturnStack: [...s.personReturnStack.slice(-9), returnEntry],
+          viewReturnStack: [...s.viewReturnStack.slice(-9), returnEntry],
         }))
         if (get().backendMode === 'tauri') {
           void get().reloadMediaForCurrentView()
         }
       },
-      navigateBackFromPersonView: () => {
+      navigateBackFromReturnStack: () => {
+        clearSelectSideEffectTimer()
         const cur = get()
-        if (cur.personReturnStack.length === 0) {
-          get().navigateToPeople()
+        if (cur.viewReturnStack.length === 0) {
+          if (cur.activeView === 'person-detail' || cur.activeView === 'people-filter') {
+            get().navigateToPeople()
+          }
           return
         }
-        const entry = cur.personReturnStack[cur.personReturnStack.length - 1]
-        const nextStack = cur.personReturnStack.slice(0, -1)
+        const entry = cur.viewReturnStack[cur.viewReturnStack.length - 1]
+        const nextStack = cur.viewReturnStack.slice(0, -1)
         if (cur.backendMode === 'tauri') void backend.cancelVideoTranscodes().catch(() => {})
         trailRequestSeq += 1
         mediaLoadSeq += 1
@@ -2070,31 +2471,65 @@ export const useBicasaStore = create<BicasaState>()(
           activePersonId: entry.personId,
           personFilterIds: entry.personFilterIds,
           personFilterMode: entry.personFilterMode,
+          activeAlbumId: entry.albumId ?? null,
+          activeMemoryCardId: entry.memoryCardId ?? null,
           savedGridScrollOffset: entry.scrollOffset,
           selectedMediaId: entry.selectedMediaId,
+          selectedMediaIds: [],
+          selectionAnchorId: null,
           userSelectedInView: entry.selectedMediaId !== null,
+          pendingFocusMediaId: entry.lightboxMediaId ? null : entry.selectedMediaId,
           lightboxMediaId: entry.lightboxMediaId,
           isCropMode: false,
           mediaLoadLimit: entry.mediaLoadLimit,
-          personReturnStack: nextStack,
+          viewReturnStack: nextStack,
         })
-        if (entry.view === 'people') return
+        if (entry.view === 'people' || entry.view === 'albums' || entry.view === 'memories') return
         if (get().backendMode === 'tauri') {
           void get()
             .reloadMediaForCurrentView()
             .then(() => {
               const s = get()
-              const focusId = s.lightboxMediaId ?? s.selectedMediaId
-              if (focusId && s.mediaItems.some((m) => m.id === focusId)) {
-                s.syncSelectedPhotoFolderTrail(focusId)
+              if (entry.lightboxMediaId && s.mediaItems.some((m) => m.id === entry.lightboxMediaId)) {
+                set({ lightboxMediaId: entry.lightboxMediaId, selectedMediaId: entry.lightboxMediaId })
+                s.syncSelectedPhotoFolderTrail(entry.lightboxMediaId)
               } else {
-                s.syncSelectedPhotoFolderTrail(null)
+                const focusId = s.lightboxMediaId ?? s.selectedMediaId
+                if (focusId && s.mediaItems.some((m) => m.id === focusId)) {
+                  s.syncSelectedPhotoFolderTrail(focusId)
+                } else {
+                  s.syncSelectedPhotoFolderTrail(null)
+                }
               }
             })
         } else {
           get().syncSelectedPhotoFolderTrail(entry.lightboxMediaId ?? entry.selectedMediaId)
         }
       },
+      navigateBackFromPersonView: () => {
+        get().navigateBackFromReturnStack()
+      },
+      clearPendingFocusMediaId: () => set({ pendingFocusMediaId: null }),
+      setMemorySortBy: (memorySortBy) => set({ memorySortBy }),
+      setSelectedMediaIds: (ids) =>
+        set((s) => ({
+          selectedMediaIds: typeof ids === 'function' ? ids(s.selectedMediaIds) : ids,
+        })),
+      setSelectionAnchorId: (selectionAnchorId) => set({ selectionAnchorId }),
+      clearMediaSelection: () => set({ selectedMediaIds: [], selectionAnchorId: null }),
+      toggleSelectMediaId: (id) =>
+        set((s) => {
+          const exists = s.selectedMediaIds.includes(id)
+          const next = exists
+            ? s.selectedMediaIds.filter((x) => x !== id)
+            : [...s.selectedMediaIds, id]
+          return {
+            selectedMediaIds: next,
+            selectionAnchorId: id,
+            selectedMediaId: id,
+            userSelectedInView: next.length > 0,
+          }
+        }),
       toggleSelectPersonId: (personId) =>
         set((s) => {
           const exists = s.selectedPersonIds.includes(personId)
@@ -2384,16 +2819,19 @@ export const useBicasaStore = create<BicasaState>()(
           get().pushToast(t('toast.folderRefreshedMock', { name: folderName }), 'success')
         }, 420)
       },
-      startIndexRoot: (rootId) => {
+      startIndexRoot: (rootId, mode = 'quick') => {
         if (get().backendMode !== 'tauri') return
         const idNum = Number(rootId)
         if (Number.isNaN(idNum)) return
-        void backend.startIndexRoot(idNum).catch((err) => {
+        void backend.startIndexRoot(idNum, mode).catch((err) => {
           get().pushToast(t('toast.startScanFailed', { error: localizeBackendError(err) }), 'error')
         })
       },
       cancelIndexRoot: () => {
         if (get().backendMode !== 'tauri') return
+        if (get().isCancellingIndex) return
+        set({ isCancellingIndex: true })
+        get().pushToast(t('toast.indexStopping'), 'info')
         void backend.cancelIndexRoot()
       },
       scanFolderSubtreeNow: (folderId) => {
@@ -2410,7 +2848,12 @@ export const useBicasaStore = create<BicasaState>()(
         })
       },
       setGentleBgIndex: async (enabled) => {
-        set({ gentleBgIndex: enabled })
+        const prev = get().gentleBgIndex
+        const isCurrentlyActive = Boolean(get().gentleIndexStatus?.active)
+        set({
+          gentleBgIndex: enabled,
+          isPausingGentleIndex: !enabled && isCurrentlyActive,
+        })
         if (get().backendMode !== 'tauri') return
         try {
           await backend.setGentleBgIndex(enabled)
@@ -2419,6 +2862,7 @@ export const useBicasaStore = create<BicasaState>()(
             'info',
           )
         } catch (err) {
+          set({ gentleBgIndex: prev, isPausingGentleIndex: false })
           get().pushToast(t('toast.gentleIndexFailed', { error: localizeBackendError(err) }), 'error')
         }
       },
@@ -2432,11 +2876,22 @@ export const useBicasaStore = create<BicasaState>()(
       },
 
       setSelectedMediaId: (id) => {
+        if (id === get().selectedMediaId && get().userSelectedInView) return
         set({ selectedMediaId: id, userSelectedInView: id !== null })
-        get().syncSelectedPhotoFolderTrail(id)
-        if (id && get().backendMode === 'tauri' && get().rightInspectorOpen) {
-          void get().loadFacesForMedia(id)
+        clearSelectSideEffectTimer()
+        if (!id) {
+          get().syncSelectedPhotoFolderTrail(null)
+          return
         }
+        // Delay selection side effects so rapid double-clicks (< 160ms) skip redundant IPC
+        // and let openLightbox perform a single unified fetch.
+        selectSideEffectTimer = window.setTimeout(() => {
+          selectSideEffectTimer = null
+          get().syncSelectedPhotoFolderTrail(id)
+          if (get().backendMode === 'tauri' && get().rightInspectorOpen) {
+            void get().loadFacesForMedia(id)
+          }
+        }, 160)
       },
       syncSelectedPhotoFolderTrail: (mediaId) => {
         const seq = ++trailRequestSeq
@@ -2571,6 +3026,7 @@ export const useBicasaStore = create<BicasaState>()(
         get().pushToast(t('toast.revealedInTree', { name: target.name }), 'info')
       },
       openLightbox: (mediaId) => {
+        clearSelectSideEffectTimer()
         if (get().backendMode === 'tauri' && get().lightboxMediaId !== mediaId) {
           void backend.cancelVideoTranscodes().catch(() => {})
         }
@@ -2603,7 +3059,7 @@ export const useBicasaStore = create<BicasaState>()(
             userSelectedInView: true,
             lightboxMediaId: item.id,
             isCropMode: false,
-            personReturnStack: [],
+            viewReturnStack: [],
           }
         })
         get().syncSelectedPhotoFolderTrail(item.id)
@@ -2672,6 +3128,7 @@ export const useBicasaStore = create<BicasaState>()(
         })()
       },
       closeLightbox: () => {
+        clearSelectSideEffectTimer()
         if (get().backendMode === 'tauri') {
           void backend.cancelVideoTranscodes().catch(() => {})
         }
@@ -2801,6 +3258,52 @@ export const useBicasaStore = create<BicasaState>()(
           return
         }
         get().pushToast(nextFav ? t('toast.favAdded') : t('toast.favRemoved'), 'info')
+      },
+      batchSetFavorite: async (mediaIds, isFavorite) => {
+        const uniq = Array.from(new Set(mediaIds))
+        if (uniq.length === 0) return
+        const idSet = new Set(uniq)
+        const state = get()
+        const delta = state.mediaItems.reduce((acc, m) => {
+          if (!idSet.has(m.id)) return acc
+          if (m.isFavorite === isFavorite) return acc
+          return acc + (isFavorite ? 1 : -1)
+        }, 0)
+
+        if (state.activeView === 'favorites' && !isFavorite) {
+          const remaining = state.mediaItems.filter((m) => !idSet.has(m.id))
+          set((s) => ({
+            mediaItems: remaining,
+            selectedMediaIds: [],
+            selectionAnchorId: null,
+            selectedMediaId: remaining[0]?.id ?? null,
+            globalFavoriteCount: Math.max(0, s.globalFavoriteCount + delta),
+          }))
+        } else {
+          set((s) => ({
+            mediaItems: s.mediaItems.map((m) =>
+              idSet.has(m.id) ? { ...m, isFavorite } : m,
+            ),
+            globalFavoriteCount: Math.max(0, s.globalFavoriteCount + delta),
+          }))
+        }
+
+        if (state.backendMode === 'tauri') {
+          try {
+            const idsNum = uniq.map(Number).filter((n) => !Number.isNaN(n))
+            await backend.batchSetFavorite(idsNum, isFavorite)
+            void get().refreshLibraryStats()
+          } catch (err) {
+            get().pushToast(t('toast.favUpdateFailed', { error: localizeBackendError(err) }), 'error')
+            return
+          }
+        }
+        get().pushToast(
+          isFavorite
+            ? t('toast.batchFavAdded', { count: uniq.length })
+            : t('toast.batchFavRemoved', { count: uniq.length }),
+          'success',
+        )
       },
       saveCropRecipe: async (mediaId, recipe) => {
         if (get().backendMode === 'tauri') {
@@ -2954,30 +3457,55 @@ export const useBicasaStore = create<BicasaState>()(
         if (get().backendMode === 'tauri') {
           void backend
             .mergePersons(Number(sourceId), Number(targetId))
-            .then(async () => {
-              await get().refreshPersons()
-              set((s) => ({
-                selectedPersonIds: Array.from(
-                  new Set(
-                    s.selectedPersonIds.map((id) => (id === sourceId ? targetId : id)),
-                  ),
-                ),
-                personFilterIds: Array.from(
-                  new Set(
-                    s.personFilterIds.map((id) => (id === sourceId ? targetId : id)),
-                  ),
-                ),
-                activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
-                personReturnStack: s.personReturnStack.map((entry) => ({
-                  ...entry,
-                  personId: entry.personId === sourceId ? targetId : entry.personId,
-                  personFilterIds: Array.from(
+            .then(async (updated) => {
+              const mapped = mapPersonToUi(updated)
+              set((s) => {
+                const nextPersons = s.persons
+                  .filter((p) => p.id !== sourceId)
+                  .map((p) => (p.id === targetId ? mapped : p))
+                  .sort((a, b) => {
+                    if (a.isUnnamed !== b.isUnnamed) return a.isUnnamed ? 1 : -1
+                    const countDiff = (b.photoCount ?? 0) - (a.photoCount ?? 0)
+                    if (countDiff !== 0) return countDiff
+                    return Number(a.id) - Number(b.id)
+                  })
+                return {
+                  persons: nextPersons,
+                  mediaItems: s.mediaItems.map((m) => ({
+                    ...m,
+                    faces: m.faces.map((f) =>
+                      f.personId === sourceId || f.personId === targetId
+                        ? {
+                            ...f,
+                            personId: targetId,
+                            personName: mapped.name,
+                            personIsUnnamed: mapped.isUnnamed,
+                          }
+                        : f,
+                    ),
+                  })),
+                  selectedPersonIds: Array.from(
                     new Set(
-                      entry.personFilterIds.map((id) => (id === sourceId ? targetId : id)),
+                      s.selectedPersonIds.map((id) => (id === sourceId ? targetId : id)),
                     ),
                   ),
-                })),
-              }))
+                  personFilterIds: Array.from(
+                    new Set(
+                      s.personFilterIds.map((id) => (id === sourceId ? targetId : id)),
+                    ),
+                  ),
+                  activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
+                  viewReturnStack: s.viewReturnStack.map((entry) => ({
+                    ...entry,
+                    personId: entry.personId === sourceId ? targetId : entry.personId,
+                    personFilterIds: Array.from(
+                      new Set(
+                        entry.personFilterIds.map((id) => (id === sourceId ? targetId : id)),
+                      ),
+                    ),
+                  })),
+                }
+              })
               if (get().activeView === 'person-detail' || get().activeView === 'people-filter') {
                 await get().reloadMediaForCurrentView()
               }
@@ -2988,7 +3516,7 @@ export const useBicasaStore = create<BicasaState>()(
               get().pushToast(
                 t('toast.personMerged', {
                   source: localizePersonName(src.name, src.isUnnamed),
-                  target: localizePersonName(dst.name, dst.isUnnamed),
+                  target: localizePersonName(mapped.name, mapped.isUnnamed),
                 }),
                 'success',
               )
@@ -3013,7 +3541,7 @@ export const useBicasaStore = create<BicasaState>()(
             new Set(s.personFilterIds.map((id) => (id === sourceId ? targetId : id))),
           ),
           activePersonId: s.activePersonId === sourceId ? targetId : s.activePersonId,
-          personReturnStack: s.personReturnStack.map((entry) => ({
+          viewReturnStack: s.viewReturnStack.map((entry) => ({
             ...entry,
             personId: entry.personId === sourceId ? targetId : entry.personId,
             personFilterIds: Array.from(
@@ -3068,6 +3596,453 @@ export const useBicasaStore = create<BicasaState>()(
           'info',
         )
       },
+      togglePersonFavorite: (personId) => {
+        const person = get().persons.find((p) => p.id === personId)
+        if (!person) return
+        const nextFav = !person.isFavorite
+        set((s) => ({
+          persons: s.persons.map((p) =>
+            p.id === personId ? { ...p, isFavorite: nextFav } : p,
+          ),
+        }))
+        const label = localizePersonName(person.name, person.isUnnamed)
+        if (get().backendMode === 'tauri') {
+          void backend
+            .setPersonFavorite(Number(personId), nextFav)
+            .then(() => {
+              get().pushToast(
+                nextFav
+                  ? t('toast.personFavorited', { name: label })
+                  : t('toast.personUnfavorited', { name: label }),
+                'success',
+              )
+              void get().refreshMemories({ silent: true })
+            })
+            .catch((err) => {
+              set((s) => ({
+                persons: s.persons.map((p) =>
+                  p.id === personId ? { ...p, isFavorite: person.isFavorite } : p,
+                ),
+              }))
+              get().pushToast(localizeBackendError(err), 'error')
+            })
+          return
+        }
+        get().pushToast(
+          nextFav
+            ? t('toast.personFavorited', { name: label })
+            : t('toast.personUnfavorited', { name: label }),
+          'success',
+        )
+      },
+      refreshAlbums: async () => {
+        if (get().backendMode !== 'tauri') return
+        try {
+          const raw = await backend.listAlbums()
+          set({ albums: raw.map(mapAlbumToUi) })
+        } catch {
+          // ignore transient error
+        }
+      },
+      refreshMemories: async (opts) => {
+        const salt = opts?.seedSalt ?? get().memoriesSeedSalt
+        if (get().backendMode !== 'tauri') {
+          if (import.meta.env.DEV) {
+            const mock = await import('@/mocks/mockData')
+            const prevSeen = get().memoriesOverview?.lastSeenDate ?? ''
+            set({
+              memoriesSeedSalt: salt,
+              memoriesOverview: mock.buildMockMemoriesOverview(get().memoriesEnabled, prevSeen, salt),
+            })
+          }
+          return
+        }
+        try {
+          const ov = await backend.getMemoriesOverview(salt)
+          const cards = ov.cards.map(mapMemoryCardToUi)
+          const coverIds = Array.from(
+            new Set(cards.map((c) => Number(c.coverMediaId)).filter((n) => !Number.isNaN(n))),
+          )
+          const nextCovers: Record<string, string> = { ...get().memoriesCoverUrls }
+          if (coverIds.length > 0) {
+            const coverItems = await backend.getMemoryMediaItems(coverIds).catch(() => [])
+            for (const item of coverItems) {
+              let rev: string | undefined
+              if (item.editRecipeJson) {
+                try {
+                  rev = (JSON.parse(item.editRecipeJson) as CropRecipe).updatedAt
+                } catch {
+                  rev = undefined
+                }
+              }
+              nextCovers[String(item.id)] = bicasaThumbUrl(item.id, item.mtime, 640, undefined, rev)
+            }
+          }
+          set({
+            memoriesEnabled: ov.enabled,
+            memoriesSeedSalt: salt,
+            memoriesCoverUrls: nextCovers,
+            memoriesOverview: {
+              enabled: ov.enabled,
+              dateKey: ov.dateKey,
+              lastSeenDate: ov.lastSeenDate,
+              hasUnseen: ov.hasUnseen,
+              cards: cards.map((c) => ({
+                ...c,
+                coverThumbUrl: nextCovers[c.coverMediaId] ?? null,
+              })),
+            },
+          })
+        } catch (err) {
+          if (!opts?.silent) {
+            get().pushToast(localizeBackendError(err), 'error')
+          }
+        }
+      },
+      setMemoriesEnabled: async (enabled) => {
+        set({ memoriesEnabled: enabled })
+        if (get().backendMode !== 'tauri') {
+          if (import.meta.env.DEV) {
+            const mock = await import('@/mocks/mockData')
+            const prevSeen = get().memoriesOverview?.lastSeenDate ?? ''
+            set({
+              memoriesOverview: mock.buildMockMemoriesOverview(enabled, prevSeen, get().memoriesSeedSalt),
+              ...(!enabled && (get().activeView === 'memories' || get().activeView === 'memory-detail')
+                ? { activeView: 'albums' as ActiveView, activeMemoryCardId: null }
+                : {}),
+            })
+          }
+          get().pushToast(enabled ? t('toast.memoriesEnabled') : t('toast.memoriesDisabled'), 'info')
+          return
+        }
+        try {
+          const settings = await backend.setMemoriesEnabled(enabled)
+          set({
+            memoriesEnabled: settings.enabled,
+            ...(!settings.enabled && (get().activeView === 'memories' || get().activeView === 'memory-detail')
+              ? { activeView: 'albums' as ActiveView, activeMemoryCardId: null }
+              : {}),
+          })
+          await get().refreshMemories({ silent: true })
+          get().pushToast(
+            settings.enabled ? t('toast.memoriesEnabled') : t('toast.memoriesDisabled'),
+            'info',
+          )
+        } catch (err) {
+          set({ memoriesEnabled: !enabled })
+          get().pushToast(localizeBackendError(err), 'error')
+        }
+      },
+      markMemoriesSeen: async (dateKey) => {
+        const key = dateKey ?? get().memoriesOverview?.dateKey ?? ''
+        if (!key) return
+        set((s) => ({
+          memoriesOverview: s.memoriesOverview
+            ? { ...s.memoriesOverview, lastSeenDate: key, hasUnseen: false }
+            : null,
+        }))
+        if (get().backendMode === 'tauri') {
+          try {
+            await backend.markMemoriesSeen(key)
+          } catch {
+            // non-blocking
+          }
+        }
+      },
+      shuffleMemories: async () => {
+        const nextSalt = get().memoriesSeedSalt + 1
+        await get().refreshMemories({ seedSalt: nextSalt })
+        get().pushToast(t('toast.memoriesShuffled'), 'info')
+      },
+      createAlbum: async (name, initialMediaIds) => {
+        const trimmed = name.trim()
+        if (!trimmed) {
+          get().pushToast(t('errors.albumNameEmpty'), 'error')
+          return null
+        }
+        if (trimmed.length > 120) {
+          get().pushToast(t('errors.albumNameTooLong'), 'error')
+          return null
+        }
+        if (get().backendMode === 'tauri') {
+          try {
+            const idsNum = initialMediaIds?.map(Number).filter((n) => !Number.isNaN(n)) ?? null
+            const created = mapAlbumToUi(await backend.createAlbum(trimmed, idsNum))
+            set((s) => ({ albums: [created, ...s.albums] }))
+            get().pushToast(t('toast.albumCreated', { name: created.name }), 'success')
+            return created
+          } catch (err) {
+            get().pushToast(localizeBackendError(err), 'error')
+            return null
+          }
+        }
+        const uniqueIds = Array.from(new Set(initialMediaIds ?? []))
+        const firstItem = uniqueIds.length > 0 ? get().mediaItems.find((m) => m.id === uniqueIds[0]) : undefined
+        const now = new Date().toISOString()
+        const created: Album = {
+          id: `alb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: trimmed,
+          coverMediaId: firstItem?.id ?? null,
+          coverThumbUrl: firstItem?.thumbUrl ?? null,
+          itemCount: uniqueIds.length,
+          createdAt: now,
+          updatedAt: now,
+        }
+        set((s) => ({
+          albums: [created, ...s.albums],
+          albumMediaIdsMap: { ...s.albumMediaIdsMap, [created.id]: uniqueIds },
+        }))
+        get().pushToast(t('toast.albumCreated', { name: created.name }), 'success')
+        return created
+      },
+      renameAlbum: async (albumId, name) => {
+        const trimmed = name.trim()
+        if (!trimmed) {
+          get().pushToast(t('errors.albumNameEmpty'), 'error')
+          return null
+        }
+        if (trimmed.length > 120) {
+          get().pushToast(t('errors.albumNameTooLong'), 'error')
+          return null
+        }
+        if (get().backendMode === 'tauri') {
+          try {
+            const updated = mapAlbumToUi(await backend.renameAlbum(Number(albumId), trimmed))
+            set((s) => ({
+              albums: s.albums.map((a) => (a.id === albumId ? updated : a)),
+            }))
+            get().pushToast(t('toast.albumRenamed', { name: updated.name }), 'success')
+            return updated
+          } catch (err) {
+            get().pushToast(localizeBackendError(err), 'error')
+            return null
+          }
+        }
+        const now = new Date().toISOString()
+        let updated: Album | null = null
+        set((s) => ({
+          albums: s.albums.map((a) => {
+            if (a.id !== albumId) return a
+            updated = { ...a, name: trimmed, updatedAt: now }
+            return updated
+          }),
+        }))
+        if (updated) {
+          get().pushToast(t('toast.albumRenamed', { name: trimmed }), 'success')
+        }
+        return updated
+      },
+      deleteAlbum: async (albumId) => {
+        const target = get().albums.find((a) => a.id === albumId)
+        if (!target) return false
+        if (get().backendMode === 'tauri') {
+          try {
+            await backend.deleteAlbum(Number(albumId))
+          } catch (err) {
+            get().pushToast(localizeBackendError(err), 'error')
+            return false
+          }
+        }
+        set((s) => {
+          const nextMap = { ...s.albumMediaIdsMap }
+          delete nextMap[albumId]
+          const leaving = s.activeView === 'album-detail' && s.activeAlbumId === albumId
+          return {
+            albums: s.albums.filter((a) => a.id !== albumId),
+            albumMediaIdsMap: nextMap,
+            ...(leaving
+              ? {
+                  activeView: 'albums' as ActiveView,
+                  activeAlbumId: null,
+                  lightboxMediaId: null,
+                }
+              : {}),
+          }
+        })
+        get().pushToast(t('toast.albumDeleted', { name: target.name }), 'info')
+        return true
+      },
+      setAlbumCover: async (albumId, mediaId) => {
+        if (get().backendMode === 'tauri') {
+          try {
+            const updated = mapAlbumToUi(
+              await backend.setAlbumCover(Number(albumId), mediaId ? Number(mediaId) : null),
+            )
+            set((s) => ({
+              albums: s.albums.map((a) => (a.id === albumId ? updated : a)),
+            }))
+            get().pushToast(t('toast.albumCoverUpdated'), 'success')
+            return true
+          } catch (err) {
+            get().pushToast(localizeBackendError(err), 'error')
+            return false
+          }
+        }
+        const item = mediaId ? get().mediaItems.find((m) => m.id === mediaId) : undefined
+        const now = new Date().toISOString()
+        set((s) => ({
+          albums: s.albums.map((a) => {
+            if (a.id !== albumId) return a
+            const ids = s.albumMediaIdsMap[albumId] ?? []
+            const fallbackId = ids[0]
+            const fallbackItem = fallbackId ? s.mediaItems.find((m) => m.id === fallbackId) : undefined
+            return {
+              ...a,
+              coverMediaId: mediaId,
+              coverThumbUrl: item?.thumbUrl ?? fallbackItem?.thumbUrl ?? null,
+              updatedAt: now,
+            }
+          }),
+        }))
+        get().pushToast(t('toast.albumCoverUpdated'), 'success')
+        return true
+      },
+      addMediaToAlbum: async (albumId, mediaIds) => {
+        const album = get().albums.find((a) => a.id === albumId)
+        if (!album || mediaIds.length === 0) return 0
+        if (get().backendMode === 'tauri') {
+          try {
+            const idsNum = mediaIds.map(Number).filter((n) => !Number.isNaN(n))
+            const added = await backend.addMediaToAlbum(Number(albumId), idsNum)
+            await get().refreshAlbums()
+            if (get().activeView === 'album-detail' && get().activeAlbumId === albumId) {
+              void get().reloadMediaForCurrentView()
+            }
+            if (added === 0) {
+              get().pushToast(t('toast.albumAlreadyMember', { name: album.name }), 'info')
+            } else if (mediaIds.length === 1) {
+              get().pushToast(t('toast.albumAddedSingle', { name: album.name }), 'success')
+            } else {
+              get().pushToast(t('toast.albumAddedMulti', { count: added, name: album.name }), 'success')
+            }
+            return added
+          } catch (err) {
+            get().pushToast(localizeBackendError(err), 'error')
+            return 0
+          }
+        }
+        const cur = get().albumMediaIdsMap[albumId] ?? []
+        const setIds = new Set(cur)
+        const nextIds = [...cur]
+        let added = 0
+        for (const id of mediaIds) {
+          if (!setIds.has(id)) {
+            setIds.add(id)
+            nextIds.push(id)
+            added += 1
+          }
+        }
+        const now = new Date().toISOString()
+        const firstThumb = nextIds[0]
+          ? get().mediaItems.find((m) => m.id === nextIds[0])?.thumbUrl ?? null
+          : null
+        set((s) => ({
+          albumMediaIdsMap: { ...s.albumMediaIdsMap, [albumId]: nextIds },
+          albums: s.albums.map((a) =>
+            a.id === albumId
+              ? {
+                  ...a,
+                  itemCount: nextIds.length,
+                  coverThumbUrl: a.coverThumbUrl ?? firstThumb,
+                  updatedAt: now,
+                }
+              : a,
+          ),
+        }))
+        if (added === 0) {
+          get().pushToast(t('toast.albumAlreadyMember', { name: album.name }), 'info')
+        } else if (mediaIds.length === 1) {
+          get().pushToast(t('toast.albumAddedSingle', { name: album.name }), 'success')
+        } else {
+          get().pushToast(t('toast.albumAddedMulti', { count: added, name: album.name }), 'success')
+        }
+        return added
+      },
+      removeMediaFromAlbum: async (albumId, mediaIds) => {
+        const album = get().albums.find((a) => a.id === albumId)
+        if (!album || mediaIds.length === 0) return 0
+        if (get().backendMode === 'tauri') {
+          try {
+            const idsNum = mediaIds.map(Number).filter((n) => !Number.isNaN(n))
+            const removed = await backend.removeMediaFromAlbum(Number(albumId), idsNum)
+            await get().refreshAlbums()
+            if (get().activeView === 'album-detail' && get().activeAlbumId === albumId) {
+              await get().reloadMediaForCurrentView()
+            }
+            if (removed > 0) {
+              get().pushToast(
+                t('toast.albumRemovedFrom', { count: removed, name: album.name }),
+                'info',
+              )
+            }
+            return removed
+          } catch (err) {
+            get().pushToast(localizeBackendError(err), 'error')
+            return 0
+          }
+        }
+        const rmSet = new Set(mediaIds)
+        const cur = get().albumMediaIdsMap[albumId] ?? []
+        const nextIds = cur.filter((id) => !rmSet.has(id))
+        const removed = cur.length - nextIds.length
+        const now = new Date().toISOString()
+        set((s) => ({
+          albumMediaIdsMap: { ...s.albumMediaIdsMap, [albumId]: nextIds },
+          albums: s.albums.map((a) => {
+            if (a.id !== albumId) return a
+            const coverRemoved = a.coverMediaId !== null && rmSet.has(a.coverMediaId)
+            const nextCoverId = coverRemoved ? null : a.coverMediaId
+            const effId = nextCoverId ?? nextIds[0] ?? null
+            const effThumb = effId
+              ? s.mediaItems.find((m) => m.id === effId)?.thumbUrl ?? null
+              : null
+            return {
+              ...a,
+              coverMediaId: nextCoverId,
+              coverThumbUrl: effThumb,
+              itemCount: nextIds.length,
+              updatedAt: now,
+            }
+          }),
+        }))
+        if (removed > 0) {
+          get().pushToast(
+            t('toast.albumRemovedFrom', { count: removed, name: album.name }),
+            'info',
+          )
+        }
+        return removed
+      },
+      getMediaAlbumIds: async (mediaId) => {
+        if (get().backendMode === 'tauri') {
+          try {
+            const ids = await backend.listMediaAlbums(Number(mediaId))
+            return ids.map(String)
+          } catch {
+            return []
+          }
+        }
+        const map = get().albumMediaIdsMap
+        return Object.keys(map).filter((aid) => map[aid].includes(mediaId))
+      },
+      saveMemoryAsAlbum: async (cardId) => {
+        const card = get().memoriesOverview?.cards.find((c) => c.id === cardId)
+        if (!card) return null
+        const title = localizeMemoryTitle(card)
+        const created = await get().createAlbum(title, card.mediaIds)
+        if (created) {
+          get().pushToast(t('toast.memorySavedAsAlbum', { name: created.name }), 'success')
+        }
+        return created
+      },
+      openAddToAlbumDialog: (mediaIds) => {
+        if (mediaIds.length === 0) return
+        set({ addToAlbumDialogMediaIds: Array.from(new Set(mediaIds)) })
+        if (get().backendMode === 'tauri') {
+          void get().refreshAlbums()
+        }
+      },
+      closeAddToAlbumDialog: () => set({ addToAlbumDialogMediaIds: null }),
       setShowHiddenPersons: (show) => set({ showHiddenPersons: show }),
       setPersonCoverFace: async (personId, faceId) => {
         if (get().backendMode !== 'tauri') return
@@ -3454,7 +4429,7 @@ export const useBicasaStore = create<BicasaState>()(
             folders: nextFolders,
             activeView: 'all',
             activeFolderId: '',
-            personReturnStack: [],
+            viewReturnStack: [],
           })
           await Promise.all([
             get().reloadMediaForCurrentView(),
@@ -3738,7 +4713,7 @@ export const useBicasaStore = create<BicasaState>()(
             set((s) => ({
               selectedPersonIds: s.selectedPersonIds.filter((id) => id !== personId),
               personFilterIds: s.personFilterIds.filter((id) => id !== personId),
-              personReturnStack: s.personReturnStack.flatMap((entry) => {
+              viewReturnStack: s.viewReturnStack.flatMap((entry) => {
                 if (entry.view === 'person-detail') {
                   return entry.personId === personId ? [] : [entry]
                 }
@@ -3853,9 +4828,13 @@ export const useBicasaStore = create<BicasaState>()(
         const nextTab = tab ?? get().settingsTab
         set({ settingsOpen: true, settingsTab: nextTab })
         if (get().backendMode === 'tauri') {
-          void get().refreshCacheStats()
-          void get().refreshStorageOverview()
-          void get().refreshAiState()
+          if (nextTab === 'storage') {
+            void get().refreshStorageOverview()
+          } else if (nextTab === 'ai') {
+            void get().refreshAiState()
+          } else if (nextTab === 'plugins') {
+            void backend.getPlugins().then((p) => set({ plugins: p })).catch(() => {})
+          }
         }
       },
       setSettingsOpen: (settingsOpen) => set({ settingsOpen }),

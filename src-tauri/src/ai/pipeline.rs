@@ -64,32 +64,54 @@ pub fn load_image_for_face_scan(
     }
 
     let path = Path::new(full_path);
-    if !path.is_file() {
-        return Err(format!("檔案不存在或無法存取：{}", full_path));
+
+    if external::is_raw_ext(ext_lower) {
+        let orientation = read_exif_orientation(path);
+        let jpeg = external::decode_raw_preview_bytes(path, raw_custom_exe)?;
+        let decoded = image::load_from_memory(&jpeg)
+            .map_err(|e| format!("無法解析 RAW 內嵌預覽圖：{}", e))?;
+        let oriented = thumbs::apply_orientation(decoded, orientation);
+        return Ok(thumbs::resize_to_max_edge(oriented, 1280));
     }
 
-    if !external::is_raw_ext(ext_lower) {
-        let actual_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if external::is_heic_ext(ext_lower) {
+        let actual_size = fs::metadata(path)
+            .map_err(|e| format!("檔案不存在或無法存取：{} ({})", full_path, e))?
+            .len();
         if actual_size > MAX_DIRECT_SCAN_FILE_BYTES {
             return Err(format!(
                 "檔案過大（{} MB），略過人臉掃描以避免異常記憶體消耗",
                 actual_size / (1024 * 1024)
             ));
         }
+        let orientation = read_exif_orientation(path);
+        let jpeg = external::decode_heic_to_jpeg_bytes(path, heic_custom_exe)?;
+        let decoded = image::load_from_memory(&jpeg)
+            .map_err(|e| format!("無法解析 HEIC 預覽圖：{}", e))?;
+        let oriented = thumbs::apply_orientation(decoded, orientation);
+        return Ok(thumbs::resize_to_max_edge(oriented, 1280));
     }
 
-    let orientation = read_exif_orientation(path);
-    let decoded = if external::is_raw_ext(ext_lower) {
-        let jpeg = external::decode_raw_preview_bytes(path, raw_custom_exe)?;
-        image::load_from_memory(&jpeg)
-            .map_err(|e| format!("無法解析 RAW 內嵌預覽圖：{}", e))?
-    } else if external::is_heic_ext(ext_lower) {
-        let jpeg = external::decode_heic_to_jpeg_bytes(path, heic_custom_exe)?;
-        image::load_from_memory(&jpeg)
-            .map_err(|e| format!("無法解析 HEIC 預覽圖：{}", e))?
-    } else {
-        image::open(path).map_err(|e| format!("無法解碼影像：{}", e))?
-    };
+    // Built-in formats: SINGLE File::open -> metadata guard -> sequential read into memory ->
+    // in-memory EXIF orientation + image decode (cuts 4 SMB round-trips down to 1).
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("檔案不存在或無法存取：{} ({})", full_path, e))?;
+    let actual_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if actual_size > MAX_DIRECT_SCAN_FILE_BYTES {
+        return Err(format!(
+            "檔案過大（{} MB），略過人臉掃描以避免異常記憶體消耗",
+            actual_size / (1024 * 1024)
+        ));
+    }
+    let mut bytes = Vec::with_capacity(actual_size.min(64 * 1024 * 1024) as usize);
+    std::io::Read::read_to_end(&mut file, &mut bytes)
+        .map_err(|e| format!("讀取影像檔案失敗：{}", e))?;
+    drop(file);
+
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let orientation = crate::media::exif::read_exif_orientation_from_reader(&mut cursor);
+    let decoded = image::load_from_memory(&bytes)
+        .map_err(|e| format!("無法解碼影像：{}", e))?;
 
     let oriented = thumbs::apply_orientation(decoded, orientation);
     Ok(thumbs::resize_to_max_edge(oriented, 1280))
@@ -1024,6 +1046,37 @@ mod tests {
             h2
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_image_for_face_scan_single_open_decodes_builtin_image() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "bicasa_face_single_open_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let cache = base.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let src = base.join("sample.jpg");
+        image::RgbImage::from_pixel(120, 80, image::Rgb([80, 120, 160]))
+            .save(&src)
+            .unwrap();
+        let loaded = load_image_for_face_scan(
+            &cache,
+            &src.to_string_lossy(),
+            ".jpg",
+            1,
+            100,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.dimensions(), (120, 80));
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 use exif::{In, Reader, Tag, Value};
@@ -33,14 +33,25 @@ pub struct ImageMeta {
 pub fn read_image_meta(path: &Path) -> ImageMeta {
     let mut width = None;
     let mut height = None;
-    if let Ok(sz) = imagesize::size(path) {
-        if sz.width > 0 && sz.height > 0 {
-            width = Some(sz.width as i64);
-            height = Some(sz.height as i64);
-        }
-    }
 
-    let exif_data = read_exif(path);
+    // Single File::open handle for both image header dimensions and EXIF metadata (NAS-friendly)
+    let exif_data = if let Ok(file) = File::open(path) {
+        let mut reader = BufReader::new(file);
+        if let Ok(sz) = imagesize::reader_size(&mut reader) {
+            if sz.width > 0 && sz.height > 0 {
+                width = Some(sz.width as i64);
+                height = Some(sz.height as i64);
+            }
+        }
+        let _ = reader.seek(SeekFrom::Start(0));
+        read_exif_from_reader(&mut reader)
+    } else {
+        ExtractedExif {
+            orientation: 1,
+            ..Default::default()
+        }
+    };
+
     // Swap stored dimensions when EXIF orientation rotates 90/270 degrees
     if matches!(exif_data.orientation, 5 | 6 | 7 | 8) {
         std::mem::swap(&mut width, &mut height);
@@ -74,7 +85,11 @@ pub fn read_exif_orientation(path: &Path) -> u32 {
         return 1;
     };
     let mut reader = BufReader::new(file);
-    let Ok(exif) = Reader::new().read_from_container(&mut reader) else {
+    read_exif_orientation_from_reader(&mut reader)
+}
+
+pub fn read_exif_orientation_from_reader<R: std::io::BufRead + Seek>(reader: &mut R) -> u32 {
+    let Ok(exif) = Reader::new().read_from_container(reader) else {
         return 1;
     };
     exif.get_field(Tag::Orientation, In::PRIMARY)
@@ -82,17 +97,13 @@ pub fn read_exif_orientation(path: &Path) -> u32 {
         .unwrap_or(1)
 }
 
-fn read_exif(path: &Path) -> ExtractedExif {
+fn read_exif_from_reader<R: std::io::BufRead + Seek>(reader: &mut R) -> ExtractedExif {
     let mut out = ExtractedExif {
         orientation: 1,
         ..Default::default()
     };
 
-    let Ok(file) = File::open(path) else {
-        return out;
-    };
-    let mut reader = BufReader::new(file);
-    let Ok(exif) = Reader::new().read_from_container(&mut reader) else {
+    let Ok(exif) = Reader::new().read_from_container(reader) else {
         return out;
     };
 
@@ -214,4 +225,28 @@ fn parse_exif_datetime(raw: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}T{}", date, time))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_image_meta_single_open_reads_dimensions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "bicasa_exif_single_open_{}_{}.jpg",
+            std::process::id(),
+            nanos
+        ));
+        image::RgbImage::from_pixel(40, 30, image::Rgb([12, 34, 56]))
+            .save(&path)
+            .unwrap();
+        let meta = read_image_meta(&path);
+        assert_eq!((meta.width, meta.height), (Some(40), Some(30)));
+        let _ = std::fs::remove_file(&path);
+    }
 }

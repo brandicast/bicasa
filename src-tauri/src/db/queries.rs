@@ -246,14 +246,8 @@ pub fn remove_library_root(conn: &Connection, root_id: i64) -> Result<Vec<String
         .collect();
     drop(face_stmt);
 
-    // Delete associated FTS rows first
-    conn.execute(
-        "DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
-            SELECT m.id FROM media_items m JOIN folders f ON m.folder_id = f.id WHERE f.root_id = ?1
-        )",
-        params![root_id],
-    )
-    .map_err(|e| format!("Failed to clean media_fts for root: {}", e))?;
+    // Delete associated FTS rows first via single gateway
+    crate::db::fts_store::delete_fts_for_root(conn, root_id)?;
 
     conn.execute("DELETE FROM library_roots WHERE id = ?1", params![root_id])
         .map_err(|e| format!("Failed to delete library_root: {}", e))?;
@@ -409,6 +403,16 @@ pub fn list_root_folders(conn: &Connection) -> Result<Vec<FolderDto>, String> {
     attach_subtree_counts(conn, list)
 }
 
+pub fn list_child_folder_ids(conn: &Connection, parent_id: i64) -> Result<Vec<i64>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM folders WHERE parent_id = ?1 ORDER BY id ASC")
+        .map_err(|e| format!("Failed to prepare list_child_folder_ids: {}", e))?;
+    let rows = stmt
+        .query_map(params![parent_id], |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("Failed to query child folder IDs: {}", e))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
 pub fn list_child_folders(conn: &Connection, parent_id: i64) -> Result<Vec<FolderDto>, String> {
     let mut stmt = conn
         .prepare(
@@ -490,10 +494,10 @@ pub fn get_media_protocol_row(
 
 fn order_clause(sort_by: &str) -> &'static str {
     match sort_by {
-        "date-asc" => "COALESCE(m.taken_at, '') ASC, m.filename ASC",
+        "date-asc" => "m.taken_at ASC, m.filename ASC",
         "name-asc" => "m.filename COLLATE NOCASE ASC",
         "size-desc" => "m.size DESC, m.filename ASC",
-        _ => "COALESCE(m.taken_at, '') DESC, m.filename ASC",
+        _ => "m.taken_at DESC, m.filename ASC",
     }
 }
 
@@ -622,6 +626,58 @@ pub fn toggle_favorite(conn: &Connection, media_id: i64) -> Result<bool, String>
         |row| Ok(row.get::<_, i64>(0)? != 0),
     )
     .map_err(|e| format!("Failed to read favorite state: {}", e))
+}
+
+/// Sets `is_favorite` for a batch of `media_ids` inside a single `BEGIN IMMEDIATE ... COMMIT` transaction,
+/// chunked at `<= 500` parameterized `IN (...)` values. Returns the number of rows actually updated.
+pub fn batch_set_media_favorite(
+    conn: &Connection,
+    media_ids: &[i64],
+    is_favorite: bool,
+) -> Result<usize, String> {
+    if media_ids.is_empty() {
+        return Ok(0);
+    }
+    let fav_val: i64 = if is_favorite { 1 } else { 0 };
+    let ts = now_iso();
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("Failed to begin batch favorite transaction: {}", e))?;
+
+    let tx_res = (|| -> Result<usize, String> {
+        let mut updated = 0usize;
+        for chunk in media_ids.chunks(500) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "UPDATE media_items SET is_favorite = ?, updated_at = ? WHERE id IN ({})",
+                placeholders
+            );
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            values.push(rusqlite::types::Value::Integer(fav_val));
+            values.push(rusqlite::types::Value::Text(ts.clone()));
+            for &id in chunk {
+                values.push(rusqlite::types::Value::Integer(id));
+            }
+            updated += conn
+                .execute(&sql, rusqlite::params_from_iter(values))
+                .map_err(|e| format!("Failed to batch update favorite: {}", e))?;
+        }
+        Ok(updated)
+    })();
+
+    match tx_res {
+        Ok(n) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit batch favorite transaction: {}", e))?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 pub fn get_edit_recipe_json(conn: &Connection, media_id: i64) -> Result<Option<String>, String> {
@@ -771,11 +827,24 @@ pub struct PersonDto {
     pub name: String,
     pub is_unnamed: bool,
     pub is_hidden: bool,
+    pub is_favorite: bool,
     pub cover_face_id: Option<i64>,
     pub cover_avatar_url: String,
     pub face_count: i64,
     pub photo_count: i64,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDto {
+    pub id: i64,
+    pub name: String,
+    pub cover_media_id: Option<i64>,
+    pub cover_thumb_url: Option<String>,
+    pub item_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -864,6 +933,7 @@ fn map_person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonDto> {
         name: row.get(1)?,
         is_unnamed: row.get::<_, i64>(2)? != 0,
         is_hidden: row.get::<_, i64>(3)? != 0,
+        is_favorite: row.get::<_, i64>(8)? != 0,
         cover_face_id,
         cover_avatar_url,
         face_count: row.get(5)?,
@@ -886,7 +956,8 @@ pub fn list_persons(conn: &Connection, include_hidden: bool) -> Result<Vec<Perso
                 ) AS effective_cover_id,
                 COUNT(f.id) AS face_count,
                 COUNT(DISTINCT f.media_id) AS photo_count,
-                p.created_at
+                p.created_at,
+                p.is_favorite
          FROM persons p
          JOIN faces f ON f.person_id = p.id AND f.is_ignored = 0
          WHERE 1 = 1 {}
@@ -913,7 +984,8 @@ pub fn get_person_by_id(conn: &Connection, person_id: i64) -> Result<Option<Pers
                 ) AS effective_cover_id,
                 (SELECT COUNT(*) FROM faces f WHERE f.person_id = p.id AND f.is_ignored = 0) AS face_count,
                 (SELECT COUNT(DISTINCT f.media_id) FROM faces f WHERE f.person_id = p.id AND f.is_ignored = 0) AS photo_count,
-                p.created_at
+                p.created_at,
+                p.is_favorite
          FROM persons p
          WHERE p.id = ?1",
         params![person_id],
@@ -936,7 +1008,8 @@ pub fn search_persons(conn: &Connection, query: &str, limit: u32) -> Result<Vec<
                         ) AS effective_cover_id,
                         COUNT(f.id) AS face_count,
                         COUNT(DISTINCT f.media_id) AS photo_count,
-                        p.created_at
+                        p.created_at,
+                        p.is_favorite
                  FROM persons p
                  JOIN faces f ON f.person_id = p.id AND f.is_ignored = 0
                  WHERE p.is_hidden = 0
@@ -966,7 +1039,8 @@ pub fn search_persons(conn: &Connection, query: &str, limit: u32) -> Result<Vec<
                     ) AS effective_cover_id,
                     COUNT(f.id) AS face_count,
                     COUNT(DISTINCT f.media_id) AS photo_count,
-                    p.created_at
+                    p.created_at,
+                    p.is_favorite
              FROM persons p
              JOIN faces f ON f.person_id = p.id AND f.is_ignored = 0
              WHERE p.is_hidden = 0 AND p.name LIKE ?1 ESCAPE '\\'
@@ -1492,6 +1566,47 @@ pub fn get_face_scan_counts(conn: &Connection) -> Result<FaceScanCountsDto, Stri
     })
 }
 
+/// Returns `(already_scanned, overall_total)` for images in the requested face-scan scope.
+/// `already_scanned` counts statuses IN (1, 2, 3), aligned with `list_pending_face_scan_items`.
+pub fn get_face_scan_scope_counts(
+    conn: &Connection,
+    scope: &str,
+    folder_id: Option<i64>,
+) -> Result<(usize, usize), String> {
+    let (already_scanned, overall_total): (i64, i64) = if scope == "folder" {
+        let fid = folder_id.ok_or_else(|| "folder_id is required for folder face scan".to_string())?;
+        conn.query_row(
+            "WITH RECURSIVE sub(id) AS (
+                SELECT id FROM folders WHERE id = ?1
+                UNION ALL
+                SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+             )
+             SELECT
+                COALESCE(SUM(CASE WHEN m.face_scan_status IN (1, 2, 3) THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM media_items m
+             WHERE m.media_type = 'image'
+               AND m.folder_id IN (SELECT id FROM sub)",
+            params![fid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("Failed to count folder face scan scope: {}", e))?
+    } else {
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN face_scan_status IN (1, 2, 3) THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM media_items
+             WHERE media_type = 'image'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("Failed to count all face scan scope: {}", e))?
+    };
+
+    Ok((already_scanned.max(0) as usize, overall_total.max(0) as usize))
+}
+
 pub fn list_pending_face_scan_items(
     conn: &Connection,
     scope: &str,
@@ -1785,35 +1900,7 @@ pub fn relocate_library_root_tx(
         let updated_folders = remapped_folders.len() as u64;
 
         // 2. Capture existing media_fts extra columns before deleting them
-        let mut fts_extras: HashMap<i64, (String, String, String)> = HashMap::new();
-        {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT CAST(media_id AS INTEGER), camera_model, tags_text, ai_caption
-                     FROM media_fts
-                     WHERE CAST(media_id AS INTEGER) IN (
-                         SELECT m.id FROM media_items m
-                         JOIN folders f ON f.id = m.folder_id
-                         WHERE f.root_id = ?1
-                     )",
-                )
-                .map_err(|e| e.to_string())?;
-            let iter = stmt
-                .query_map(params![root_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        (
-                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        ),
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            for row in iter.flatten() {
-                fts_extras.insert(row.0, row.1);
-            }
-        }
+        let fts_extras = crate::db::fts_store::capture_fts_extras_for_root(conn, root_id)?;
 
         // 3. Collect & remap media_items under this root
         let media_rows: Vec<(i64, i64, String, String)> = {
@@ -1859,36 +1946,18 @@ pub fn relocate_library_root_tx(
         let updated_media = remapped_media.len() as u64;
 
         // 4. Rebuild media_fts rows for all affected media items so folder_path search stays fresh
-        conn.execute(
-            "DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
-                SELECT m.id FROM media_items m
-                JOIN folders f ON f.id = m.folder_id
-                WHERE f.root_id = ?1
-            )",
-            params![root_id],
-        )
-        .map_err(|e| format!("清除舊搜尋索引失敗：{}", e))?;
+        crate::db::fts_store::delete_fts_for_root(conn, root_id)?;
 
-        {
-            let mut insert_stmt = conn
-                .prepare(
-                    "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(|e| e.to_string())?;
-            for (mid, fid, _, filename) in &remapped_media {
-                let folder_path = folder_new_path_map
-                    .get(fid)
-                    .map(|s| s.as_str())
-                    .unwrap_or(&new_norm);
-                let (cam, tags, caption) = fts_extras
-                    .get(mid)
-                    .map(|(c, t, a)| (c.as_str(), t.as_str(), a.as_str()))
-                    .unwrap_or(("", "", ""));
-                insert_stmt
-                    .execute(params![mid.to_string(), filename, folder_path, cam, tags, caption])
-                    .map_err(|e| format!("重建搜尋索引失敗：{}", e))?;
-            }
+        for (mid, fid, _, filename) in &remapped_media {
+            let folder_path = folder_new_path_map
+                .get(fid)
+                .map(|s| s.as_str())
+                .unwrap_or(&new_norm);
+            let (cam, tags, caption) = fts_extras
+                .get(mid)
+                .map(|(c, t, a)| (c.as_str(), t.as_str(), a.as_str()))
+                .unwrap_or(("", "", ""));
+            crate::db::fts_store::insert_fts_row(conn, *mid, filename, folder_path, cam, tags, caption)?;
         }
 
         Ok(RelocateRootResultDto {
@@ -2060,38 +2129,7 @@ pub fn relocate_folder_tx(
         let updated_folders = remapped_folders.len() as u64;
 
         // 2. Capture existing media_fts extras for subtree media
-        let mut fts_extras: HashMap<i64, (String, String, String)> = HashMap::new();
-        {
-            let mut stmt = conn
-                .prepare(
-                    "WITH RECURSIVE sub(id) AS (
-                        SELECT ?1
-                        UNION ALL
-                        SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
-                     )
-                     SELECT CAST(media_id AS INTEGER), camera_model, tags_text, ai_caption
-                     FROM media_fts
-                     WHERE CAST(media_id AS INTEGER) IN (
-                         SELECT id FROM media_items WHERE folder_id IN (SELECT id FROM sub)
-                     )",
-                )
-                .map_err(|e| e.to_string())?;
-            let iter = stmt
-                .query_map(params![folder_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        (
-                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        ),
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            for row in iter.flatten() {
-                fts_extras.insert(row.0, row.1);
-            }
-        }
+        let fts_extras = crate::db::fts_store::capture_fts_extras_for_subtree(conn, folder_id)?;
 
         // 3. Collect & remap media_items inside subtree
         let media_rows: Vec<(i64, i64, String, String)> = {
@@ -2140,39 +2178,18 @@ pub fn relocate_folder_tx(
         let updated_media = remapped_media.len() as u64;
 
         // 4. Rebuild media_fts rows for subtree media items
-        conn.execute(
-            "WITH RECURSIVE sub(id) AS (
-                SELECT ?1
-                UNION ALL
-                SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
-             )
-             DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
-                SELECT id FROM media_items WHERE folder_id IN (SELECT id FROM sub)
-             )",
-            params![folder_id],
-        )
-        .map_err(|e| format!("清除舊搜尋索引失敗：{}", e))?;
+        crate::db::fts_store::delete_fts_for_folder_subtree(conn, folder_id)?;
 
-        {
-            let mut insert_stmt = conn
-                .prepare(
-                    "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(|e| e.to_string())?;
-            for (mid, fid, _, filename) in &remapped_media {
-                let folder_path = folder_new_path_map
-                    .get(fid)
-                    .map(|s| s.as_str())
-                    .unwrap_or(&new_norm);
-                let (cam, tags, caption) = fts_extras
-                    .get(mid)
-                    .map(|(c, t, a)| (c.as_str(), t.as_str(), a.as_str()))
-                    .unwrap_or(("", "", ""));
-                insert_stmt
-                    .execute(params![mid.to_string(), filename, folder_path, cam, tags, caption])
-                    .map_err(|e| format!("重建搜尋索引失敗：{}", e))?;
-            }
+        for (mid, fid, _, filename) in &remapped_media {
+            let folder_path = folder_new_path_map
+                .get(fid)
+                .map(|s| s.as_str())
+                .unwrap_or(&new_norm);
+            let (cam, tags, caption) = fts_extras
+                .get(mid)
+                .map(|(c, t, a)| (c.as_str(), t.as_str(), a.as_str()))
+                .unwrap_or(("", "", ""));
+            crate::db::fts_store::insert_fts_row(conn, *mid, filename, folder_path, cam, tags, caption)?;
         }
 
         Ok(RelocateFolderResultDto {
@@ -2380,7 +2397,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 6);
     }
 
     #[test]
@@ -2417,7 +2434,7 @@ mod tests {
         schema::run_migrations(&conn).unwrap();
 
         let ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 6);
 
         let (person_name, is_unnamed, centroid): (String, i64, Option<Vec<u8>>) = conn
             .query_row("SELECT name, is_unnamed, centroid FROM persons WHERE id = ?1", params![pid], |r| {
@@ -2439,9 +2456,13 @@ mod tests {
         assert!(model_profile.is_none());
 
         let idx_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_faces_ignored'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_faces_ignored_person_media', 'idx_fts_map_rowid', 'idx_media_type_face_status', 'idx_media_taken_at_filename')",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(idx_count, 1);
+        assert_eq!(idx_count, 4);
     }
 
     #[test]
@@ -2467,10 +2488,14 @@ mod tests {
         )
         .unwrap();
         let mid = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
-             VALUES (?1, 'sunset.jpg', ?2, '', '', '')",
-            params![mid.to_string(), dir.to_string_lossy().to_string()],
+        crate::db::fts_store::insert_fts_row(
+            &conn,
+            mid,
+            "sunset.jpg",
+            &dir.to_string_lossy(),
+            "",
+            "",
+            "",
         )
         .unwrap();
         save_edit_recipe(&conn, mid, r#"{"x":0.1,"y":0.1,"w":0.8,"h":0.8,"rotate90":0}"#).unwrap();
@@ -3123,6 +3148,669 @@ mod tests {
             .unwrap();
         assert_eq!(fb_after, (Some(new_pid_b), 1));
     }
+
+    #[test]
+    fn get_face_scan_scope_counts_all_and_nested_folder() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Lib', 'Lib', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Parent', 'C:\\\\Lib\\\\Parent')",
+            params![rid],
+        )
+        .unwrap();
+        let parent_fid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, ?2, 'Child', 'C:\\\\Lib\\\\Parent\\\\Child')",
+            params![rid, parent_fid],
+        )
+        .unwrap();
+        let child_fid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'Other', 'C:\\\\Lib\\\\Other')",
+            params![rid],
+        )
+        .unwrap();
+        let other_fid = conn.last_insert_rowid();
+
+        let insert_media = |fid: i64, name: &str, mtype: &str, status: i64| {
+            let path = format!("C:\\\\Lib\\\\{}\\\\{}", fid, name);
+            conn.execute(
+                "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, updated_at, face_scan_status)
+                 VALUES (?1, ?2, ?3, '.jpg', ?4, 100, 100, '2026-01-01', ?5)",
+                params![fid, path, name, mtype, status],
+            )
+            .unwrap();
+        };
+
+        // Parent: status 0 (pending), 1 (found), video status 0 (ignored)
+        insert_media(parent_fid, "p0.jpg", "image", 0);
+        insert_media(parent_fid, "p1.jpg", "image", 1);
+        insert_media(parent_fid, "pv.mp4", "video", 0);
+        // Child: status 2 (no faces), 3 (error)
+        insert_media(child_fid, "c2.jpg", "image", 2);
+        insert_media(child_fid, "c3.jpg", "image", 3);
+        // Other: status 0 (pending), 1 (found)
+        insert_media(other_fid, "o0.jpg", "image", 0);
+        insert_media(other_fid, "o1.jpg", "image", 1);
+
+        // 'all' scope counts all 6 images (4 already scanned: statuses 1,2,3,1)
+        assert_eq!(get_face_scan_scope_counts(&conn, "all", None).unwrap(), (4, 6));
+        // 'folder' scope for parent includes child subfolder (3 already scanned: statuses 1,2,3 out of 4 images)
+        assert_eq!(
+            get_face_scan_scope_counts(&conn, "folder", Some(parent_fid)).unwrap(),
+            (3, 4)
+        );
+        // 'folder' scope for child only (2 already scanned out of 2 images)
+        assert_eq!(
+            get_face_scan_scope_counts(&conn, "folder", Some(child_fid)).unwrap(),
+            (2, 2)
+        );
+        // 'folder' scope for other only (1 already scanned out of 2 images)
+        assert_eq!(
+            get_face_scan_scope_counts(&conn, "folder", Some(other_fid)).unwrap(),
+            (1, 2)
+        );
+    }
+
+    #[test]
+    fn batch_set_media_favorite_updates_chunks_and_preserves_others() {
+        let conn = setup_mem_db();
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\FavTest', 'FavTest', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'FavTest', 'C:\\\\FavTest')",
+            params![rid],
+        )
+        .unwrap();
+        let rfid = conn.last_insert_rowid();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            conn.execute(
+                "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, is_favorite, updated_at)
+                 VALUES (?1, ?2, ?3, '.jpg', 'image', 100, 100, 0, '2026-01-01')",
+                params![rfid, format!("C:\\FavTest\\{}.jpg", i), format!("{}.jpg", i)],
+            )
+            .unwrap();
+            ids.push(conn.last_insert_rowid());
+        }
+
+        // Empty slice is a safe no-op
+        assert_eq!(batch_set_media_favorite(&conn, &[], true).unwrap(), 0);
+
+        // Favorite first 3 items (including duplicate ID safely handled by IN)
+        let n = batch_set_media_favorite(&conn, &[ids[0], ids[1], ids[2], ids[0]], true).unwrap();
+        assert_eq!(n, 3);
+        let fav_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media_items WHERE is_favorite = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fav_cnt, 3);
+
+        // Unfavorite subset
+        let n2 = batch_set_media_favorite(&conn, &[ids[1], ids[2]], false).unwrap();
+        assert_eq!(n2, 2);
+        let fav_remaining: i64 = conn
+            .query_row("SELECT id FROM media_items WHERE is_favorite = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fav_remaining, ids[0]);
+    }
+
+    #[test]
+    fn albums_crud_cascades_and_person_favorite() {
+        let conn = setup_mem_db();
+
+        // Verify idx_media_taken_mmdd expression index exists
+        let has_mmdd_idx: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_media_taken_mmdd')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_mmdd_idx, 1);
+
+        // Verify Migration v4 composite & partial indexes exist (and do not include embedding BLOB)
+        for idx_name in [
+            "idx_faces_person_ignored_conf",
+            "idx_faces_person_ignored_media",
+            "idx_faces_unassigned_auto",
+        ] {
+            let sql_opt: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            let sql = sql_opt.unwrap_or_else(|| panic!("missing index {}", idx_name));
+            assert!(!sql.to_lowercase().contains("embedding"), "index {} must not contain embedding BLOB", idx_name);
+        }
+
+        conn.execute(
+            "INSERT INTO library_roots (path, label, created_at) VALUES ('C:\\\\Lib', 'Lib', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO folders (root_id, parent_id, name, full_path) VALUES (?1, NULL, 'F', 'C:\\\\Lib\\\\F')",
+            params![rid],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+             VALUES (?1, 'C:\\\\Lib\\\\F\\\\a.jpg', 'a.jpg', '.jpg', 'image', 100, 111, '2025-12-31T10:00:00', '2026-01-01')",
+            params![fid],
+        )
+        .unwrap();
+        let m1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_items (folder_id, full_path, filename, ext, media_type, size, mtime, taken_at, updated_at)
+             VALUES (?1, 'C:\\\\Lib\\\\F\\\\b.jpg', 'b.jpg', '.jpg', 'image', 200, 222, '2025-12-30T10:00:00', '2026-01-01')",
+            params![fid],
+        )
+        .unwrap();
+        let m2 = conn.last_insert_rowid();
+
+        // Name validation
+        assert!(create_album(&conn, "   ", None).unwrap_err().starts_with("ERR_ALBUM_NAME_EMPTY"));
+        let long_name = "a".repeat(121);
+        assert!(create_album(&conn, &long_name, None).unwrap_err().starts_with("ERR_ALBUM_NAME_TOO_LONG"));
+
+        // Create album with initial media (duplicate ignored)
+        let alb = create_album(&conn, "  Kyoto 2026  ", Some(vec![m1, m1])).unwrap();
+        assert_eq!(alb.name, "Kyoto 2026");
+        assert_eq!(alb.item_count, 1);
+        assert!(alb.cover_media_id.is_none());
+        assert!(alb.cover_thumb_url.as_deref().unwrap().contains(&format!("/thumb/{}", m1)));
+
+        // Add duplicate m1 and new m2 -> only 1 actually inserted
+        assert_eq!(add_media_to_album(&conn, alb.id, &[m1, m2]).unwrap(), 1);
+        assert_eq!(list_media_albums(&conn, m2).unwrap(), vec![alb.id]);
+
+        // Set explicit cover: reject non-member, accept member
+        assert!(set_album_cover(&conn, alb.id, Some(99999)).unwrap_err().starts_with("ERR_ALBUM_COVER_NOT_MEMBER"));
+        let alb_cov = set_album_cover(&conn, alb.id, Some(m2)).unwrap();
+        assert_eq!(alb_cov.cover_media_id, Some(m2));
+        assert!(alb_cov.cover_thumb_url.as_deref().unwrap().contains(&format!("/thumb/{}", m2)));
+
+        // Ordered media lookup skips missing IDs
+        let ordered = get_media_items_by_ids_ordered(&conn, &[m2, 99999, m1]).unwrap();
+        assert_eq!(ordered.iter().map(|m| m.id).collect::<Vec<_>>(), vec![m2, m1]);
+
+        // Remove cover media clears cover_media_id to NULL while keeping m1
+        assert_eq!(remove_media_from_album(&conn, alb.id, &[m2]).unwrap(), 1);
+        let alb_after_rm = get_album_by_id(&conn, alb.id).unwrap().unwrap();
+        assert_eq!(alb_after_rm.cover_media_id, None);
+        assert_eq!(alb_after_rm.item_count, 1);
+
+        // Deleting media item cascades album_items & clears cover_media_id
+        set_album_cover(&conn, alb.id, Some(m1)).unwrap();
+        conn.execute("DELETE FROM media_items WHERE id = ?1", params![m1]).unwrap();
+        let alb_after_del_media = get_album_by_id(&conn, alb.id).unwrap().unwrap();
+        assert_eq!(alb_after_del_media.cover_media_id, None);
+        assert_eq!(alb_after_del_media.item_count, 0);
+
+        // Rename & delete album never removes media_items
+        let renamed = rename_album(&conn, alb.id, "Renamed").unwrap();
+        assert_eq!(renamed.name, "Renamed");
+        assert_eq!(list_albums(&conn).unwrap().len(), 1);
+        delete_album(&conn, alb.id).unwrap();
+        assert!(list_albums(&conn).unwrap().is_empty());
+        let m2_exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media_items WHERE id = ?1", params![m2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m2_exists, 1);
+
+        // Person favorite flag
+        conn.execute(
+            "INSERT INTO persons (name, is_unnamed, is_hidden, created_at) VALUES ('Alice', 0, 0, '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let pid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, confidence, is_ignored) VALUES (?1, ?2, '{}', 0.9, 0)",
+            params![m2, pid],
+        )
+        .unwrap();
+        assert!(!get_person_by_id(&conn, pid).unwrap().unwrap().is_favorite);
+        set_person_favorite(&conn, pid, true).unwrap();
+        assert!(get_person_by_id(&conn, pid).unwrap().unwrap().is_favorite);
+        assert!(list_persons(&conn, false).unwrap()[0].is_favorite);
+    }
+}
+
+pub fn set_person_favorite(
+    conn: &Connection,
+    person_id: i64,
+    is_favorite: bool,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE persons SET is_favorite = ?2 WHERE id = ?1",
+        params![person_id, if is_favorite { 1 } else { 0 }],
+    )
+    .map_err(|e| format!("Failed to update person favorite flag: {}", e))?;
+    Ok(())
+}
+
+fn validate_album_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("ERR_ALBUM_NAME_EMPTY: 相簿名稱不可為空".to_string());
+    }
+    if trimmed.chars().count() > 120 {
+        return Err("ERR_ALBUM_NAME_TOO_LONG: 相簿名稱不可超過 120 個字元".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn map_album_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumDto> {
+    let id: i64 = row.get(0)?;
+    let name: String = row.get(1)?;
+    let cover_media_id: Option<i64> = row.get(2)?;
+    let effective_cover_id: Option<i64> = row.get(3)?;
+    let effective_cover_mtime: Option<i64> = row.get(4)?;
+    let item_count: i64 = row.get(5)?;
+    let created_at: String = row.get(6)?;
+    let updated_at: String = row.get(7)?;
+    let cover_thumb_url = effective_cover_id.map(|mid| {
+        let v = effective_cover_mtime.unwrap_or(0);
+        format!("bicasa://thumb/{}?size=384&v={}", mid, v)
+    });
+    Ok(AlbumDto {
+        id,
+        name,
+        cover_media_id,
+        cover_thumb_url,
+        item_count,
+        created_at,
+        updated_at,
+    })
+}
+
+const ALBUM_SELECT_SQL: &str = "
+    SELECT a.id, a.name, a.cover_media_id,
+           COALESCE(
+               (SELECT m_exp.id FROM album_items ai_exp JOIN media_items m_exp ON m_exp.id = ai_exp.media_id
+                WHERE ai_exp.album_id = a.id AND ai_exp.media_id = a.cover_media_id LIMIT 1),
+               (SELECT m_first.id FROM album_items ai_first JOIN media_items m_first ON m_first.id = ai_first.media_id
+                WHERE ai_first.album_id = a.id ORDER BY ai_first.sort_order ASC, ai_first.added_at ASC, ai_first.media_id ASC LIMIT 1)
+           ) AS effective_cover_id,
+           COALESCE(
+               (SELECT m_exp.mtime FROM album_items ai_exp JOIN media_items m_exp ON m_exp.id = ai_exp.media_id
+                WHERE ai_exp.album_id = a.id AND ai_exp.media_id = a.cover_media_id LIMIT 1),
+               (SELECT m_first.mtime FROM album_items ai_first JOIN media_items m_first ON m_first.id = ai_first.media_id
+                WHERE ai_first.album_id = a.id ORDER BY ai_first.sort_order ASC, ai_first.added_at ASC, ai_first.media_id ASC LIMIT 1)
+           ) AS effective_cover_mtime,
+           (SELECT COUNT(*) FROM album_items ai_cnt WHERE ai_cnt.album_id = a.id) AS item_count,
+           a.created_at,
+           a.updated_at
+    FROM albums a
+";
+
+pub fn list_albums(conn: &Connection) -> Result<Vec<AlbumDto>, String> {
+    let sql = format!("{} ORDER BY a.updated_at DESC, a.id DESC", ALBUM_SELECT_SQL);
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Failed to prepare list_albums: {}", e))?;
+    let iter = stmt
+        .query_map([], map_album_row)
+        .map_err(|e| format!("Failed to query list_albums: {}", e))?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn get_album_by_id(conn: &Connection, album_id: i64) -> Result<Option<AlbumDto>, String> {
+    let sql = format!("{} WHERE a.id = ?1", ALBUM_SELECT_SQL);
+    conn.query_row(&sql, params![album_id], map_album_row)
+        .optional()
+        .map_err(|e| format!("Failed to load album {}: {}", album_id, e))
+}
+
+pub fn create_album(
+    conn: &Connection,
+    name: &str,
+    initial_media_ids: Option<Vec<i64>>,
+) -> Result<AlbumDto, String> {
+    let clean_name = validate_album_name(name)?;
+    let now = now_iso();
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("Failed to begin create_album transaction: {}", e))?;
+    let tx_res = (|| -> Result<i64, String> {
+        conn.execute(
+            "INSERT INTO albums (name, cover_media_id, created_at, updated_at) VALUES (?1, NULL, ?2, ?2)",
+            params![clean_name, now],
+        )
+        .map_err(|e| format!("Failed to insert album: {}", e))?;
+        let album_id = conn.last_insert_rowid();
+        if let Some(media_ids) = initial_media_ids {
+            let mut order = 0i64;
+            for mid in media_ids {
+                let inserted = conn
+                    .execute(
+                        "INSERT OR IGNORE INTO album_items (album_id, media_id, sort_order, added_at)
+                         SELECT ?1, id, ?3, ?4 FROM media_items WHERE id = ?2",
+                        params![album_id, mid, order, now],
+                    )
+                    .map_err(|e| format!("Failed to add initial media to album: {}", e))?;
+                if inserted > 0 {
+                    order += 1;
+                }
+            }
+        }
+        Ok(album_id)
+    })();
+    match tx_res {
+        Ok(album_id) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit create_album: {}", e))?;
+            get_album_by_id(conn, album_id)?
+                .ok_or_else(|| "ERR_ALBUM_NOT_FOUND: 找不到相簿".to_string())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn rename_album(conn: &Connection, album_id: i64, name: &str) -> Result<AlbumDto, String> {
+    let clean_name = validate_album_name(name)?;
+    let now = now_iso();
+    let updated = conn
+        .execute(
+            "UPDATE albums SET name = ?2, updated_at = ?3 WHERE id = ?1",
+            params![album_id, clean_name, now],
+        )
+        .map_err(|e| format!("Failed to rename album {}: {}", album_id, e))?;
+    if updated == 0 {
+        return Err("ERR_ALBUM_NOT_FOUND: 找不到相簿".to_string());
+    }
+    get_album_by_id(conn, album_id)?
+        .ok_or_else(|| "ERR_ALBUM_NOT_FOUND: 找不到相簿".to_string())
+}
+
+pub fn delete_album(conn: &Connection, album_id: i64) -> Result<(), String> {
+    let deleted = conn
+        .execute("DELETE FROM albums WHERE id = ?1", params![album_id])
+        .map_err(|e| format!("Failed to delete album {}: {}", album_id, e))?;
+    if deleted == 0 {
+        return Err("ERR_ALBUM_NOT_FOUND: 找不到相簿".to_string());
+    }
+    Ok(())
+}
+
+pub fn set_album_cover(
+    conn: &Connection,
+    album_id: i64,
+    media_id: Option<i64>,
+) -> Result<AlbumDto, String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM albums WHERE id = ?1)",
+            params![album_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Err("ERR_ALBUM_NOT_FOUND: 找不到相簿".to_string());
+    }
+    if let Some(mid) = media_id {
+        let in_album: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM album_items WHERE album_id = ?1 AND media_id = ?2)",
+                params![album_id, mid],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !in_album {
+            return Err("ERR_ALBUM_COVER_NOT_MEMBER: 指定的封面照片不在此相簿內".to_string());
+        }
+    }
+    let now = now_iso();
+    conn.execute(
+        "UPDATE albums SET cover_media_id = ?2, updated_at = ?3 WHERE id = ?1",
+        params![album_id, media_id, now],
+    )
+    .map_err(|e| format!("Failed to set album cover: {}", e))?;
+    get_album_by_id(conn, album_id)?
+        .ok_or_else(|| "ERR_ALBUM_NOT_FOUND: 找不到相簿".to_string())
+}
+
+pub fn add_media_to_album(
+    conn: &Connection,
+    album_id: i64,
+    media_ids: &[i64],
+) -> Result<usize, String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM albums WHERE id = ?1)",
+            params![album_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Err("ERR_ALBUM_NOT_FOUND: 找不到相簿".to_string());
+    }
+    if media_ids.is_empty() {
+        return Ok(0);
+    }
+    let now = now_iso();
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("Failed to begin add_media_to_album transaction: {}", e))?;
+    let tx_res = (|| -> Result<usize, String> {
+        let mut next_order: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM album_items WHERE album_id = ?1",
+                params![album_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut added = 0usize;
+        for &mid in media_ids {
+            let n = conn
+                .execute(
+                    "INSERT OR IGNORE INTO album_items (album_id, media_id, sort_order, added_at)
+                     SELECT ?1, id, ?3, ?4 FROM media_items WHERE id = ?2",
+                    params![album_id, mid, next_order, now],
+                )
+                .map_err(|e| format!("Failed to add media {} to album {}: {}", mid, album_id, e))?;
+            if n > 0 {
+                added += n;
+                next_order += 1;
+            }
+        }
+        if added > 0 {
+            conn.execute(
+                "UPDATE albums SET updated_at = ?2 WHERE id = ?1",
+                params![album_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(added)
+    })();
+    match tx_res {
+        Ok(added) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit add_media_to_album: {}", e))?;
+            Ok(added)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn remove_media_from_album(
+    conn: &Connection,
+    album_id: i64,
+    media_ids: &[i64],
+) -> Result<usize, String> {
+    if media_ids.is_empty() {
+        return Ok(0);
+    }
+    let now = now_iso();
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("Failed to begin remove_media_from_album transaction: {}", e))?;
+    let tx_res = (|| -> Result<usize, String> {
+        let mut removed = 0usize;
+        for &mid in media_ids {
+            let n = conn
+                .execute(
+                    "DELETE FROM album_items WHERE album_id = ?1 AND media_id = ?2",
+                    params![album_id, mid],
+                )
+                .map_err(|e| e.to_string())?;
+            removed += n;
+        }
+        if removed > 0 {
+            let current_cover: Option<i64> = conn
+                .query_row(
+                    "SELECT cover_media_id FROM albums WHERE id = ?1",
+                    params![album_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .flatten();
+            if let Some(cov) = current_cover {
+                if media_ids.contains(&cov) {
+                    conn.execute(
+                        "UPDATE albums SET cover_media_id = NULL, updated_at = ?2 WHERE id = ?1",
+                        params![album_id, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    conn.execute(
+                        "UPDATE albums SET updated_at = ?2 WHERE id = ?1",
+                        params![album_id, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            } else {
+                conn.execute(
+                    "UPDATE albums SET updated_at = ?2 WHERE id = ?1",
+                    params![album_id, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(removed)
+    })();
+    match tx_res {
+        Ok(removed) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit remove_media_from_album: {}", e))?;
+            Ok(removed)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn list_album_media(
+    conn: &Connection,
+    album_id: i64,
+    sort: Option<&str>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<MediaItemDto>, String> {
+    let order = match sort {
+        Some("manual") | Some("added-asc") => "ai.sort_order ASC, ai.added_at ASC, m.id ASC",
+        Some("added-desc") => "ai.added_at DESC, m.id DESC",
+        Some(other) => order_clause(other),
+        None => order_clause("date-desc"),
+    };
+    let lim = limit.unwrap_or(5000).clamp(1, 20000);
+    let off = offset.unwrap_or(0).max(0);
+    let sql = format!(
+        "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
+                m.decoder_plugin_id, m.size, m.mtime, m.width, m.height,
+                m.duration_ms, m.taken_at, m.exif_json, m.is_favorite,
+                r.steps_json, m.face_scan_status
+         FROM album_items ai
+         JOIN media_items m ON m.id = ai.media_id
+         LEFT JOIN edit_recipes r ON r.media_id = m.id
+         WHERE ai.album_id = ?1
+         ORDER BY {}
+         LIMIT ?2 OFFSET ?3",
+        order
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Failed to prepare list_album_media: {}", e))?;
+    let iter = stmt
+        .query_map(params![album_id, lim, off], map_media_row)
+        .map_err(|e| format!("Failed to query list_album_media: {}", e))?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn list_media_albums(conn: &Connection, media_id: i64) -> Result<Vec<i64>, String> {
+    let mut stmt = conn
+        .prepare("SELECT album_id FROM album_items WHERE media_id = ?1 ORDER BY album_id ASC")
+        .map_err(|e| format!("Failed to prepare list_media_albums: {}", e))?;
+    let iter = stmt
+        .query_map(params![media_id], |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("Failed to query list_media_albums: {}", e))?;
+    iter.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub fn get_media_items_by_ids_ordered(
+    conn: &Connection,
+    media_ids: &[i64],
+) -> Result<Vec<MediaItemDto>, String> {
+    if media_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: std::collections::HashMap<i64, MediaItemDto> =
+        std::collections::HashMap::with_capacity(media_ids.len());
+    for chunk in media_ids.chunks(500) {
+        let placeholders = std::iter::repeat("?")
+            .take(chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT m.id, m.folder_id, m.full_path, m.filename, m.ext, m.media_type,
+                    m.decoder_plugin_id, m.size, m.mtime, m.width, m.height,
+                    m.duration_ms, m.taken_at, m.exif_json, m.is_favorite,
+                    r.steps_json, m.face_scan_status
+             FROM media_items m
+             LEFT JOIN edit_recipes r ON r.media_id = m.id
+             WHERE m.id IN ({})",
+            placeholders
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Failed to prepare get_media_items_by_ids_ordered: {}", e))?;
+        let params_iter = chunk.iter().map(|&id| rusqlite::types::Value::Integer(id));
+        let iter = stmt
+            .query_map(rusqlite::params_from_iter(params_iter), map_media_row)
+            .map_err(|e| format!("Failed to query get_media_items_by_ids_ordered: {}", e))?;
+        for row in iter {
+            let item = row.map_err(|e| e.to_string())?;
+            by_id.insert(item.id, item);
+        }
+    }
+    let mut ordered: Vec<MediaItemDto> = Vec::with_capacity(media_ids.len());
+    for &id in media_ids {
+        if let Some(item) = by_id.remove(&id) {
+            ordered.push(item);
+        }
+    }
+    Ok(ordered)
 }
 
 pub fn get_folder_ancestors(

@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { t } from '@/i18n'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
 interface ShortcutHandlers {
@@ -36,6 +37,63 @@ export function useGlobalShortcuts({
 
       const s = useBicasaStore.getState()
 
+      // Alt+Left navigates back through contextual return stack
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
+        if (s.searchOpen || s.settingsOpen || s.batchExportOpen || s.pendingRenameMerge) return
+        e.preventDefault()
+        if (s.isCropMode) {
+          s.exitCropMode()
+          return
+        }
+        if (s.lightboxMediaId) {
+          s.closeLightbox()
+          return
+        }
+        if (
+          s.viewReturnStack.length > 0 ||
+          s.activeView === 'person-detail' ||
+          s.activeView === 'people-filter'
+        ) {
+          s.navigateBackFromReturnStack()
+        }
+        return
+      }
+
+      // Ctrl+A selects all currently loaded visible items in any grid view
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (
+          s.searchOpen ||
+          s.settingsOpen ||
+          s.batchExportOpen ||
+          s.pendingRenameMerge ||
+          s.addToAlbumDialogMediaIds ||
+          s.lightboxMediaId ||
+          s.isCropMode ||
+          s.activeView === 'people' ||
+          s.activeView === 'memories' ||
+          s.activeView === 'albums'
+        ) {
+          return
+        }
+        if (visibleIds.length > 0) {
+          e.preventDefault()
+          s.setSelectedMediaIds([...visibleIds])
+          s.setSelectionAnchorId(visibleIds[0])
+          if (s.backendMode === 'tauri') {
+            const knownTotal =
+              s.activeView === 'all'
+                ? s.globalTotalMedia
+                : s.activeView === 'favorites'
+                  ? s.globalFavoriteCount
+                  : 0
+            if (knownTotal > visibleIds.length) {
+              s.pushToast(t('toast.selectAllLoadedHint', { count: visibleIds.length }), 'info')
+            }
+          }
+        }
+        return
+      }
+
       // Escape cascades cleanly
       if (e.key === 'Escape') {
         if (s.pendingRenameMerge) {
@@ -62,8 +120,16 @@ export function useGlobalShortcuts({
           s.closeLightbox()
           return
         }
-        if (s.activeView === 'person-detail' || s.activeView === 'people-filter') {
-          s.navigateBackFromPersonView()
+        if (s.selectedMediaIds.length >= 2) {
+          s.clearMediaSelection()
+          return
+        }
+        if (
+          s.viewReturnStack.length > 0 ||
+          s.activeView === 'person-detail' ||
+          s.activeView === 'people-filter'
+        ) {
+          s.navigateBackFromReturnStack()
           return
         }
         return
@@ -85,6 +151,13 @@ export function useGlobalShortcuts({
         return
       }
       if (key === 'f' && !e.ctrlKey && !e.metaKey) {
+        if (!s.lightboxMediaId && s.selectedMediaIds.length >= 2) {
+          e.preventDefault()
+          const idSet = new Set(s.selectedMediaIds)
+          const anyUnfav = s.mediaItems.some((m) => idSet.has(m.id) && !m.isFavorite)
+          void s.batchSetFavorite(s.selectedMediaIds, anyUnfav)
+          return
+        }
         const targetId = s.lightboxMediaId ?? s.selectedMediaId
         if (targetId) {
           e.preventDefault()
@@ -156,7 +229,35 @@ export function useGlobalShortcuts({
       }
     }
 
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button !== 3) return
+      const s = useBicasaStore.getState()
+      if (s.searchOpen || s.settingsOpen || s.batchExportOpen || s.pendingRenameMerge) return
+      if (s.isCropMode) {
+        e.preventDefault()
+        s.exitCropMode()
+        return
+      }
+      if (s.lightboxMediaId) {
+        e.preventDefault()
+        s.closeLightbox()
+        return
+      }
+      if (
+        s.viewReturnStack.length > 0 ||
+        s.activeView === 'person-detail' ||
+        s.activeView === 'people-filter'
+      ) {
+        e.preventDefault()
+        s.navigateBackFromReturnStack()
+      }
+    }
+
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('mouseup', onMouseUp)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('mouseup', onMouseUp)
+    }
   }, [visibleIds, gridColumns, onZoomReset, onZoom100])
 }

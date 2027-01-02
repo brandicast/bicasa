@@ -8,7 +8,7 @@ use tauri::{UriSchemeContext, UriSchemeResponder};
 use crate::db::queries;
 use crate::media::thumbs;
 use crate::plugins::{self, external};
-use crate::state::AppState;
+use crate::state::{AppState, CachedMediaProtocolEntry, CachedPluginRuntime, IO_PRIO_FOREGROUND};
 
 const MAX_RANGE_CHUNK: u64 = 2 * 1024 * 1024; // 2 MB chunk for instant video seek
 const MAX_FULL_RESPONSE_BYTES: u64 = 32 * 1024 * 1024; // Cap non-Range full responses at 32 MB
@@ -142,6 +142,22 @@ async fn serve_file_with_range(
     is_head: bool,
     cors_origin: Option<&'static str>,
 ) -> Response<Vec<u8>> {
+    serve_file_with_range_budgeted(fp, content_type, range_header, is_head, cors_origin, None).await
+}
+
+async fn serve_file_with_range_budgeted(
+    fp: String,
+    content_type: &'static str,
+    range_header: Option<String>,
+    is_head: bool,
+    cors_origin: Option<&'static str>,
+    state: Option<Arc<AppState>>,
+) -> Response<Vec<u8>> {
+    let _permit = if let Some(ref st) = state {
+        Some(st.io_budget.acquire_async(&fp, IO_PRIO_FOREGROUND).await)
+    } else {
+        None
+    };
     tokio::task::spawn_blocking(move || -> Response<Vec<u8>> {
         let Ok(mut file) = File::open(&fp) else {
             return error_response(StatusCode::NOT_FOUND, "File not found", cors_origin);
@@ -361,54 +377,105 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
         let is_raw = parse_query_param(query.as_deref(), "raw").as_deref() == Some("1");
         let force_transcode = parse_query_param(query.as_deref(), "transcode").as_deref() == Some("1");
 
-        let (row, recipe_json, decoder_enabled, ffmpeg_exe, raw_custom_exe, heic_custom_exe) = {
-            let Ok(conn) = state.open_read_conn() else {
-                responder.respond(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "DB error",
-                    cors_origin,
-                ));
-                return;
-            };
-            let row = match queries::get_media_protocol_row(&conn, media_id) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    responder.respond(error_response(
-                        StatusCode::NOT_FOUND,
-                        "Media not found",
-                        cors_origin,
-                    ));
-                    return;
-                }
-                Err(e) => {
+        let cached_plugins = state
+            .cached_plugin_runtime
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let cached_entry = state.get_cached_protocol_entry(media_id);
+
+        let (plugin_rt, entry) = match (cached_plugins, cached_entry) {
+            (Some(p), Some(e)) => (p, e),
+            (maybe_p, maybe_e) => {
+                let Ok(conn) = state.open_read_conn() else {
                     responder.respond(error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &e,
+                        "DB error",
                         cors_origin,
                     ));
                     return;
-                }
-            };
-            let recipe = if is_raw || row.media_type == "video" {
-                None
-            } else {
-                queries::get_edit_recipe_json(&conn, media_id).ok().flatten()
-            };
-            let dec_enabled = match row.decoder_plugin_id.as_deref() {
-                Some(pid) => plugins::is_plugin_enabled(&conn, pid),
-                None => true,
-            };
-            let ff_custom = plugins::get_plugin_executable_path(&conn, "decoder-ffmpeg");
-            let ff_enabled = plugins::is_plugin_enabled(&conn, "decoder-ffmpeg");
-            let ff_exe = if ff_enabled {
-                external::resolve_ffmpeg(ff_custom.as_deref())
-            } else {
-                None
-            };
-            let raw_custom = plugins::get_plugin_executable_path(&conn, "decoder-raw");
-            let heic_custom = plugins::get_plugin_executable_path(&conn, "decoder-heic");
-            (row, recipe, dec_enabled, ff_exe, raw_custom, heic_custom)
+                };
+                let entry = match maybe_e {
+                    Some(e) => e,
+                    None => {
+                        let row = match queries::get_media_protocol_row(&conn, media_id) {
+                            Ok(Some(r)) => r,
+                            Ok(None) => {
+                                responder.respond(error_response(
+                                    StatusCode::NOT_FOUND,
+                                    "Media not found",
+                                    cors_origin,
+                                ));
+                                return;
+                            }
+                            Err(e) => {
+                                responder.respond(error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &e,
+                                    cors_origin,
+                                ));
+                                return;
+                            }
+                        };
+                        let recipe_json = if row.media_type == "video" {
+                            None
+                        } else {
+                            queries::get_edit_recipe_json(&conn, media_id).ok().flatten()
+                        };
+                        let e = CachedMediaProtocolEntry { row, recipe_json };
+                        state.put_cached_protocol_entry(media_id, e.clone());
+                        e
+                    }
+                };
+                let plugin_rt = match maybe_p {
+                    Some(p) => p,
+                    None => {
+                        let mut decoders_enabled = std::collections::HashMap::new();
+                        for pid in ["decoder-heic", "decoder-raw", "decoder-ffmpeg"] {
+                            decoders_enabled
+                                .insert(pid.to_string(), plugins::is_plugin_enabled(&conn, pid));
+                        }
+                        let ff_enabled = decoders_enabled
+                            .get("decoder-ffmpeg")
+                            .copied()
+                            .unwrap_or(true);
+                        let ff_custom = plugins::get_plugin_executable_path(&conn, "decoder-ffmpeg");
+                        let ffmpeg_exe = if ff_enabled {
+                            external::resolve_ffmpeg(ff_custom.as_deref())
+                        } else {
+                            None
+                        };
+                        let raw_custom_exe = plugins::get_plugin_executable_path(&conn, "decoder-raw");
+                        let heic_custom_exe = plugins::get_plugin_executable_path(&conn, "decoder-heic");
+                        let p = CachedPluginRuntime {
+                            decoders_enabled,
+                            ffmpeg_exe,
+                            raw_custom_exe,
+                            heic_custom_exe,
+                        };
+                        if let Ok(mut guard) = state.cached_plugin_runtime.write() {
+                            *guard = Some(p.clone());
+                        }
+                        p
+                    }
+                };
+                (plugin_rt, entry)
+            }
         };
+
+        let row = entry.row;
+        let recipe_json = if is_raw || row.media_type == "video" {
+            None
+        } else {
+            entry.recipe_json
+        };
+        let decoder_enabled = match row.decoder_plugin_id.as_deref() {
+            Some(pid) => plugin_rt.decoders_enabled.get(pid).copied().unwrap_or(true),
+            None => true,
+        };
+        let ffmpeg_exe = plugin_rt.ffmpeg_exe;
+        let raw_custom_exe = plugin_rt.raw_custom_exe;
+        let heic_custom_exe = plugin_rt.heic_custom_exe;
 
         if kind == "thumb" {
             let size = parse_query_param(query.as_deref(), "size")
@@ -565,12 +632,13 @@ pub fn handle_bicasa_request<R: tauri::Runtime>(
                 return;
             }
 
-            let resp = serve_file_with_range(
+            let resp = serve_file_with_range_budgeted(
                 row.full_path,
                 mime_for_ext(ext_lower),
                 range_header,
                 is_head,
                 cors_origin,
+                Some(state),
             )
             .await;
             responder.respond(resp);

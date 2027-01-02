@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -55,17 +57,30 @@ pub fn set_cluster_strictness(conn: &Connection, strictness: &str) -> Result<Str
     Ok(norm)
 }
 
-/// Computes cosine similarity (dot product) between two L2-normalized embedding vectors using f64.
+/// Computes cosine similarity (dot product) between two L2-normalized embedding vectors
+/// using safe 4-way unrolled `f32` accumulation (zero `unsafe`).
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
         return -1.0;
     }
-    let mut dot = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += (x as f64) * (y as f64);
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut ca = a.chunks_exact(4);
+    let mut cb = b.chunks_exact(4);
+    for (xa, xb) in ca.by_ref().zip(cb.by_ref()) {
+        s0 += xa[0] * xb[0];
+        s1 += xa[1] * xb[1];
+        s2 += xa[2] * xb[2];
+        s3 += xa[3] * xb[3];
+    }
+    let mut dot = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in ca.remainder().iter().zip(cb.remainder().iter()) {
+        dot += x * y;
     }
     if dot.is_finite() {
-        dot as f32
+        dot
     } else {
         -1.0
     }
@@ -131,6 +146,18 @@ impl RunningCluster {
             person_id,
             sum,
             count: 1,
+            centroid,
+        }
+    }
+
+    fn from_weighted_centroid(person_id: i64, centroid: Vec<f32>, count: usize) -> Self {
+        let w = count.max(1);
+        let wf = w as f64;
+        let sum = centroid.iter().map(|&v| (v as f64) * wf).collect();
+        Self {
+            person_id,
+            sum,
+            count: w,
             centroid,
         }
     }
@@ -372,102 +399,112 @@ fn read_cluster_counts(conn: &Connection) -> Result<(usize, usize, usize), Strin
     ))
 }
 
-/// Clusters only unassigned non-ignored, non-manual faces (`person_id IS NULL AND is_ignored = 0 AND is_manual = 0`).
-/// Used to seamlessly absorb Phase 3A scanned data without rescanning photos or reabsorbing manually removed faces.
-pub fn cluster_unassigned_faces(
+pub fn current_cluster_stats(
     conn: &Connection,
     strictness: &str,
 ) -> Result<ClusterStatsDto, String> {
-    let started = Instant::now();
     let norm = normalize_strictness(strictness);
     let threshold = threshold_for_strictness(norm);
+    let (total_faces, assigned_faces, person_count) = read_cluster_counts(conn)?;
+    Ok(ClusterStatsDto {
+        total_faces,
+        assigned_faces,
+        person_count,
+        strictness: norm.to_string(),
+        threshold,
+        elapsed_ms: 0,
+    })
+}
 
-    let pending_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM faces WHERE person_id IS NULL AND is_ignored = 0 AND is_manual = 0 AND embedding IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("統計未分群人臉失敗：{}", e))?;
+pub const CLUSTER_BATCH_SIZE: usize = 48;
 
-    if pending_count == 0 {
-        let (total_faces, assigned_faces, person_count) = read_cluster_counts(conn)?;
-        return Ok(ClusterStatsDto {
-            total_faces,
-            assigned_faces,
-            person_count,
-            strictness: norm.to_string(),
-            threshold,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
+fn init_running_clusters_lightweight(
+    conn: &Connection,
+) -> Result<(Vec<RunningCluster>, HashSet<i64>), String> {
+    let mut face_counts: HashMap<i64, usize> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT person_id, COUNT(*)
+                 FROM faces
+                 WHERE person_id IS NOT NULL AND is_ignored = 0
+                 GROUP BY person_id",
+            )
+            .map_err(|e| format!("統計人物臉數失敗：{}", e))?;
+        let iter = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in iter.flatten() {
+            if row.1 > 0 {
+                face_counts.insert(row.0, row.1 as usize);
+            }
+        }
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT id, centroid, cover_face_id FROM persons ORDER BY id ASC")
+        .map_err(|e| format!("載入人物質心清單失敗：{}", e))?;
+    let rows: Vec<(i64, Option<Vec<u8>>, Option<i64>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    let mut clusters: Vec<RunningCluster> = Vec::with_capacity(rows.len());
+    let mut has_cover: HashSet<i64> = HashSet::with_capacity(rows.len());
+    for (pid, stored_centroid, cover_face_id) in rows {
+        if cover_face_id.is_some() {
+            has_cover.insert(pid);
+        }
+        if let Some(blob) = stored_centroid {
+            if let Ok(cvec) = embedding_from_le_bytes(&blob) {
+                let count = face_counts.get(&pid).copied().unwrap_or(1);
+                clusters.push(RunningCluster::from_weighted_centroid(pid, cvec, count));
+            }
+        }
+    }
+    Ok((clusters, has_cover))
+}
+
+/// Processes a single batch (up to `batch_size`) of unassigned automatic faces inside a short
+/// `BEGIN IMMEDIATE ... COMMIT` transaction. Never loads historical `faces.embedding` BLOBs and
+/// updates only affected persons' centroids & `COALESCE(cover_face_id, first_face_id)`.
+fn cluster_unassigned_batch_tx(
+    conn: &Connection,
+    threshold: f32,
+    batch_size: usize,
+    clusters: &mut Vec<RunningCluster>,
+    has_cover: &mut HashSet<i64>,
+) -> Result<usize, String> {
+    let lim = batch_size.clamp(1, 2000) as i64;
+    let unassigned: Vec<(i64, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, embedding FROM faces
+                 WHERE person_id IS NULL AND is_ignored = 0 AND is_manual = 0 AND embedding IS NOT NULL
+                 ORDER BY id ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(params![lim], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .map_err(|e| e.to_string())?;
+        iter.filter_map(|r| r.ok()).collect()
+    };
+
+    if unassigned.is_empty() {
+        return Ok(0);
     }
 
     conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| format!("開始未分群補跑交易失敗：{}", e))?;
+        .map_err(|e| format!("開始未分群批次交易失敗：{}", e))?;
 
-    let tx_res = (|| -> Result<(), String> {
-        let mut person_rows_stmt = conn
-            .prepare("SELECT id, is_unnamed, centroid FROM persons ORDER BY id ASC")
-            .map_err(|e| e.to_string())?;
-        let person_rows: Vec<(i64, bool, Option<Vec<u8>>)> = person_rows_stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)))
-            .map_err(|e| e.to_string())?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(person_rows_stmt);
+    let tx_res = (|| -> Result<usize, String> {
+        let mut assigned_count = 0usize;
+        // Map cluster index -> first newly assigned face_id (used for COALESCE cover_face_id)
+        let mut touched_first_face: HashMap<usize, i64> = HashMap::new();
 
-        let mut assigned_embs: HashMap<i64, Vec<Vec<f32>>> = HashMap::new();
-        {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT person_id, embedding FROM faces
-                     WHERE person_id IS NOT NULL AND is_ignored = 0 AND embedding IS NOT NULL",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
-                .map_err(|e| e.to_string())?;
-            for row in rows.flatten() {
-                if let Ok(emb) = embedding_from_le_bytes(&row.1) {
-                    assigned_embs.entry(row.0).or_default().push(emb);
-                }
-            }
-        }
-
-        let mut clusters: Vec<RunningCluster> = Vec::with_capacity(person_rows.len());
-        for (pid, _is_unnamed, stored_centroid) in person_rows {
-            if let Some(embs) = assigned_embs.remove(&pid) {
-                if let Some((first, rest)) = embs.split_first() {
-                    let mut c = RunningCluster::from_single(pid, first.clone());
-                    for e in rest {
-                        c.add(e);
-                    }
-                    clusters.push(c);
-                    continue;
-                }
-            }
-            if let Some(blob) = stored_centroid {
-                if let Ok(cvec) = embedding_from_le_bytes(&blob) {
-                    clusters.push(RunningCluster::from_anchor_centroid(pid, cvec));
-                }
-            }
-        }
-
-        let unassigned: Vec<(i64, Vec<u8>)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, embedding FROM faces
-                     WHERE person_id IS NULL AND is_ignored = 0 AND is_manual = 0 AND embedding IS NOT NULL
-                     ORDER BY confidence DESC, id ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let iter = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
-                .map_err(|e| e.to_string())?;
-            iter.filter_map(|r| r.ok()).collect()
-        };
-
-        let mut touched_persons: HashSet<i64> = HashSet::new();
         for (face_id, blob) in unassigned {
             let Ok(emb) = embedding_from_le_bytes(&blob) else {
                 continue;
@@ -494,7 +531,8 @@ pub fn cluster_unassigned_faces(
                 )
                 .map_err(|e| e.to_string())?;
                 clusters[idx].add(&emb);
-                touched_persons.insert(target_pid);
+                touched_first_face.entry(idx).or_insert(face_id);
+                assigned_count += 1;
             } else {
                 let new_pid = insert_unnamed_person(conn, face_id, &blob)?;
                 conn.execute(
@@ -502,30 +540,173 @@ pub fn cluster_unassigned_faces(
                     params![face_id, new_pid],
                 )
                 .map_err(|e| e.to_string())?;
+                has_cover.insert(new_pid);
                 clusters.push(RunningCluster::from_single(new_pid, emb));
-                touched_persons.insert(new_pid);
+                assigned_count += 1;
             }
         }
 
-        for pid in touched_persons {
-            refresh_person_centroid_and_cover(conn, pid)?;
+        for (idx, first_face_id) in touched_first_face {
+            let cluster = &clusters[idx];
+            let blob = embedding_to_le_bytes(&cluster.centroid);
+            if has_cover.contains(&cluster.person_id) {
+                conn.execute(
+                    "UPDATE persons SET centroid = ?2 WHERE id = ?1",
+                    params![cluster.person_id, blob],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE persons SET centroid = ?2, cover_face_id = COALESCE(cover_face_id, ?3) WHERE id = ?1",
+                    params![cluster.person_id, blob, first_face_id],
+                )
+                .map_err(|e| e.to_string())?;
+                has_cover.insert(cluster.person_id);
+            }
         }
 
-        Ok(())
+        Ok(assigned_count)
     })();
 
     match tx_res {
-        Ok(()) => {
+        Ok(assigned) => {
             conn.execute_batch("COMMIT;")
-                .map_err(|e| format!("提交未分群補跑交易失敗：{}", e))?;
+                .map_err(|e| format!("提交未分群批次交易失敗：{}", e))?;
+            Ok(assigned)
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK;");
-            return Err(e);
+            Err(e)
+        }
+    }
+}
+
+/// Clusters only unassigned non-ignored, non-manual faces (`person_id IS NULL AND is_ignored = 0 AND is_manual = 0`)
+/// using lightweight weighted centroids from `persons` and batched short transactions.
+#[cfg(test)]
+pub fn cluster_unassigned_faces(
+    conn: &Connection,
+    strictness: &str,
+) -> Result<ClusterStatsDto, String> {
+    let started = Instant::now();
+    let norm = normalize_strictness(strictness);
+    let threshold = threshold_for_strictness(norm);
+
+    let (mut clusters, mut has_cover) = init_running_clusters_lightweight(conn)?;
+    loop {
+        let assigned = cluster_unassigned_batch_tx(
+            conn,
+            threshold,
+            CLUSTER_BATCH_SIZE,
+            &mut clusters,
+            &mut has_cover,
+        )?;
+        if assigned == 0 {
+            break;
         }
     }
 
     let (total_faces, assigned_faces, person_count) = read_cluster_counts(conn)?;
+    Ok(ClusterStatsDto {
+        total_faces,
+        assigned_faces,
+        person_count,
+        strictness: norm.to_string(),
+        threshold,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Background-friendly batched incremental clustering that releases the SQLite write mutex
+/// between small batches, checks `should_stop()`, and aborts safely if `persons_delete_gen`
+/// changed. Unlike `cluster_unassigned_faces_batched`, NEVER calls `read_cluster_counts`
+/// (avoiding full `faces` table scans during background face scanning).
+pub fn cluster_unassigned_faces_batched_quiet<F>(
+    db: &Mutex<Connection>,
+    strictness: &str,
+    batch_size: usize,
+    persons_delete_gen: &AtomicU64,
+    should_stop: F,
+) -> Result<usize, String>
+where
+    F: Fn() -> bool,
+{
+    let norm = normalize_strictness(strictness);
+    let threshold = threshold_for_strictness(norm);
+    let effective_batch = batch_size.clamp(1, 2000);
+
+    let (start_gen, mut clusters, mut has_cover) = {
+        if should_stop() {
+            return Ok(0);
+        }
+        let conn = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let gen = persons_delete_gen.load(Ordering::Relaxed);
+        let pending: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM faces WHERE person_id IS NULL AND is_ignored = 0 AND is_manual = 0 AND embedding IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("檢查未分群人臉失敗：{}", e))?;
+        if pending == 0 {
+            return Ok(0);
+        }
+        let (c, h) = init_running_clusters_lightweight(&conn)?;
+        (gen, c, h)
+    };
+
+    let mut total_assigned = 0usize;
+    loop {
+        if should_stop() || persons_delete_gen.load(Ordering::Relaxed) != start_gen {
+            break;
+        }
+        let assigned = {
+            let conn = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            if should_stop() || persons_delete_gen.load(Ordering::Relaxed) != start_gen {
+                break;
+            }
+            cluster_unassigned_batch_tx(
+                &conn,
+                threshold,
+                effective_batch,
+                &mut clusters,
+                &mut has_cover,
+            )?
+        };
+        if assigned == 0 {
+            break;
+        }
+        total_assigned += assigned;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(total_assigned)
+}
+
+/// Background-friendly batched incremental clustering that releases the SQLite write mutex
+/// between small batches, checks `should_stop()`, and aborts safely if `persons_delete_gen`
+/// changed (preventing stale deleted `person_id` foreign-key errors).
+pub fn cluster_unassigned_faces_batched<F>(
+    db: &Mutex<Connection>,
+    strictness: &str,
+    batch_size: usize,
+    persons_delete_gen: &AtomicU64,
+    should_stop: F,
+) -> Result<ClusterStatsDto, String>
+where
+    F: Fn() -> bool,
+{
+    let started = Instant::now();
+    let norm = normalize_strictness(strictness);
+    let threshold = threshold_for_strictness(norm);
+    let _ = cluster_unassigned_faces_batched_quiet(
+        db,
+        norm,
+        batch_size,
+        persons_delete_gen,
+        should_stop,
+    )?;
+    let conn = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let (total_faces, assigned_faces, person_count) = read_cluster_counts(&conn)?;
     Ok(ClusterStatsDto {
         total_faces,
         assigned_faces,
@@ -558,8 +739,8 @@ pub fn recluster_faces(conn: &Connection, strictness: &str) -> Result<ClusterSta
             .collect();
         drop(person_rows_stmt);
 
-        let mut manual_embs_by_person: HashMap<i64, Vec<Vec<f32>>> = HashMap::new();
-        let mut all_embs_by_person: HashMap<i64, Vec<Vec<f32>>> = HashMap::new();
+        // Store each embedding once (no duplicate .clone() copy across manual + all maps)
+        let mut embs_by_person: HashMap<i64, Vec<(bool, Vec<f32>)>> = HashMap::new();
         let mut manual_count_by_person: HashMap<i64, usize> = HashMap::new();
         {
             let mut stmt = conn
@@ -584,10 +765,7 @@ pub fn recluster_faces(conn: &Connection, strictness: &str) -> Result<ClusterSta
                 }
                 if let Some(blob) = opt_blob {
                     if let Ok(emb) = embedding_from_le_bytes(&blob) {
-                        if is_manual {
-                            manual_embs_by_person.entry(pid).or_default().push(emb.clone());
-                        }
-                        all_embs_by_person.entry(pid).or_default().push(emb);
+                        embs_by_person.entry(pid).or_default().push((is_manual, emb));
                     }
                 }
             }
@@ -600,11 +778,14 @@ pub fn recluster_faces(conn: &Connection, strictness: &str) -> Result<ClusterSta
         for (pid, is_unnamed, stored_centroid) in person_rows {
             let has_manual = manual_count_by_person.get(&pid).copied().unwrap_or(0) > 0;
             if has_manual {
-                if let Some(embs) = manual_embs_by_person.get(&pid) {
-                    if let Some((first, rest)) = embs.split_first() {
-                        let mut c = RunningCluster::from_single(pid, first.clone());
-                        for e in rest {
-                            c.add(e);
+                if let Some(entries) = embs_by_person.remove(&pid) {
+                    let mut iter = entries
+                        .into_iter()
+                        .filter_map(|(is_manual, emb)| if is_manual { Some(emb) } else { None });
+                    if let Some(first) = iter.next() {
+                        let mut c = RunningCluster::from_single(pid, first);
+                        for e in iter {
+                            c.add(&e);
                         }
                         clusters.push(c);
                         continue;
@@ -617,8 +798,8 @@ pub fn recluster_faces(conn: &Connection, strictness: &str) -> Result<ClusterSta
                 }
             } else if !is_unnamed {
                 // Named anchor without manual faces: compute seed centroid from its current faces (or stored centroid)
-                if let Some(embs) = all_embs_by_person.get(&pid) {
-                    let refs: Vec<&[f32]> = embs.iter().map(|v| v.as_slice()).collect();
+                if let Some(entries) = embs_by_person.remove(&pid) {
+                    let refs: Vec<&[f32]> = entries.iter().map(|(_, v)| v.as_slice()).collect();
                     if let Some(seed) = compute_normalized_centroid(&refs) {
                         clusters.push(RunningCluster::from_anchor_centroid(pid, seed));
                         continue;
@@ -631,6 +812,7 @@ pub fn recluster_faces(conn: &Connection, strictness: &str) -> Result<ClusterSta
                 }
             }
         }
+        drop(embs_by_person);
 
         // Reset ONLY automatic non-ignored faces
         conn.execute(
@@ -1112,5 +1294,103 @@ mod tests {
         assert_eq!(p1, Some(pid));
         assert_eq!(p3, Some(pid));
         assert_ne!(p1, Some(new_pid));
+    }
+
+    #[test]
+    fn weighted_centroid_and_batched_clustering_over_500_faces() {
+        // Weighted centroid preserves inertia of large existing cluster against 1 outlier
+        let base = basis_vec(0);
+        let mut weighted = RunningCluster::from_weighted_centroid(1, base.clone(), 100);
+        weighted.add(&basis_vec(1));
+        assert!(
+            cosine_similarity(&weighted.centroid, &base) > 0.999,
+            "100-face weighted centroid must barely move from 1 new face"
+        );
+
+        // Insert 560 faces spanning > 1 batch (batch_size = 500): 280 of person A, 280 of person B
+        let (conn, mids) = setup_db_with_media(560);
+        let v_a = basis_vec(0);
+        conn.execute(
+            "INSERT INTO persons (name, cover_face_id, is_hidden, created_at, is_unnamed, centroid)
+             VALUES ('SeedA', NULL, 0, '2026-01-01', 0, ?1)",
+            params![embedding_to_le_bytes(&v_a)],
+        )
+        .unwrap();
+        let pid_a = conn.last_insert_rowid();
+        // Pin an explicit cover face on SeedA to verify COALESCE preserves it
+        let cover_a = insert_face(&conn, mids[0], Some(pid_a), &v_a, 0.99, true, false);
+        conn.execute(
+            "UPDATE persons SET cover_face_id = ?2 WHERE id = ?1",
+            params![pid_a, cover_a],
+        )
+        .unwrap();
+
+        for i in 1..280 {
+            let v = vec_at_cos(0, 1 + (i % 4), 0.92);
+            insert_face(&conn, mids[i], None, &v, 0.90, false, false);
+        }
+        for i in 280..560 {
+            let v = vec_at_cos(3, 5 + (i % 4), 0.92);
+            insert_face(&conn, mids[i], None, &v, 0.88, false, false);
+        }
+
+        let stats = cluster_unassigned_faces(&conn, "balanced").unwrap();
+        assert_eq!(stats.total_faces, 560);
+        assert_eq!(stats.assigned_faces, 560);
+        assert_eq!(stats.person_count, 2);
+
+        // Explicit cover_face_id must be preserved on SeedA
+        let kept_cover: Option<i64> = conn
+            .query_row("SELECT cover_face_id FROM persons WHERE id = ?1", params![pid_a], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept_cover, Some(cover_a));
+    }
+
+    #[test]
+    fn cosine_similarity_unrolled_f32_accuracy_and_edges() {
+        assert_eq!(cosine_similarity(&[], &[]), -1.0);
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[1.0]), -1.0);
+        assert!((cosine_similarity(&basis_vec(0), &basis_vec(0)) - 1.0).abs() < 1e-6);
+        assert!(cosine_similarity(&basis_vec(0), &basis_vec(1)).abs() < 1e-6);
+        let neg: Vec<f32> = basis_vec(0).into_iter().map(|v| -v).collect();
+        assert!((cosine_similarity(&basis_vec(0), &neg) + 1.0).abs() < 1e-6);
+
+        // Non-multiple-of-4 length checks remainder loop
+        let a = [0.6f32, 0.8, 0.0, 0.0, 0.0];
+        let b = [0.6f32, 0.8, 0.0, 0.0, 0.0];
+        assert!((cosine_similarity(&a, &b) - 1.0).abs() < 1e-6);
+
+        // 512-dim normalized comparison against f64 dot product
+        let mut v1 = (0..512).map(|i| ((i as f32) * 0.13).sin()).collect::<Vec<_>>();
+        let mut v2 = (0..512).map(|i| ((i as f32) * 0.27).cos()).collect::<Vec<_>>();
+        l2_normalize(&mut v1).unwrap();
+        l2_normalize(&mut v2).unwrap();
+        let ref_dot: f64 = v1.iter().zip(v2.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+        assert!((cosine_similarity(&v1, &v2) - (ref_dot as f32)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn batched_clustering_aborts_safely_when_persons_delete_gen_changes() {
+        let (conn, mids) = setup_db_with_media(10);
+        let v_a = basis_vec(0);
+        for &mid in &mids {
+            insert_face(&conn, mid, None, &v_a, 0.90, false, false);
+        }
+        let db = Mutex::new(conn);
+        let gen = AtomicU64::new(1);
+
+        // Simulate persons_delete_gen changing after 1st check -> breaks without error or FK failure
+        let check_calls = std::cell::Cell::new(0usize);
+        let stats = cluster_unassigned_faces_batched(&db, "balanced", 2, &gen, || {
+            let n = check_calls.get() + 1;
+            check_calls.set(n);
+            if n == 2 {
+                gen.fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(stats.total_faces, 10);
+        assert_eq!(stats.assigned_faces, 0);
     }
 }

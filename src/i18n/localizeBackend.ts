@@ -1,5 +1,5 @@
 import { t, type TranslateFn } from './index'
-import type { AiModelProfile, FaceDetection, Person, PluginManifest } from '@/types/bicasa'
+import type { AiModelProfile, FaceDetection, MemoryCard, Person, PluginManifest } from '@/types/bicasa'
 
 const UNNAMED_PERSON_RE = /^(?:未命名(?:人物)?|Unnamed)(?:\s*#(\d+))?$/i
 
@@ -16,6 +16,31 @@ export function localizePersonName(
       : translate('people.unnamedDefault')
   }
   return name
+}
+
+export function localizeMemoryTitle(
+  card: Pick<MemoryCard, 'titleKey' | 'titleParams'>,
+  translate: TranslateFn = t,
+): string {
+  const params = card.titleParams ?? {}
+  switch (card.titleKey) {
+    case 'memories.slot.onThisDay':
+      return translate('memories.slot.onThisDay', params)
+    case 'memories.slot.thisWeek':
+      return translate('memories.slot.thisWeek', params)
+    case 'memories.slot.thisMonth':
+      return translate('memories.slot.thisMonth', params)
+    case 'memories.slot.personSpotlight':
+      return translate('memories.slot.personSpotlight', params)
+    case 'memories.slot.personSpotlightMonth':
+      return translate('memories.slot.personSpotlightMonth', params)
+    case 'memories.slot.revisitMoment':
+      return translate('memories.slot.revisitMoment', params)
+    case 'memories.slot.yearInReview':
+      return translate('memories.slot.yearInReview', params)
+    default:
+      return translate('memories.title')
+  }
 }
 
 export function localizeFaceLabel(
@@ -270,6 +295,12 @@ export function localizeBackendError(err: unknown, translate: TranslateFn = t): 
   if (raw.startsWith('ERR_FOLDER_NOT_FOUND:')) return translate('errors.folderNotFound')
   if (raw.startsWith('ERR_ROOT_OFFLINE:')) return translate('errors.rootOffline')
   if (raw.startsWith('ERR_FOLDER_OFFLINE:')) return translate('errors.folderOffline')
+
+  // Structured virtual album error codes (Phase 4A)
+  if (raw.startsWith('ERR_ALBUM_NAME_EMPTY:')) return translate('errors.albumNameEmpty')
+  if (raw.startsWith('ERR_ALBUM_NAME_TOO_LONG:')) return translate('errors.albumNameTooLong')
+  if (raw.startsWith('ERR_ALBUM_NOT_FOUND:')) return translate('errors.albumNotFound')
+  if (raw.startsWith('ERR_ALBUM_COVER_NOT_MEMBER:')) return translate('errors.albumCoverNotMember')
 
   // Structured SQLite database backup error codes
   if (raw.startsWith('ERR_BACKUP_BUSY:')) return translate('errors.backupBusy')

@@ -123,6 +123,14 @@ fn directory_has_subfolders(path: &Path) -> bool {
     false
 }
 
+pub(crate) fn read_dir_mtime_secs(path: &Path) -> Option<i64> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+}
+
 fn mtime_to_iso(mtime_secs: i64) -> String {
     DateTime::from_timestamp(mtime_secs, 0)
         .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%dT%H:%M:%S").to_string())
@@ -137,6 +145,13 @@ struct DiscoveredFile {
     class: MediaClassification,
     size: i64,
     mtime: i64,
+}
+
+pub struct CancellableScanOutcome {
+    pub children: Vec<FolderDto>,
+    pub child_ids: Vec<i64>,
+    pub updated_count: usize,
+    pub cancelled: bool,
 }
 
 /// Scans ONLY immediate children of `folder_id` (lazy expansion, NAS-safe).
@@ -155,19 +170,111 @@ pub fn scan_folder_shallow_with_threads(
     force_refresh: bool,
     num_threads: usize,
 ) -> Result<(Vec<FolderDto>, usize), String> {
+    let out = scan_folder_shallow_cancellable(state, folder_id, force_refresh, num_threads, || false)?;
+    Ok((out.children, out.updated_count))
+}
+
+/// Lightweight shallow folder scanner for background BFS loops.
+/// Skips `queries::list_child_folders` (avoiding expensive `get_all_folder_counts` on every folder)
+/// and populates `child_ids` only via `queries::list_child_folder_ids`.
+pub fn scan_folder_shallow_for_bfs<F>(
+    state: &AppState,
+    folder_id: i64,
+    force_refresh: bool,
+    num_threads: usize,
+    cancel_check: F,
+) -> Result<CancellableScanOutcome, String>
+where
+    F: Fn() -> bool + Sync,
+{
+    scan_folder_shallow_inner(state, folder_id, force_refresh, num_threads, false, cancel_check)
+}
+
+/// Cancellable shallow folder scanner.
+/// - Periodically polls `cancel_check()` inside `read_dir` and EXIF extraction loops (single-thread and Rayon).
+/// - When cancelled, returns `cancelled: true` immediately WITHOUT updating `last_scanned_at` or committing partial data.
+/// - Routes all `media_fts` mutations through `db::fts_store` and skips deletion for brand-new media rows.
+pub fn scan_folder_shallow_cancellable<F>(
+    state: &AppState,
+    folder_id: i64,
+    force_refresh: bool,
+    num_threads: usize,
+    cancel_check: F,
+) -> Result<CancellableScanOutcome, String>
+where
+    F: Fn() -> bool + Sync,
+{
+    scan_folder_shallow_inner(state, folder_id, force_refresh, num_threads, true, cancel_check)
+}
+
+fn scan_folder_shallow_inner<F>(
+    state: &AppState,
+    folder_id: i64,
+    force_refresh: bool,
+    num_threads: usize,
+    include_full_child_dtos: bool,
+    cancel_check: F,
+) -> Result<CancellableScanOutcome, String>
+where
+    F: Fn() -> bool + Sync,
+{
+    if cancel_check() {
+        return Ok(CancellableScanOutcome {
+            children: Vec::new(),
+            child_ids: Vec::new(),
+            updated_count: 0,
+            cancelled: true,
+        });
+    }
+
     let folder = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = state.open_read_conn()?;
         queries::get_folder(&conn, folder_id)?
             .ok_or_else(|| "ERR_FOLDER_NOT_FOUND: 找不到指定的資料夾".to_string())?
     };
 
     if !force_refresh && folder.last_scanned_at.is_some() {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let children = queries::list_child_folders(&conn, folder_id)?;
-        return Ok((children, 0));
+        let conn = state.open_read_conn()?;
+        return if include_full_child_dtos {
+            let children = queries::list_child_folders(&conn, folder_id)?;
+            let child_ids = children.iter().map(|c| c.id).collect();
+            Ok(CancellableScanOutcome {
+                children,
+                child_ids,
+                updated_count: 0,
+                cancelled: false,
+            })
+        } else {
+            let child_ids = queries::list_child_folder_ids(&conn, folder_id)?;
+            Ok(CancellableScanOutcome {
+                children: Vec::new(),
+                child_ids,
+                updated_count: 0,
+                cancelled: false,
+            })
+        };
     }
 
     let dir_path = PathBuf::from(&folder.full_path);
+    let current_dir_mtime = read_dir_mtime_secs(&dir_path);
+
+    // Preload known child folders `(has_subfolders, is_scanned)` to avoid redundant SMB read_dir pre-probes.
+    let existing_child_has_sub: HashMap<String, (bool, bool)> = {
+        let conn = state.open_read_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT full_path, has_subfolders, last_scanned_at IS NOT NULL FROM folders WHERE parent_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![folder_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
     let read_dir = std::fs::read_dir(&dir_path)
         .map_err(|e| format!("無法讀取資料夾 {}：{}", dir_path.display(), e))?;
 
@@ -175,6 +282,14 @@ pub fn scan_folder_shallow_with_threads(
     let mut discovered_files: Vec<DiscoveredFile> = Vec::new();
 
     for entry in read_dir.flatten() {
+        if cancel_check() {
+            return Ok(CancellableScanOutcome {
+                children: Vec::new(),
+                child_ids: Vec::new(),
+                updated_count: 0,
+                cancelled: true,
+            });
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         if is_ignored_dir_name(&name) {
             continue;
@@ -186,7 +301,15 @@ pub fn scan_folder_shallow_with_threads(
         let path_str = path.to_string_lossy().to_string();
 
         if ft.is_dir() {
-            let has_sub = directory_has_subfolders(&path);
+            let has_sub = match existing_child_has_sub.get(&path_str) {
+                // Already scanned in DB -> reuse stored flag (0 extra SMB read_dir)
+                Some(&(known_has_sub, true)) => known_has_sub,
+                // Background BFS will visit this child folder itself -> skip pre-probe (cuts 50% NAS read_dir!)
+                Some(&(known_has_sub, false)) if !include_full_child_dtos => known_has_sub,
+                None if !include_full_child_dtos => false,
+                // Foreground interactive expand of unscanned subfolder -> probe once so expand arrow shows immediately
+                _ => directory_has_subfolders(&path),
+            };
             discovered_dirs.push((name, path_str, has_sub));
         } else if ft.is_file() {
             let ext_lower = path
@@ -218,9 +341,18 @@ pub fn scan_folder_shallow_with_threads(
         }
     }
 
+    if cancel_check() {
+        return Ok(CancellableScanOutcome {
+            children: Vec::new(),
+            child_ids: Vec::new(),
+            updated_count: 0,
+            cancelled: true,
+        });
+    }
+
     // Fetch existing media rows in this folder so we skip unchanged files!
     let existing_media: HashMap<String, (i64, i64, i64)> = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = state.open_read_conn()?;
         let mut stmt = conn
             .prepare("SELECT full_path, id, size, mtime FROM media_items WHERE folder_id = ?1")
             .map_err(|e| e.to_string())?;
@@ -252,12 +384,16 @@ pub fn scan_folder_shallow_with_threads(
         })
         .collect();
 
-    // Extract dimensions + EXIF sequentially for gentle mode (1 thread),
-    // or using the shared persistent 4-thread Rayon pool for normal/manual scans.
-    fn extract_meta(
-        f: &DiscoveredFile,
-    ) -> (&DiscoveredFile, Option<i64>, Option<i64>, String, Option<String>, Option<String>) {
+    // Extract dimensions + EXIF respecting the unified per-root NAS/disk I/O budget.
+    // Remote NAS folders use at most `IO_REMOTE_ROOT_LIMIT` (2) permits via `io_budget`.
+    fn extract_meta<'a>(
+        state: &AppState,
+        f: &'a DiscoveredFile,
+    ) -> (&'a DiscoveredFile, Option<i64>, Option<i64>, String, Option<String>, Option<String>) {
         let meta = if f.class.is_readable_image {
+            let _permit = state
+                .io_budget
+                .acquire_blocking(&f.full_path_str, crate::state::IO_PRIO_INDEX);
             read_image_meta(&f.full_path)
         } else {
             Default::default()
@@ -265,11 +401,61 @@ pub fn scan_folder_shallow_with_threads(
         let taken_at = meta.taken_at.unwrap_or_else(|| mtime_to_iso(f.mtime));
         (f, meta.width, meta.height, taken_at, meta.camera_model, meta.exif_json)
     }
-    let indexed_payloads: Vec<_> = if num_threads <= 1 {
-        files_to_index.iter().map(extract_meta).collect()
+
+    let is_remote = state.io_budget.is_remote_path(&folder.full_path);
+    let effective_threads = if is_remote {
+        num_threads.min(crate::state::IO_REMOTE_ROOT_LIMIT)
     } else {
-        scan_rayon_pool().install(|| files_to_index.par_iter().map(extract_meta).collect())
+        num_threads
     };
+
+    let indexed_payloads: Vec<_> = if effective_threads <= 1 {
+        let mut out = Vec::with_capacity(files_to_index.len());
+        for f in &files_to_index {
+            if cancel_check() {
+                return Ok(CancellableScanOutcome {
+                    children: Vec::new(),
+                    child_ids: Vec::new(),
+                    updated_count: 0,
+                    cancelled: true,
+                });
+            }
+            out.push(extract_meta(state, f));
+        }
+        out
+    } else {
+        let was_cancelled = std::sync::atomic::AtomicBool::new(false);
+        let out: Vec<_> = scan_rayon_pool().install(|| {
+            files_to_index
+                .par_iter()
+                .filter_map(|f| {
+                    if was_cancelled.load(Ordering::Relaxed) || cancel_check() {
+                        was_cancelled.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    Some(extract_meta(state, f))
+                })
+                .collect()
+        });
+        if was_cancelled.load(Ordering::Relaxed) || cancel_check() {
+            return Ok(CancellableScanOutcome {
+                children: Vec::new(),
+                child_ids: Vec::new(),
+                updated_count: 0,
+                cancelled: true,
+            });
+        }
+        out
+    };
+
+    if cancel_check() {
+        return Ok(CancellableScanOutcome {
+            children: Vec::new(),
+            child_ids: Vec::new(),
+            updated_count: 0,
+            cancelled: true,
+        });
+    }
 
     let seen_dir_paths: HashSet<String> = discovered_dirs.iter().map(|d| d.1.clone()).collect();
     let seen_file_paths: HashSet<String> =
@@ -279,8 +465,7 @@ pub fn scan_folder_shallow_with_threads(
     let now = queries::now_iso();
 
     let mut orphan_thumbs: Vec<String> = Vec::new();
-    let children = {
-        let mut conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let (children, child_ids) = state.with_write_conn(|conn| {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
         // Upsert child folders
@@ -290,12 +475,15 @@ pub fn scan_folder_shallow_with_threads(
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(full_path) DO UPDATE SET
                     name = excluded.name,
-                    has_subfolders = excluded.has_subfolders",
+                    has_subfolders = excluded.has_subfolders
+                 WHERE folders.name != excluded.name
+                    OR folders.has_subfolders != excluded.has_subfolders",
                 params![folder.root_id, folder_id, name, path_str, if *has_sub { 1 } else { 0 }],
             )
             .map_err(|e| e.to_string())?;
         }
 
+        let mut deleted_any_dirs = false;
         // Remove stale child folders deleted from disk
         if force_refresh {
             let existing_dirs: Vec<(i64, String)> = {
@@ -309,6 +497,7 @@ pub fn scan_folder_shallow_with_threads(
             };
             for (cid, cpath) in existing_dirs {
                 if !seen_dir_paths.contains(&cpath) {
+                    deleted_any_dirs = true;
                     {
                         let mut thumb_stmt = tx
                             .prepare(
@@ -331,26 +520,20 @@ pub fn scan_folder_shallow_with_threads(
                             orphan_thumbs.push(r);
                         }
                     }
-                    tx.execute(
-                        "WITH RECURSIVE sub(id) AS (
-                            SELECT ?1
-                            UNION ALL
-                            SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
-                         )
-                         DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
-                            SELECT id FROM media_items WHERE folder_id IN (SELECT id FROM sub)
-                         )",
-                        params![cid],
-                    )
-                    .map_err(|e| e.to_string())?;
+                    crate::db::fts_store::delete_fts_for_folder_subtree(&tx, cid)?;
                     tx.execute("DELETE FROM folders WHERE id = ?1", params![cid])
                         .map_err(|e| e.to_string())?;
                 }
             }
         }
 
-        // Upsert new / changed media items and keep FTS5 in sync
+        // Upsert new / changed media items and batch FTS5 sync via single gateway:
+        // brand-new media rows skip deletion; modified/deleted rows share chunked IN (...) deletes.
+        let mut fts_delete_ids: Vec<i64> = Vec::new();
+        let mut fts_inserts: Vec<(i64, &str, &str)> = Vec::with_capacity(indexed_payloads.len());
+
         for (f, width, height, taken_at, camera_model, exif_json) in &indexed_payloads {
+            let is_existing = existing_media.contains_key(&f.full_path_str);
             tx.execute(
                 "INSERT INTO media_items (
                     folder_id, full_path, filename, ext, media_type, decoder_plugin_id,
@@ -394,26 +577,18 @@ pub fn scan_folder_shallow_with_threads(
                 )
                 .map_err(|e| e.to_string())?;
 
-            let media_id_str = media_id.to_string();
-            tx.execute(
-                "DELETE FROM media_fts WHERE media_id = ?1",
-                params![media_id_str],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT INTO media_fts (media_id, filename, folder_path, camera_model, tags_text, ai_caption)
-                 VALUES (?1, ?2, ?3, ?4, '', '')",
-                params![
-                    media_id_str,
-                    f.filename,
-                    folder.full_path,
-                    camera_model.as_deref().unwrap_or("")
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+            if is_existing {
+                fts_delete_ids.push(media_id);
+            }
+            fts_inserts.push((
+                media_id,
+                f.filename.as_str(),
+                camera_model.as_deref().unwrap_or(""),
+            ));
         }
 
         // Remove stale files deleted from disk
+        let mut stale_media_ids: Vec<i64> = Vec::new();
         if force_refresh {
             for (epath, (mid, _, _)) in &existing_media {
                 if !seen_file_paths.contains(epath) {
@@ -431,28 +606,55 @@ pub fn scan_folder_shallow_with_threads(
                             orphan_thumbs.push(r);
                         }
                     }
-                    tx.execute(
-                        "DELETE FROM media_fts WHERE media_id = ?1",
-                        params![mid.to_string()],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    tx.execute("DELETE FROM media_items WHERE id = ?1", params![mid])
-                        .map_err(|e| e.to_string())?;
+                    fts_delete_ids.push(*mid);
+                    stale_media_ids.push(*mid);
                 }
             }
         }
 
-        // Update folder scan timestamp and subfolder hint
+        // Single chunked DELETE pass for modified + deleted media rows
+        crate::db::fts_store::delete_fts_by_media_ids(&tx, &fts_delete_ids)?;
+
+        for mid in stale_media_ids {
+            tx.execute("DELETE FROM media_items WHERE id = ?1", params![mid])
+                .map_err(|e| e.to_string())?;
+        }
+
+        for (media_id, filename, camera_model) in fts_inserts {
+            crate::db::fts_store::insert_fts_row(&tx, media_id, filename, &folder.full_path, camera_model, "", "")?;
+        }
+
+        // Update folder scan timestamp, subfolder hint, and directory mtime (for Stage 4B quick incremental sync)
         tx.execute(
-            "UPDATE folders SET last_scanned_at = ?2, has_subfolders = ?3 WHERE id = ?1",
-            params![folder_id, now, if !discovered_dirs.is_empty() { 1 } else { 0 }],
+            "UPDATE folders SET last_scanned_at = ?2, has_subfolders = ?3, dir_mtime = ?4 WHERE id = ?1",
+            params![
+                folder_id,
+                now,
+                if !discovered_dirs.is_empty() { 1 } else { 0 },
+                current_dir_mtime
+            ],
         )
         .map_err(|e| e.to_string())?;
 
         tx.commit().map_err(|e| e.to_string())?;
 
-        queries::list_child_folders(&conn, folder_id)?
-    };
+        if deleted_any_dirs {
+            state.invalidate_protocol_cache_all();
+        } else if !fts_delete_ids.is_empty() {
+            for mid in &fts_delete_ids {
+                state.invalidate_protocol_cache_media(*mid);
+            }
+        }
+
+        if include_full_child_dtos {
+            let children = queries::list_child_folders(conn, folder_id)?;
+            let child_ids = children.iter().map(|c| c.id).collect();
+            Ok((children, child_ids))
+        } else {
+            let child_ids = queries::list_child_folder_ids(conn, folder_id)?;
+            Ok((Vec::new(), child_ids))
+        }
+    })?;
 
     if !orphan_thumbs.is_empty() {
         crate::ai::pipeline::delete_orphan_face_thumbs(
@@ -461,7 +663,12 @@ pub fn scan_folder_shallow_with_threads(
         );
     }
 
-    Ok((children, updated_count))
+    Ok(CancellableScanOutcome {
+        children,
+        child_ids,
+        updated_count,
+        cancelled: false,
+    })
 }
 
 pub struct RefreshFolderOutcome {
@@ -499,18 +706,7 @@ pub fn delete_folder_subtree_tx(
         rows.filter_map(|r| r.ok()).collect()
     };
 
-    conn.execute(
-        "WITH RECURSIVE sub(id) AS (
-            SELECT ?1
-            UNION ALL
-            SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
-         )
-         DELETE FROM media_fts WHERE CAST(media_id AS INTEGER) IN (
-            SELECT id FROM media_items WHERE folder_id IN (SELECT id FROM sub)
-         )",
-        params![folder_id],
-    )
-    .map_err(|e| format!("清除子資料夾搜尋索引失敗：{}", e))?;
+    crate::db::fts_store::delete_fts_for_folder_subtree(conn, folder_id)?;
 
     conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
         .map_err(|e| format!("刪除失效子資料夾失敗：{}", e))?;
@@ -527,7 +723,7 @@ pub fn refresh_folder_with_cleanup(
     folder_id: i64,
 ) -> Result<RefreshFolderOutcome, String> {
     let info = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = state.open_read_conn()?;
         let Some(folder) = queries::get_folder(&conn, folder_id)? else {
             return Err("ERR_FOLDER_NOT_FOUND: 找不到指定的資料夾".to_string());
         };
@@ -632,9 +828,38 @@ pub fn refresh_folder_with_cleanup(
     })
 }
 
+/// Evaluates whether `folder_id` should be scanned in `"quick"` mode using stored `dir_mtime`.
+/// Returns `(should_scan, force_refresh)`.
+pub(crate) fn decide_quick_folder_action(
+    last_scanned_at: Option<&str>,
+    stored_dir_mtime: Option<i64>,
+    current_dir_mtime: Option<i64>,
+    root_has_unscanned: bool,
+) -> (bool, bool) {
+    if last_scanned_at.is_none() {
+        return (true, false);
+    }
+    match (stored_dir_mtime, current_dir_mtime) {
+        (Some(prev), Some(curr)) if prev == curr => (false, false),
+        (Some(_), Some(_)) => (true, true),
+        // Legacy pre-v5 folder with no recorded dir_mtime: prioritize finishing unscanned folders first
+        (None, _) if root_has_unscanned => (false, false),
+        (None, _) => (true, true),
+        // Cannot read dir mtime cleanly -> skip unless deep mode requested
+        (Some(_), None) => (false, false),
+    }
+}
+
 /// Optional background recursive BFS indexer for a library root.
+/// Supports `"quick"` (default NAS-friendly incremental sync using `dir_mtime`) and
+/// `"deep"` (full `force_refresh = true` audit ignoring `dir_mtime`).
 /// Emits `scan-progress` events without blocking UI navigation.
-pub fn spawn_background_index_root(app: AppHandle, state: std::sync::Arc<AppState>, root_id: i64) {
+pub fn spawn_background_index_root(
+    app: AppHandle,
+    state: std::sync::Arc<AppState>,
+    root_id: i64,
+    mode: String,
+) {
     if state
         .index_running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -643,19 +868,30 @@ pub fn spawn_background_index_root(app: AppHandle, state: std::sync::Arc<AppStat
         return;
     }
     state.index_cancel.store(false, Ordering::SeqCst);
+    let is_deep = mode.eq_ignore_ascii_case("deep");
 
     std::thread::spawn(move || {
-        let start_folder_id = {
-            let Ok(conn) = state.db.lock() else {
+        let (start_folder_id, root_has_unscanned) = {
+            let Ok(conn) = state.open_read_conn() else {
                 state.index_running.store(false, Ordering::SeqCst);
                 return;
             };
-            conn.query_row(
-                "SELECT id FROM folders WHERE root_id = ?1 AND parent_id IS NULL LIMIT 1",
-                params![root_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .ok()
+            let start = conn
+                .query_row(
+                    "SELECT id FROM folders WHERE root_id = ?1 AND parent_id IS NULL LIMIT 1",
+                    params![root_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok();
+            let has_unscanned: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM folders WHERE root_id = ?1 AND last_scanned_at IS NULL)",
+                    params![root_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            (start, has_unscanned)
         };
 
         let Some(root_fid) = start_folder_id else {
@@ -669,42 +905,91 @@ pub fn spawn_background_index_root(app: AppHandle, state: std::sync::Arc<AppStat
         let mut total_known = 1usize;
         let mut indexed_media = 0usize;
         let mut cancelled = false;
+        let mut last_progress_emit = std::time::Instant::now();
 
         while let Some(fid) = queue.pop_front() {
-            if state.index_cancel.load(Ordering::SeqCst) {
+            if state.index_cancel.load(Ordering::SeqCst)
+                || state.shutdown_requested.load(Ordering::SeqCst)
+            {
                 cancelled = true;
                 break;
             }
 
-            let folder_name = state
-                .db
-                .lock()
+            let folder_info: Option<(String, Option<String>, Option<i64>)> = state
+                .open_read_conn()
                 .ok()
-                .and_then(|conn| queries::get_folder(&conn, fid).ok().flatten())
-                .map(|f| f.full_path)
-                .unwrap_or_default();
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT full_path, last_scanned_at, dir_mtime FROM folders WHERE id = ?1",
+                        params![fid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok()
+                });
 
-            if let Ok((children, updated)) = scan_folder_shallow(&state, fid, true) {
+            let Some((folder_name, last_scanned_at, stored_dir_mtime)) = folder_info else {
+                continue;
+            };
+
+            let (should_scan, force_refresh) = if is_deep {
+                (true, true)
+            } else {
+                let curr_mtime = if last_scanned_at.is_some() && stored_dir_mtime.is_some() {
+                    read_dir_mtime_secs(Path::new(&folder_name))
+                } else {
+                    None
+                };
+                decide_quick_folder_action(
+                    last_scanned_at.as_deref(),
+                    stored_dir_mtime,
+                    curr_mtime,
+                    root_has_unscanned,
+                )
+            };
+
+            if !should_scan {
+                if let Ok(conn) = state.open_read_conn() {
+                    if let Ok(cids) = queries::list_child_folder_ids(&conn, fid) {
+                        for cid in cids {
+                            total_known += 1;
+                            queue.push_back(cid);
+                        }
+                    }
+                }
                 scanned_folders += 1;
-                indexed_media += updated;
-                for c in children {
+            } else if let Ok(outcome) =
+                scan_folder_shallow_for_bfs(&state, fid, force_refresh, 4, || {
+                    state.index_cancel.load(Ordering::SeqCst)
+                        || state.shutdown_requested.load(Ordering::SeqCst)
+                })
+            {
+                if outcome.cancelled {
+                    cancelled = true;
+                    break;
+                }
+                scanned_folders += 1;
+                indexed_media += outcome.updated_count;
+                for cid in outcome.child_ids {
                     total_known += 1;
-                    queue.push_back(c.id);
+                    queue.push_back(cid);
                 }
             }
 
-            let _ = app.emit(
-                "scan-progress",
-                ScanProgressEvent {
-                    root_id,
-                    scanned_folders,
-                    total_known_folders: total_known,
-                    indexed_media,
-                    current_folder: folder_name,
-                    done: false,
-                    cancelled: false,
-                },
-            );
+            if scanned_folders == 1 || last_progress_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                last_progress_emit = std::time::Instant::now();
+                let _ = app.emit(
+                    "scan-progress",
+                    ScanProgressEvent {
+                        root_id,
+                        scanned_folders,
+                        total_known_folders: total_known,
+                        indexed_media,
+                        current_folder: folder_name,
+                        done: false,
+                        cancelled: false,
+                    },
+                );
+            }
         }
 
         let _ = app.emit(
@@ -720,8 +1005,10 @@ pub fn spawn_background_index_root(app: AppHandle, state: std::sync::Arc<AppStat
             },
         );
 
-        state.checkpoint_wal_passive();
+        // Release index_running FIRST so callers/gentle indexer immediately know indexing stopped,
+        // then run passive WAL checkpoint.
         state.index_running.store(false, Ordering::SeqCst);
+        state.checkpoint_wal_passive();
     });
 }
 
@@ -739,8 +1026,36 @@ pub fn spawn_folder_subtree_scan(
     let cap = max_folders.clamp(1, 5000);
 
     std::thread::spawn(move || {
-        let initial_children = match scan_folder_shallow(&state, folder_id, force_refresh) {
-            Ok((children, _)) => children,
+        // Yield immediately if a full manual root index is running
+        if state.index_running.load(Ordering::SeqCst)
+            || state.shutdown_requested.load(Ordering::SeqCst)
+        {
+            if state.subtree_gen.load(Ordering::SeqCst) == my_gen {
+                let _ = app.emit(
+                    "folder-subtree-updated",
+                    SubtreeUpdatedEvent {
+                        folder_id,
+                        scanned_subfolders: 0,
+                        media_added: 0,
+                        done: true,
+                    },
+                );
+            }
+            return;
+        }
+
+        let initial_outcome = match scan_folder_shallow_for_bfs(
+            &state,
+            folder_id,
+            force_refresh,
+            4,
+            || {
+                state.subtree_gen.load(Ordering::SeqCst) != my_gen
+                    || state.index_running.load(Ordering::SeqCst)
+                    || state.shutdown_requested.load(Ordering::SeqCst)
+            },
+        ) {
+            Ok(out) => out,
             Err(_) => {
                 let _ = app.emit(
                     "folder-subtree-updated",
@@ -754,34 +1069,64 @@ pub fn spawn_folder_subtree_scan(
                 return;
             }
         };
+        if initial_outcome.cancelled {
+            if state.subtree_gen.load(Ordering::SeqCst) == my_gen {
+                let _ = app.emit(
+                    "folder-subtree-updated",
+                    SubtreeUpdatedEvent {
+                        folder_id,
+                        scanned_subfolders: 0,
+                        media_added: 0,
+                        done: true,
+                    },
+                );
+            }
+            return;
+        }
 
-        let mut queue: VecDeque<i64> = initial_children.into_iter().map(|c| c.id).collect();
+        let mut queue: VecDeque<i64> = initial_outcome.child_ids.into_iter().collect();
         let mut scanned = 0usize;
         let mut total_added = 0usize;
 
         while let Some(child_id) = queue.pop_front() {
-            if state.subtree_gen.load(Ordering::SeqCst) != my_gen || scanned >= cap {
+            if state.subtree_gen.load(Ordering::SeqCst) != my_gen
+                || state.index_running.load(Ordering::SeqCst)
+                || state.shutdown_requested.load(Ordering::SeqCst)
+                || scanned >= cap
+            {
                 break;
             }
 
             let was_unscanned = state
-                .db
-                .lock()
+                .open_read_conn()
                 .ok()
                 .and_then(|conn| queries::get_folder(&conn, child_id).ok().flatten())
                 .map(|f| f.last_scanned_at.is_none())
                 .unwrap_or(false);
 
-            if let Ok((grandchildren, added)) = scan_folder_shallow(&state, child_id, force_refresh) {
+            if let Ok(outcome) = scan_folder_shallow_for_bfs(
+                &state,
+                child_id,
+                force_refresh,
+                4,
+                || {
+                    state.subtree_gen.load(Ordering::SeqCst) != my_gen
+                        || state.index_running.load(Ordering::SeqCst)
+                        || state.shutdown_requested.load(Ordering::SeqCst)
+                },
+            ) {
+                if outcome.cancelled {
+                    break;
+                }
                 if force_refresh || was_unscanned {
                     scanned += 1;
                 }
-                total_added += added;
-                for gc in grandchildren {
-                    queue.push_back(gc.id);
+                total_added += outcome.updated_count;
+                for gc_id in outcome.child_ids {
+                    queue.push_back(gc_id);
                 }
 
-                if added > 0 || ((force_refresh || was_unscanned) && scanned % 3 == 0) {
+                if outcome.updated_count > 0 || ((force_refresh || was_unscanned) && scanned % 3 == 0) {
                     let _ = app.emit(
                         "folder-subtree-updated",
                         SubtreeUpdatedEvent {
@@ -822,7 +1167,9 @@ pub fn spawn_gentle_background_indexer(app: AppHandle, state: std::sync::Arc<App
 
     std::thread::spawn(move || {
         let mut was_active = false;
-        while state.gentle_index_enabled.load(Ordering::SeqCst) {
+        while state.gentle_index_enabled.load(Ordering::SeqCst)
+            && !state.shutdown_requested.load(Ordering::SeqCst)
+        {
             if state.index_running.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(800));
                 continue;
@@ -849,7 +1196,9 @@ pub fn spawn_gentle_background_indexer(app: AppHandle, state: std::sync::Arc<App
                     );
                 }
                 for _ in 0..15 {
-                    if !state.gentle_index_enabled.load(Ordering::SeqCst) {
+                    if !state.gentle_index_enabled.load(Ordering::SeqCst)
+                        || state.shutdown_requested.load(Ordering::SeqCst)
+                    {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -858,9 +1207,21 @@ pub fn spawn_gentle_background_indexer(app: AppHandle, state: std::sync::Arc<App
             };
 
             was_active = true;
-            let media_added = scan_folder_shallow_with_threads(&state, fid, false, 1)
-                .map(|(_, added)| added)
-                .unwrap_or(0);
+            let scan_res = scan_folder_shallow_for_bfs(&state, fid, false, 1, || {
+                !state.gentle_index_enabled.load(Ordering::SeqCst)
+                    || state.index_running.load(Ordering::SeqCst)
+                    || state.shutdown_requested.load(Ordering::SeqCst)
+            });
+
+            let (media_added, was_cancelled) = match scan_res {
+                Ok(out) => (out.updated_count, out.cancelled),
+                Err(_) => (0, false),
+            };
+
+            // If cancelled mid-folder, do NOT stamp last_scanned_at so it resumes properly next time.
+            if was_cancelled {
+                continue;
+            }
 
             // If scanning a folder failed or didn't mark last_scanned_at, mark it so the worker doesn't spin forever
             if let Ok(conn) = state.db.lock() {
@@ -1114,6 +1475,133 @@ mod tests {
             let conn = state.db.lock().unwrap();
             assert!(queries::get_folder(&conn, root_fid).unwrap().is_some());
         }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn batch_fts_sync_new_modified_deleted_and_cancellable_preserves_null_timestamp() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_base = std::env::temp_dir().join(format!(
+            "bicasa_fts_batch_cancel_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let lib_dir = temp_base.join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let img1 = lib_dir.join("one.jpg");
+        let img2 = lib_dir.join("two.png");
+        image::RgbImage::from_pixel(32, 24, image::Rgb([10, 20, 30])).save(&img1).unwrap();
+        image::RgbImage::from_pixel(32, 24, image::Rgb([40, 50, 60])).save(&img2).unwrap();
+
+        let state = AppState::for_test(&temp_base).unwrap();
+        let root = {
+            let conn = state.db.lock().unwrap();
+            queries::insert_library_root(&conn, &lib_dir.to_string_lossy()).unwrap()
+        };
+        let root_fid = root.root_folder_id.unwrap();
+
+        // 1. Cancelling mid-scan aborts cleanly and keeps last_scanned_at NULL
+        let cancelled_out = scan_folder_shallow_cancellable(&state, root_fid, false, 1, || true).unwrap();
+        assert!(cancelled_out.cancelled);
+        assert_eq!(cancelled_out.updated_count, 0);
+        {
+            let conn = state.db.lock().unwrap();
+            let f = queries::get_folder(&conn, root_fid).unwrap().unwrap();
+            assert!(f.last_scanned_at.is_none());
+            let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_items", [], |r| r.get(0)).unwrap();
+            assert_eq!(cnt, 0);
+        }
+
+        // 2. Normal scan inserts brand-new files into media_items & media_fts (no DELETE needed)
+        let out1 = scan_folder_shallow_cancellable(&state, root_fid, false, 4, || false).unwrap();
+        assert!(!out1.cancelled);
+        assert_eq!(out1.updated_count, 2);
+        {
+            let conn = state.db.lock().unwrap();
+            let fts_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_fts", [], |r| r.get(0)).unwrap();
+            assert_eq!(fts_cnt, 2);
+        }
+
+        // 3. Modify img1 size so force_refresh re-indexes it, delete img2 -> batch DELETE + INSERT leaves 1 clean FTS row
+        image::RgbImage::from_pixel(64, 48, image::Rgb([200, 100, 50])).save(&img1).unwrap();
+        std::fs::remove_file(&img2).unwrap();
+        let out2 = scan_folder_shallow_cancellable(&state, root_fid, true, 4, || false).unwrap();
+        assert!(!out2.cancelled);
+        assert_eq!(out2.updated_count, 1);
+        {
+            let conn = state.db.lock().unwrap();
+            let media_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_items", [], |r| r.get(0)).unwrap();
+            let fts_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_fts", [], |r| r.get(0)).unwrap();
+            assert_eq!((media_cnt, fts_cnt), (1, 1));
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn quick_mode_dir_mtime_decision_and_persistence() {
+        // Unscanned -> always scan (non-force)
+        assert_eq!(decide_quick_folder_action(None, None, None, true), (true, false));
+        assert_eq!(decide_quick_folder_action(None, Some(100), Some(100), false), (true, false));
+
+        // Scanned with matching dir_mtime -> skip read_dir completely
+        assert_eq!(
+            decide_quick_folder_action(Some("2026-01-01"), Some(1000), Some(1000), false),
+            (false, false)
+        );
+        // Scanned with changed dir_mtime -> force_refresh to sync add/modify/delete
+        assert_eq!(
+            decide_quick_folder_action(Some("2026-01-01"), Some(1000), Some(1001), false),
+            (true, true)
+        );
+        // Legacy pre-v5 (dir_mtime = None): prioritize unscanned folders if root still has any
+        assert_eq!(
+            decide_quick_folder_action(Some("2026-01-01"), None, Some(1000), true),
+            (false, false)
+        );
+        // Legacy pre-v5 once all folders are scanned -> run once to record dir_mtime
+        assert_eq!(
+            decide_quick_folder_action(Some("2026-01-01"), None, Some(1000), false),
+            (true, true)
+        );
+
+        // Verify scan persists non-null dir_mtime into SQLite folders table
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_base = std::env::temp_dir().join(format!(
+            "bicasa_dir_mtime_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let lib_dir = temp_base.join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let state = AppState::for_test(&temp_base).unwrap();
+        let root = {
+            let conn = state.db.lock().unwrap();
+            queries::insert_library_root(&conn, &lib_dir.to_string_lossy()).unwrap()
+        };
+        let root_fid = root.root_folder_id.unwrap();
+        let out = scan_folder_shallow_for_bfs(&state, root_fid, false, 1, || false).unwrap();
+        assert!(!out.cancelled);
+        let stored_mtime: Option<i64> = {
+            let conn = state.open_read_conn().unwrap();
+            conn.query_row(
+                "SELECT dir_mtime FROM folders WHERE id = ?1",
+                params![root_fid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(stored_mtime.is_some(), "scan must record folders.dir_mtime");
+        assert_eq!(stored_mtime, read_dir_mtime_secs(&lib_dir));
 
         drop(state);
         let _ = std::fs::remove_dir_all(&temp_base);

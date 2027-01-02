@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   Folder,
+  FolderHeart,
   FolderOpen,
   Heart,
   Images,
@@ -14,6 +15,7 @@ import {
   RefreshCw,
   ScanFace,
   Settings,
+  Sparkles,
   Square,
   Users,
   HardDrive,
@@ -27,7 +29,6 @@ import {
 import { BICASA_THEMES, getLocalizedThemeName } from '@/lib/themes'
 import { useT } from '@/i18n'
 import { pickDirectoryDialog } from '@/lib/backend'
-import bicasaIcon from '@/assets/bicasa-icon-64.png'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
@@ -73,6 +74,7 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
   const toggleFolderExpanded = useBicasaStore((s) => s.toggleFolderExpanded)
   const navigateToFolder = useBicasaStore((s) => s.navigateToFolder)
   const refreshFolder = useBicasaStore((s) => s.refreshFolder)
+  const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
   const recheckLibraryRoots = useBicasaStore((s) => s.recheckLibraryRoots)
   const relocateLibraryRoot = useBicasaStore((s) => s.relocateLibraryRoot)
   const relocateFolder = useBicasaStore((s) => s.relocateFolder)
@@ -316,6 +318,20 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
             <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             {t('sidebar.refreshFolder')}
           </button>
+          {isRoot && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setCtxMenu(null)
+                startIndexRoot(folder.rootId, 'deep')
+              }}
+              className="flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+              {t('sidebar.deepScanRoot')}
+            </button>
+          )}
           {!isRoot && (
             <button
               type="button"
@@ -408,7 +424,6 @@ function FolderTreeRow({ folderId, depth, directCounts, trailInfo }: TreeRowProp
 export function LeftSidebar() {
   const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
-  const appVersion = useBicasaStore((s) => s.appVersion)
   const folders = useBicasaStore((s) => s.folders)
   const libraryRoots = useBicasaStore((s) => s.libraryRoots)
   const globalTotalMedia = useBicasaStore((s) => s.globalTotalMedia)
@@ -416,6 +431,8 @@ export function LeftSidebar() {
   const scanProgress = useBicasaStore((s) => s.scanProgress)
   const gentleBgIndex = useBicasaStore((s) => s.gentleBgIndex)
   const gentleIndexStatus = useBicasaStore((s) => s.gentleIndexStatus)
+  const isCancellingIndex = useBicasaStore((s) => s.isCancellingIndex)
+  const isPausingGentleIndex = useBicasaStore((s) => s.isPausingGentleIndex)
   const setGentleBgIndex = useBicasaStore((s) => s.setGentleBgIndex)
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
   const cancelIndexRoot = useBicasaStore((s) => s.cancelIndexRoot)
@@ -446,6 +463,11 @@ export function LeftSidebar() {
   const navigateToAll = useBicasaStore((s) => s.navigateToAll)
   const navigateToFavorites = useBicasaStore((s) => s.navigateToFavorites)
   const navigateToPeople = useBicasaStore((s) => s.navigateToPeople)
+  const navigateToMemories = useBicasaStore((s) => s.navigateToMemories)
+  const navigateToAlbums = useBicasaStore((s) => s.navigateToAlbums)
+  const albums = useBicasaStore((s) => s.albums)
+  const memoriesEnabled = useBicasaStore((s) => s.memoriesEnabled)
+  const memoriesOverview = useBicasaStore((s) => s.memoriesOverview)
   const openSettings = useBicasaStore((s) => s.openSettings)
   const toggleAiScanPaused = useBicasaStore((s) => s.toggleAiScanPaused)
 
@@ -609,35 +631,17 @@ export function LeftSidebar() {
       aria-hidden={!open}
     >
       <div className="flex h-full flex-col" style={{ width }}>
-        {/* App brand header */}
-        <div className="flex h-12 shrink-0 items-center justify-between px-3.5 border-b border-[var(--border-subtle)]">
-          <div className="flex items-center gap-2">
-            <img
-              src={bicasaIcon}
-              alt=""
-              draggable={false}
-              className="h-5 w-5 shrink-0 select-none"
-            />
-            <span className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
-              Bicasa
-            </span>
-          </div>
-          <span className="rounded-[4px] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-            {backendMode === 'tauri'
-              ? appVersion
-                ? `v${appVersion}`
-                : ''
-              : t('sidebar.editionMock')}
+        {/* Minimal sidebar header (brand logo lives in native titlebar; keep h-12 horizontal baseline) */}
+        <div className="flex h-12 shrink-0 items-center px-3.5 border-b border-[var(--border-subtle)]">
+          <span className="text-[13px] font-medium text-[var(--text-primary)]">
+            {t('sidebar.sectionLibrary')}
           </span>
         </div>
 
         {/* Scrollable nav content */}
-        <div ref={navScrollRef} className="flex-1 overflow-y-auto px-2 py-3 space-y-5">
+        <div ref={navScrollRef} className="flex-1 overflow-y-auto px-2 py-2.5 space-y-5">
           {/* Library Shortcuts */}
           <section>
-            <div className="mb-1.5 px-2 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('sidebar.sectionLibrary')}
-            </div>
             <nav className="space-y-0.5">
               <button
                 type="button"
@@ -706,6 +710,102 @@ export function LeftSidebar() {
                   {visiblePersonCount}
                 </span>
               </button>
+
+              {/* Phase 4A: Albums Group (shows Memories + My Albums when enabled & cards exist) */}
+              {(() => {
+                const memoryCardsCount = memoriesOverview?.cards.length ?? 0
+                const showMemoriesChild = memoriesEnabled && memoryCardsCount > 0
+                const hasUnseenMemories = Boolean(memoriesOverview?.hasUnseen && showMemoriesChild)
+                const isMemoriesActive = activeView === 'memories' || activeView === 'memory-detail'
+                const isAlbumsActive = activeView === 'albums' || activeView === 'album-detail'
+
+                if (!showMemoriesChild) {
+                  return (
+                    <button
+                      type="button"
+                      onClick={navigateToAlbums}
+                      className={cn(
+                        'flex h-8 w-full items-center gap-2.5 rounded-[6px] px-2 text-[13px] transition-colors cursor-pointer',
+                        isAlbumsActive
+                          ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      <FolderHeart
+                        className={cn(
+                          'h-4 w-4 shrink-0',
+                          isAlbumsActive ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
+                        )}
+                      />
+                      <span className="flex-1 truncate text-left">{t('sidebar.myAlbums')}</span>
+                      <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                        {albums.length}
+                      </span>
+                    </button>
+                  )
+                }
+
+                return (
+                  <div className="pt-0.5 space-y-0.5">
+                    <div className="flex h-7 items-center gap-2 px-2 text-[12px] font-medium text-[var(--text-secondary)]">
+                      <FolderHeart className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      <span className="flex-1 truncate">{t('sidebar.albums')}</span>
+                    </div>
+                    <div className="space-y-0.5 pl-4">
+                      <button
+                        type="button"
+                        onClick={navigateToMemories}
+                        className={cn(
+                          'flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-[13px] transition-colors cursor-pointer',
+                          isMemoriesActive
+                            ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        <Sparkles
+                          className={cn(
+                            'h-3.5 w-3.5 shrink-0',
+                            isMemoriesActive ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
+                          )}
+                        />
+                        <span className="flex-1 truncate text-left">{t('sidebar.memories')}</span>
+                        {hasUnseenMemories && (
+                          <span
+                            data-testid="memories-unseen-dot"
+                            className="memory-dot-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                          {memoryCardsCount}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={navigateToAlbums}
+                        className={cn(
+                          'flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-[13px] transition-colors cursor-pointer',
+                          isAlbumsActive
+                            ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        <Images
+                          className={cn(
+                            'h-3.5 w-3.5 shrink-0',
+                            isAlbumsActive ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
+                          )}
+                        />
+                        <span className="flex-1 truncate text-left">{t('sidebar.myAlbums')}</span>
+                        <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                          {albums.length}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )
+              })()}
             </nav>
           </section>
 
@@ -758,11 +858,12 @@ export function LeftSidebar() {
                   </span>
                   <button
                     type="button"
+                    disabled={isCancellingIndex}
                     onClick={cancelIndexRoot}
-                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] px-1.5 text-[10px] font-medium text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] transition-colors cursor-pointer"
+                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] px-1.5 text-[10px] font-medium text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
-                    {t('common.stop')}
+                    {isCancellingIndex ? t('common.stopping') : t('common.stop')}
                   </button>
                 </div>
                 <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
@@ -784,7 +885,7 @@ export function LeftSidebar() {
                   {t('sidebar.indexedCount', { count: scanProgress.indexedMedia })}
                 </div>
               </div>
-            ) : gentleBgIndex && gentleIndexStatus?.active && gentleIndexStatus.remainingUnscanned > 0 ? (
+            ) : (gentleBgIndex || isPausingGentleIndex) && gentleIndexStatus?.active && gentleIndexStatus.remainingUnscanned > 0 ? (
               <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-1.5 space-y-1">
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="truncate text-[var(--text-secondary)]">
@@ -792,11 +893,12 @@ export function LeftSidebar() {
                   </span>
                   <button
                     type="button"
+                    disabled={isPausingGentleIndex}
                     onClick={() => void setGentleBgIndex(false)}
-                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     <Pause className="h-2.5 w-2.5" />
-                    {t('common.pause')}
+                    {isPausingGentleIndex ? t('common.pausing') : t('common.pause')}
                   </button>
                 </div>
                 {gentleIndexStatus.currentFolder && (
@@ -848,77 +950,89 @@ export function LeftSidebar() {
           )}
 
           {/* Real Phase 3A Face Scan Progress Widget */}
-          {backendMode === 'tauri' && faceScanProgress && (
-            <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-2 space-y-1.5">
-              <div className="flex items-center justify-between gap-1 text-[11px]">
-                <span className="truncate text-[var(--text-secondary)]">
-                  {faceScanProgress.paused
-                    ? t('sidebar.faceScanPaused')
-                    : faceScanProgress.yielding
-                      ? t('sidebar.faceScanYielding')
-                      : t('sidebar.faceScanProgress', {
-                          processed: faceScanProgress.processed,
-                          total: faceScanProgress.total,
-                        })}
-                </span>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void (faceScanProgress.paused ? resumeFaceScan() : pauseFaceScan())
-                    }
-                    className="flex h-5 w-5 items-center justify-center rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                    title={faceScanProgress.paused ? t('sidebar.resumeScan') : t('sidebar.pauseScan')}
-                    aria-label={faceScanProgress.paused ? t('sidebar.resumeScan') : t('sidebar.pauseScan')}
-                  >
-                    {faceScanProgress.paused ? (
-                      <Play className="h-2.5 w-2.5 fill-current" />
-                    ) : (
-                      <Pause className="h-2.5 w-2.5" />
+          {backendMode === 'tauri' && faceScanProgress && (() => {
+            const isResuming = faceScanProgress.isResuming && faceScanProgress.overallTotal > 0
+            const displayDone = isResuming
+              ? Math.min(
+                  faceScanProgress.overallTotal,
+                  faceScanProgress.alreadyScanned + faceScanProgress.processed,
+                )
+              : faceScanProgress.processed
+            const displayTotal = isResuming
+              ? faceScanProgress.overallTotal
+              : faceScanProgress.total
+            const percent =
+              displayTotal > 0
+                ? Math.min(100, Math.round((displayDone / displayTotal) * 100))
+                : 8
+            return (
+              <div className="rounded-[6px] bg-[var(--bg-surface)]/70 px-2.5 py-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-1 text-[11px]">
+                  <span className="truncate text-[var(--text-secondary)]">
+                    {faceScanProgress.paused
+                      ? t('sidebar.faceScanPaused')
+                      : faceScanProgress.yielding
+                        ? t('sidebar.faceScanYielding')
+                        : isResuming
+                          ? t('sidebar.faceScanProgressResuming', {
+                              done: displayDone,
+                              total: displayTotal,
+                            })
+                          : t('sidebar.faceScanProgress', {
+                              processed: faceScanProgress.processed,
+                              total: faceScanProgress.total,
+                            })}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void (faceScanProgress.paused ? resumeFaceScan() : pauseFaceScan())
+                      }
+                      className="flex h-5 w-5 items-center justify-center rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)]/70 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      title={faceScanProgress.paused ? t('sidebar.resumeScan') : t('sidebar.pauseScan')}
+                      aria-label={faceScanProgress.paused ? t('sidebar.resumeScan') : t('sidebar.pauseScan')}
+                    >
+                      {faceScanProgress.paused ? (
+                        <Play className="h-2.5 w-2.5 fill-current" />
+                      ) : (
+                        <Pause className="h-2.5 w-2.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void cancelFaceScan()}
+                      className="flex h-5 w-5 items-center justify-center rounded border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] cursor-pointer"
+                      title={t('sidebar.stopScan')}
+                      aria-label={t('sidebar.stopScan')}
+                    >
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                    </button>
+                  </div>
+                </div>
+                <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
+                  <div
+                    className={cn(
+                      'h-full rounded-full transition-all duration-200',
+                      faceScanProgress.paused || faceScanProgress.yielding
+                        ? 'bg-[var(--text-muted)]'
+                        : 'bg-[var(--accent)]',
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void cancelFaceScan()}
-                    className="flex h-5 w-5 items-center justify-center rounded border border-[rgba(239,68,68,0.35)] bg-[var(--danger-soft)] text-[var(--danger-text)] hover:bg-[rgba(239,68,68,0.22)] cursor-pointer"
-                    title={t('sidebar.stopScan')}
-                    aria-label={t('sidebar.stopScan')}
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                  </button>
+                    style={{ width: `${percent}%` }}
+                  />
+                </div>
+                <div className="truncate tabular-nums text-[10px] text-[var(--text-muted)]">
+                  {t('sidebar.faceScanFacesFound', { count: faceScanProgress.facesFound })}
+                  {faceScanProgress.currentFilename ? ` · ${faceScanProgress.currentFilename}` : ''}
                 </div>
               </div>
-              <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
-                <div
-                  className={cn(
-                    'h-full rounded-full transition-all duration-200',
-                    faceScanProgress.paused || faceScanProgress.yielding
-                      ? 'bg-[var(--text-muted)]'
-                      : 'bg-[var(--accent)]',
-                  )}
-                  style={{
-                    width: `${
-                      faceScanProgress.total > 0
-                        ? Math.min(
-                            100,
-                            Math.round((faceScanProgress.processed / faceScanProgress.total) * 100),
-                          )
-                        : 8
-                    }%`,
-                  }}
-                />
-              </div>
-              <div className="truncate tabular-nums text-[10px] text-[var(--text-muted)]">
-                {t('sidebar.faceScanFacesFound', { count: faceScanProgress.facesFound })}
-                {faceScanProgress.currentFilename ? ` · ${faceScanProgress.currentFilename}` : ''}
-              </div>
-            </div>
-          )}
+            )
+          })()}
 
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => openSettings(backendMode === 'tauri' && !activeModel ? 'ai' : 'general')}
+              onClick={() => openSettings('general')}
               className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-[6px] px-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Settings className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />

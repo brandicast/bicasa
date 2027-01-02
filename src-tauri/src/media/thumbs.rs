@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Cursor;
+use std::io::{Cursor, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -15,10 +15,10 @@ use sha1::{Digest, Sha1};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
-use crate::media::exif::read_exif_orientation;
+use crate::media::exif::{read_exif_orientation, read_exif_orientation_from_reader};
 use crate::plugins::crop::{self, CropPlugin};
 use crate::plugins::external;
-use crate::state::{AppState, CACHE_MARKER_FILE};
+use crate::state::{AppState, CACHE_MARKER_FILE, IO_PRIO_FOREGROUND, IO_PRIO_THUMB_BASE};
 
 const PRUNE_WRITE_BYTES_THRESHOLD: u64 = 50 * 1024 * 1024;
 const PRUNE_WRITE_FILES_THRESHOLD: u64 = 200;
@@ -267,32 +267,64 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn try_extract_exif_thumb(path: &Path, min_edge: u32) -> Option<DynamicImage> {
-    let file = fs::File::open(path).ok()?;
+/// Single-open JPEG loader for thumbnail generation:
+/// opens the file ONCE, parses EXIF orientation & embedded thumbnail from the same `BufReader`,
+/// and falls back to full decode via `Seek::rewind()` on the same handle if needed.
+fn decode_jpeg_single_open_for_thumb(path: &Path, min_edge: u32) -> Result<DynamicImage, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Failed to open {}: {}", path.display(), e))?;
     let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
-    let offset = exif
-        .get_field(exif::Tag::JPEGInterchangeFormat, exif::In::THUMBNAIL)?
-        .value
-        .get_uint(0)? as usize;
-    let length = exif
-        .get_field(exif::Tag::JPEGInterchangeFormatLength, exif::In::THUMBNAIL)?
-        .value
-        .get_uint(0)? as usize;
-    if length == 0 {
-        return None;
+
+    let mut orientation = 1u32;
+    let mut embedded: Option<DynamicImage> = None;
+    if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
+        if let Some(v) = exif
+            .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0))
+        {
+            orientation = v;
+        }
+        if let (Some(offset), Some(length)) = (
+            exif.get_field(exif::Tag::JPEGInterchangeFormat, exif::In::THUMBNAIL)
+                .and_then(|f| f.value.get_uint(0))
+                .map(|v| v as usize),
+            exif.get_field(exif::Tag::JPEGInterchangeFormatLength, exif::In::THUMBNAIL)
+                .and_then(|f| f.value.get_uint(0))
+                .map(|v| v as usize),
+        ) {
+            if length > 0 {
+                let buf = exif.buf();
+                if let Some(end) = offset.checked_add(length) {
+                    if end <= buf.len() {
+                        let slice = &buf[offset..end];
+                        if let Ok(sz) = imagesize::blob_size(slice) {
+                            if (sz.width.max(sz.height) as u32) >= min_edge {
+                                embedded =
+                                    image::load_from_memory_with_format(slice, ImageFormat::Jpeg)
+                                        .ok();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    let buf = exif.buf();
-    let end = offset.checked_add(length)?;
-    if end > buf.len() {
-        return None;
-    }
-    let slice = &buf[offset..end];
-    let sz = imagesize::blob_size(slice).ok()?;
-    if (sz.width.max(sz.height) as u32) < min_edge {
-        return None;
-    }
-    image::load_from_memory_with_format(slice, ImageFormat::Jpeg).ok()
+
+    let decoded = match embedded {
+        Some(t) => t,
+        None => {
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Failed to rewind {}: {}", path.display(), e))?;
+            image::ImageReader::new(reader)
+                .with_guessed_format()
+                .map_err(|e| format!("Failed to detect format {}: {}", path.display(), e))?
+                .decode()
+                .map_err(|e| format!("Failed to decode {}: {}", path.display(), e))?
+        }
+    };
+
+    Ok(apply_orientation(decoded, orientation))
 }
 
 /// Decodes any supported image format (built-in, TIFF, RAW, HEIC) into an EXIF-oriented `DynamicImage`.
@@ -302,18 +334,34 @@ pub fn decode_full_oriented_image(
     raw_custom_exe: Option<&str>,
     heic_custom_exe: Option<&str>,
 ) -> Result<DynamicImage, String> {
-    let orientation = read_exif_orientation(path);
-    let decoded = if external::is_raw_ext(ext_lower) {
+    if external::is_raw_ext(ext_lower) {
+        let orientation = read_exif_orientation(path);
         let jpeg = external::decode_raw_preview_bytes(path, raw_custom_exe)?;
-        image::load_from_memory(&jpeg)
-            .map_err(|e| format!("無法解析 RAW 預覽圖：{}", e))?
-    } else if external::is_heic_ext(ext_lower) {
+        let decoded = image::load_from_memory(&jpeg)
+            .map_err(|e| format!("無法解析 RAW 預覽圖：{}", e))?;
+        return Ok(apply_orientation(decoded, orientation));
+    }
+    if external::is_heic_ext(ext_lower) {
+        let orientation = read_exif_orientation(path);
         let jpeg = external::decode_heic_to_jpeg_bytes(path, heic_custom_exe)?;
-        image::load_from_memory(&jpeg)
-            .map_err(|e| format!("無法解析 HEIC 預覽圖：{}", e))?
-    } else {
-        image::open(path).map_err(|e| format!("無法解碼影像 {}：{}", path.display(), e))?
-    };
+        let decoded = image::load_from_memory(&jpeg)
+            .map_err(|e| format!("無法解析 HEIC 預覽圖：{}", e))?;
+        return Ok(apply_orientation(decoded, orientation));
+    }
+
+    // Built-in formats: SINGLE File::open -> EXIF orientation -> Seek::rewind -> full decode
+    let file = fs::File::open(path)
+        .map_err(|e| format!("無法開啟影像 {}：{}", path.display(), e))?;
+    let mut reader = std::io::BufReader::new(file);
+    let orientation = read_exif_orientation_from_reader(&mut reader);
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("無法重設影像讀取位置 {}：{}", path.display(), e))?;
+    let decoded = image::ImageReader::new(reader)
+        .with_guessed_format()
+        .map_err(|e| format!("無法辨識影像格式 {}：{}", path.display(), e))?
+        .decode()
+        .map_err(|e| format!("無法解碼影像 {}：{}", path.display(), e))?;
     Ok(apply_orientation(decoded, orientation))
 }
 
@@ -374,7 +422,8 @@ pub async fn get_or_generate_thumb(
         notify: notify.clone(),
     });
 
-    let _permit = state.thumb_gate.acquire(priority).await;
+    let effective_prio = priority.max(IO_PRIO_THUMB_BASE);
+    let _permit = state.io_budget.acquire_async(&full_path, effective_prio).await;
 
     if let Ok(bytes) = tokio::fs::read(&out_path).await {
         spawn_touch_if_stale(out_path);
@@ -394,13 +443,7 @@ pub async fn get_or_generate_thumb(
             image::load_from_memory(&frame_jpg)
                 .map_err(|e| format!("解析影片縮圖失敗：{}", e))?
         } else if recipe_json.is_none() && matches!(ext_lower.as_str(), ".jpg" | ".jpeg") {
-            let orientation = read_exif_orientation(path);
-            let decoded = match try_extract_exif_thumb(path, clamped.min(300)) {
-                Some(t) => t,
-                None => image::open(path)
-                    .map_err(|e| format!("Failed to decode {}: {}", fp, e))?,
-            };
-            apply_orientation(decoded, orientation)
+            decode_jpeg_single_open_for_thumb(path, clamped.min(300))?
         } else {
             decode_full_oriented_image(
                 path,
@@ -478,8 +521,11 @@ pub async fn get_or_generate_image_preview(
         return Ok(bytes);
     }
 
-    // Lightbox previews always jump to the front of the queue (priority 0)
-    let _permit = state.thumb_gate.acquire(0).await;
+    // Lightbox previews always jump to the front of the queue (IO_PRIO_FOREGROUND)
+    let _permit = state
+        .io_budget
+        .acquire_async(&full_path, IO_PRIO_FOREGROUND)
+        .await;
 
     let fp = full_path.clone();
     let op = out_path.clone();
@@ -566,7 +612,10 @@ pub async fn get_or_transcode_video_stream(
         notify: notify.clone(),
     });
 
-    let _permit = state.thumb_gate.acquire(0).await;
+    let _permit = state
+        .io_budget
+        .acquire_async(&full_path, IO_PRIO_FOREGROUND)
+        .await;
     if out_mp4.is_file() {
         spawn_touch_if_stale(out_mp4.clone());
         return Ok(out_mp4);
@@ -611,6 +660,240 @@ pub fn build_drag_preview_png(cache_dir: &Path, full_path: &str, mtime: i64, siz
         }
     }
     include_bytes!("../../icons/128x128.png").to_vec()
+}
+
+/// 3x5 bitmap glyphs for crisp dependency-free count pills inside multi-drag previews.
+fn digit_glyph_3x5(ch: char) -> [u8; 5] {
+    match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        _ => [0b000, 0b000, 0b000, 0b000, 0b000],
+    }
+}
+
+fn fill_rounded_rect(
+    canvas: &mut image::RgbaImage,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    color: image::Rgba<u8>,
+) {
+    let cw = canvas.width() as i32;
+    let ch = canvas.height() as i32;
+    let r = radius.max(0).min(w / 2).min(h / 2);
+    let r2 = (r as f32) * (r as f32);
+    for dy in 0..h {
+        let py = y0 + dy;
+        if py < 0 || py >= ch {
+            continue;
+        }
+        for dx in 0..w {
+            let px = x0 + dx;
+            if px < 0 || px >= cw {
+                continue;
+            }
+            let cx = if dx < r {
+                r - dx
+            } else if dx >= w - r {
+                dx - (w - r - 1)
+            } else {
+                0
+            };
+            let cy = if dy < r {
+                r - dy
+            } else if dy >= h - r {
+                dy - (h - r - 1)
+            } else {
+                0
+            };
+            if cx > 0 && cy > 0 && (cx * cx + cy * cy) as f32 > r2 {
+                continue;
+            }
+            let dst = canvas.get_pixel_mut(px as u32, py as u32);
+            let src_a = color[3] as f32 / 255.0;
+            let inv_a = 1.0 - src_a;
+            dst[0] = (color[0] as f32 * src_a + dst[0] as f32 * inv_a).round() as u8;
+            dst[1] = (color[1] as f32 * src_a + dst[1] as f32 * inv_a).round() as u8;
+            dst[2] = (color[2] as f32 * src_a + dst[2] as f32 * inv_a).round() as u8;
+            dst[3] = ((src_a + (dst[3] as f32 / 255.0) * inv_a) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn draw_card_border(
+    canvas: &mut image::RgbaImage,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    fill: image::Rgba<u8>,
+    border: image::Rgba<u8>,
+) {
+    fill_rounded_rect(canvas, x0, y0, w, h, 6, border);
+    fill_rounded_rect(canvas, x0 + 1, y0 + 1, w - 2, h - 2, 5, fill);
+}
+
+/// Builds a compact stacked-card PNG preview for dragging 1 or more files.
+/// For `count >= 2`, draws 1–2 parallel offset backing cards (`+4, +4`) and a
+/// top-right rounded pill in `accent_rgb` with dark stroke and bold white count digits.
+pub fn build_multi_drag_preview_png(
+    cache_dir: &Path,
+    full_path: &str,
+    mtime: i64,
+    size: i64,
+    count: usize,
+    accent_rgb: [u8; 3],
+) -> Vec<u8> {
+    if count <= 1 {
+        return build_drag_preview_png(cache_dir, full_path, mtime, size);
+    }
+
+    let hash = media_cache_hash(full_path, mtime, size);
+    let cached_thumb = thumb_path(cache_dir, &hash, 384, None);
+    let base_img = fs::read(&cached_thumb)
+        .ok()
+        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+        .or_else(|| image::load_from_memory(include_bytes!("../../icons/128x128.png")).ok())
+        .map(|img| resize_to_max_edge(img, 92))
+        .unwrap_or_else(|| {
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                92,
+                68,
+                image::Rgba([45, 42, 39, 255]),
+            ))
+        });
+
+    let thumb = base_img.to_rgba8();
+    let (tw, th) = thumb.dimensions();
+    let layers = if count >= 3 { 2 } else { 1 };
+    let pad_top = 10u32;
+    let pad_right = 14u32;
+    let pad_left = 4u32;
+    let pad_bottom = 4u32;
+    let offset = 4i32;
+
+    let canvas_w = pad_left + tw + (layers as u32 * offset as u32) + pad_right;
+    let canvas_h = pad_top + th + (layers as u32 * offset as u32) + pad_bottom;
+    let mut canvas = image::RgbaImage::from_pixel(canvas_w, canvas_h, image::Rgba([0, 0, 0, 0]));
+
+    let front_x = pad_left as i32;
+    let front_y = pad_top as i32;
+
+    // Backing cards parallel offset (+4, +4)
+    for i in (1..=layers).rev() {
+        let bx = front_x + i * offset;
+        let by = front_y + i * offset;
+        let shade = if i == 2 { 52 } else { 68 };
+        draw_card_border(
+            &mut canvas,
+            bx,
+            by,
+            tw as i32,
+            th as i32,
+            image::Rgba([shade, shade - 3, shade - 6, 235]),
+            image::Rgba([18, 17, 16, 220]),
+        );
+    }
+
+    // Front card soft frame + thumbnail
+    fill_rounded_rect(
+        &mut canvas,
+        front_x - 1,
+        front_y - 1,
+        tw as i32 + 2,
+        th as i32 + 2,
+        5,
+        image::Rgba([255, 255, 255, 90]),
+    );
+    image::imageops::overlay(&mut canvas, &thumb, front_x as i64, front_y as i64);
+
+    // Count pill badge at top-right of front card
+    let label = if count > 999 {
+        "999+".to_string()
+    } else {
+        count.to_string()
+    };
+    let scale = 2i32;
+    let glyph_w = 3 * scale;
+    let glyph_h = 5 * scale;
+    let gap = scale;
+    let chars: Vec<char> = label.chars().collect();
+    let text_w = chars.len() as i32 * glyph_w + (chars.len().saturating_sub(1) as i32) * gap;
+    let pill_w = (text_w + 12).max(22);
+    let pill_h = glyph_h + 8;
+    let pill_x = (front_x + tw as i32 + 6 - pill_w / 2).clamp(2, canvas_w as i32 - pill_w - 2);
+    let pill_y = (front_y - 6).max(2);
+
+    // Outer dark stroke + accent fill
+    fill_rounded_rect(
+        &mut canvas,
+        pill_x - 2,
+        pill_y - 2,
+        pill_w + 4,
+        pill_h + 4,
+        (pill_h + 4) / 2,
+        image::Rgba([15, 14, 13, 235]),
+    );
+    fill_rounded_rect(
+        &mut canvas,
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        pill_h / 2,
+        image::Rgba([accent_rgb[0], accent_rgb[1], accent_rgb[2], 255]),
+    );
+
+    // Crisp white bitmap digits
+    let start_x = pill_x + (pill_w - text_w) / 2;
+    let start_y = pill_y + (pill_h - glyph_h) / 2;
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = digit_glyph_3x5(*ch);
+        let gx = start_x + ci as i32 * (glyph_w + gap);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..3 {
+                if (bits & (1 << (2 - rx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = gx + rx * scale + sx;
+                            let py = start_y + ry as i32 * scale + sy;
+                            if px >= 0
+                                && py >= 0
+                                && (px as u32) < canvas.width()
+                                && (py as u32) < canvas.height()
+                            {
+                                canvas.put_pixel(
+                                    px as u32,
+                                    py as u32,
+                                    image::Rgba([255, 255, 255, 255]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cursor = Cursor::new(Vec::new());
+    if image::DynamicImage::ImageRgba8(canvas)
+        .write_to(&mut cursor, ImageFormat::Png)
+        .is_ok()
+    {
+        return cursor.into_inner();
+    }
+    build_drag_preview_png(cache_dir, full_path, mtime, size)
 }
 
 pub fn load_oriented_rgba(path: &Path, max_edge: u32) -> Result<(usize, usize, Vec<u8>), String> {
@@ -1602,5 +1885,69 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_jpeg_single_open_fallback_reads_valid_image() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "bicasa_thumb_single_open_{}_{}.jpg",
+            std::process::id(),
+            nanos
+        ));
+        image::RgbImage::from_pixel(64, 48, image::Rgb([10, 200, 100]))
+            .save(&path)
+            .unwrap();
+        let img = decode_jpeg_single_open_for_thumb(&path, 300).unwrap();
+        assert_eq!(img.dimensions(), (64, 48));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn build_multi_drag_preview_png_outputs_valid_pngs() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "bicasa_multi_drag_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_cache);
+
+        let single = build_multi_drag_preview_png(
+            &tmp_cache,
+            "missing_single.jpg",
+            1,
+            1,
+            1,
+            [217, 119, 6],
+        );
+        assert!(single.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let multi_two = build_multi_drag_preview_png(
+            &tmp_cache,
+            "missing_two.jpg",
+            1,
+            1,
+            2,
+            [30, 78, 121],
+        );
+        assert!(multi_two.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded_two = image::load_from_memory(&multi_two).unwrap();
+        assert!(decoded_two.width() > 60 && decoded_two.height() > 50);
+
+        let multi_many = build_multi_drag_preview_png(
+            &tmp_cache,
+            "missing_many.jpg",
+            1,
+            1,
+            128,
+            [217, 119, 6],
+        );
+        assert!(multi_many.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded_many = image::load_from_memory(&multi_many).unwrap();
+        assert!(decoded_many.width() > decoded_two.width() - 8);
+
+        let _ = fs::remove_dir_all(&tmp_cache);
     }
 }

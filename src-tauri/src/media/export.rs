@@ -392,16 +392,41 @@ pub fn compute_export_relative_path(
     }
 }
 
-/// Resolves output path conflict according to `conflict_mode`:
-/// - `"skip"` (default): returns `None` if `dest` already exists (never overwrites).
-/// - `"rename"`: appends `_1`, `_2`, ... before extension until a free path is found.
-pub fn resolve_conflict_path(dest: &Path, conflict_mode: &str) -> Option<PathBuf> {
-    if !dest.exists() {
+pub fn normalize_export_structure(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("flat") => "flat",
+        _ => "preserve_tree",
+    }
+}
+
+fn normalized_reserved_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// Resolves output path conflict according to `conflict_mode` and tracks batch-internal
+/// collisions in case-insensitive `reserved_paths`:
+/// - `"rename"`: if `dest` exists on disk OR is already in `reserved_paths`, appends `_1`, `_2`...
+/// - `"skip"`: if `dest` exists on disk, returns `None` (skipped). If `dest` does not exist on
+///   disk but collides with an earlier item in the same batch (`reserved_paths`), appends `_1`,
+///   `_2`... so two sources in different folders never silently overwrite each other.
+pub fn reserve_export_path(
+    dest: &Path,
+    conflict_mode: &str,
+    reserved_paths: &mut HashSet<String>,
+) -> Option<PathBuf> {
+    let exists_on_disk = dest.exists();
+    let base_key = normalized_reserved_key(dest);
+    let batch_collision = reserved_paths.contains(&base_key);
+
+    if !exists_on_disk && !batch_collision {
+        reserved_paths.insert(base_key);
         return Some(dest.to_path_buf());
     }
-    if conflict_mode != "rename" {
+
+    if conflict_mode != "rename" && exists_on_disk {
         return None;
     }
+
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let stem = dest
         .file_stem()
@@ -414,11 +439,22 @@ pub fn resolve_conflict_path(dest: &Path, conflict_mode: &str) -> Option<PathBuf
 
     for idx in 1..=9999u32 {
         let candidate = parent.join(format!("{}_{}{}", stem, idx, ext));
-        if !candidate.exists() {
+        let key = normalized_reserved_key(&candidate);
+        if !candidate.exists() && !reserved_paths.contains(&key) {
+            reserved_paths.insert(key);
             return Some(candidate);
         }
     }
     None
+}
+
+/// Resolves output path conflict according to `conflict_mode`:
+/// - `"skip"` (default): returns `None` if `dest` already exists (never overwrites).
+/// - `"rename"`: appends `_1`, `_2`, ... before extension until a free path is found.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn resolve_conflict_path(dest: &Path, conflict_mode: &str) -> Option<PathBuf> {
+    let mut reserved = HashSet::new();
+    reserve_export_path(dest, conflict_mode, &mut reserved)
 }
 
 fn has_non_identity_crop(recipe_json: Option<&str>) -> bool {
@@ -608,9 +644,11 @@ pub fn preview_batch_export(
     state: &AppState,
     media_ids: &[i64],
     target_dir: Option<&str>,
+    export_structure: Option<&str>,
 ) -> Result<BatchExportPreviewDto, String> {
     let conn = state.open_read_conn()?;
     let (rows, lib_roots, spans_multiple_roots) = load_export_rows(&conn, media_ids)?;
+    let structure = normalize_export_structure(export_structure);
 
     let total_files = rows.len();
     let total_bytes: u64 = rows.iter().map(|r| r.size).sum();
@@ -619,34 +657,57 @@ pub fn preview_batch_export(
         .filter(|r| r.media_type == "image" && has_non_identity_crop(r.edit_recipe_json.as_deref()))
         .count();
 
-    let sample_output_paths: Vec<String> = rows
-        .iter()
-        .take(3)
-        .filter_map(|r| {
-            let label = if spans_multiple_roots {
-                Some(r.root_label.as_str())
-            } else {
-                None
-            };
-            compute_export_relative_path(Path::new(&r.full_path), Path::new(&r.root_path), label)
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-        })
-        .collect();
-
     let internal_dirs = forbidden_internal_dirs(state);
-    let (target_valid, target_error, target_free_bytes) = match target_dir
+    let (target_valid, target_error, target_free_bytes, validated_dir) = match target_dir
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        None => (false, None, None),
+        None => (false, None, None, None),
         Some(raw) => match validate_export_target_dir(Path::new(raw), &lib_roots, &internal_dirs) {
             Ok(safe_dir) => {
                 let free = get_free_disk_bytes(&safe_dir);
-                (true, None, free)
+                (true, None, free, Some(safe_dir))
             }
-            Err(err) => (false, Some(err), None),
+            Err(err) => (false, Some(err), None, None),
         },
+    };
+
+    let sample_output_paths: Vec<String> = if structure == "flat" {
+        let mut reserved: HashSet<String> = HashSet::new();
+        let mut samples = Vec::new();
+        for r in rows.iter() {
+            let candidate = if let Some(ref base) = validated_dir {
+                base.join(&r.filename)
+            } else {
+                PathBuf::from(&r.filename)
+            };
+            let assigned = reserve_export_path(&candidate, "rename", &mut reserved);
+            if let Some(p) = assigned {
+                let display = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| r.filename.clone());
+                samples.push(display);
+                if samples.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        samples
+    } else {
+        rows.iter()
+            .take(3)
+            .filter_map(|r| {
+                let label = if spans_multiple_roots {
+                    Some(r.root_label.as_str())
+                } else {
+                    None
+                };
+                compute_export_relative_path(Path::new(&r.full_path), Path::new(&r.root_path), label)
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            })
+            .collect()
     };
 
     let has_enough_space = match target_free_bytes {
@@ -658,7 +719,7 @@ pub fn preview_batch_export(
         total_files,
         total_bytes,
         edited_count,
-        spans_multiple_roots,
+        spans_multiple_roots: spans_multiple_roots && structure != "flat",
         sample_output_paths,
         target_valid,
         target_error,
@@ -727,6 +788,7 @@ pub fn start_batch_export(
     target_dir: String,
     apply_crop_recipes: bool,
     conflict_mode: String,
+    export_structure: Option<String>,
 ) -> Result<(), String> {
     if state.storage_migration_running.load(Ordering::SeqCst) {
         return Err("ERR_STORAGE_MIGRATION_RUNNING: 資料目錄搬移進行中，請稍候再開始批次匯出".to_string());
@@ -736,6 +798,7 @@ pub fn start_batch_export(
     } else {
         "skip".to_string()
     };
+    let structure = normalize_export_structure(export_structure.as_deref()).to_string();
 
     let (rows, safe_target, spans_multiple_roots, raw_custom_exe, heic_custom_exe) = {
         let conn = state.open_read_conn()?;
@@ -811,30 +874,35 @@ pub fn start_batch_export(
         };
 
         let mut last_emit = Instant::now();
+        let mut reserved_paths: HashSet<String> = HashSet::new();
         for row in rows {
             if is_cancelled() {
                 guard.cancelled = true;
                 break;
             }
 
-            let root_label = if spans_multiple_roots {
-                Some(row.root_label.as_str())
+            let rel_path = if structure == "flat" {
+                PathBuf::from(&row.filename)
             } else {
-                None
-            };
-            let rel_path = match compute_export_relative_path(
-                Path::new(&row.full_path),
-                Path::new(&row.root_path),
-                root_label,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    guard.failed += 1;
-                    if guard.errors.len() < 20 {
-                        guard.errors.push(format!("{}：{}", row.filename, e));
+                let root_label = if spans_multiple_roots {
+                    Some(row.root_label.as_str())
+                } else {
+                    None
+                };
+                match compute_export_relative_path(
+                    Path::new(&row.full_path),
+                    Path::new(&row.root_path),
+                    root_label,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        guard.failed += 1;
+                        if guard.errors.len() < 20 {
+                            guard.errors.push(format!("{}：{}", row.filename, e));
+                        }
+                        guard.processed += 1;
+                        continue;
                     }
-                    guard.processed += 1;
-                    continue;
                 }
             };
 
@@ -850,7 +918,7 @@ pub fn start_batch_export(
                 }
             }
 
-            let Some(final_dest) = resolve_conflict_path(&base_dest, &conflict) else {
+            let Some(final_dest) = reserve_export_path(&base_dest, &conflict, &mut reserved_paths) else {
                 guard.skipped += 1;
                 guard.processed += 1;
                 continue;
@@ -1169,6 +1237,36 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert!(leftovers.is_empty(), "no .tmp files may remain after cancel: {:?}", leftovers);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn flat_mode_reserved_paths_prevent_in_batch_collision_both_modes() {
+        let base = make_temp("flat_collision");
+        assert_eq!(normalize_export_structure(None), "preserve_tree");
+        assert_eq!(normalize_export_structure(Some("preserve_tree")), "preserve_tree");
+        assert_eq!(normalize_export_structure(Some("flat")), "flat");
+        assert_eq!(normalize_export_structure(Some("FLAT")), "flat");
+
+        // In-batch collision with `skip` mode (no file on disk): second file auto-renames to _1 instead of silently dropping!
+        let mut reserved_skip = HashSet::new();
+        let p1 = reserve_export_path(&base.join("IMG_001.jpg"), "skip", &mut reserved_skip).unwrap();
+        let p2 = reserve_export_path(&base.join("img_001.JPG"), "skip", &mut reserved_skip).unwrap();
+        assert_eq!(p1, base.join("IMG_001.jpg"));
+        assert_eq!(p2, base.join("img_001_1.JPG"));
+
+        // Existing file on disk in `skip` mode: returns None (skipped)
+        fs::write(&p1, b"existing").unwrap();
+        let mut reserved_disk_skip = HashSet::new();
+        assert!(reserve_export_path(&base.join("IMG_001.jpg"), "skip", &mut reserved_disk_skip).is_none());
+
+        // Existing file on disk + in-batch collision in `rename` mode: _1 and _2
+        let mut reserved_rename = HashSet::new();
+        let r1 = reserve_export_path(&base.join("IMG_001.jpg"), "rename", &mut reserved_rename).unwrap();
+        let r2 = reserve_export_path(&base.join("IMG_001.jpg"), "rename", &mut reserved_rename).unwrap();
+        assert_eq!(r1, base.join("IMG_001_1.jpg"));
+        assert_eq!(r2, base.join("IMG_001_2.jpg"));
 
         let _ = fs::remove_dir_all(&base);
     }

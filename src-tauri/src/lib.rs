@@ -53,13 +53,27 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+    let builder = {
+        #[cfg(debug_assertions)]
+        let skip_single_instance = std::env::var("BICASA_DATA_DIR")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        #[cfg(not(debug_assertions))]
+        let skip_single_instance = false;
+
+        if skip_single_instance {
+            builder
+        } else {
+            builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }))
         }
-    }));
+    };
 
     builder
         .plugin(tauri_plugin_dialog::init())
@@ -166,6 +180,7 @@ pub fn run() {
             commands::set_gentle_bg_index,
             commands::cancel_video_transcodes,
             commands::toggle_favorite,
+            commands::batch_set_favorite,
             commands::save_edit_recipe,
             commands::reset_edit_recipe,
             commands::search_media,
@@ -176,6 +191,7 @@ pub fn run() {
             commands::save_original_copy,
             commands::copy_image_to_clipboard,
             commands::start_file_drag,
+            commands::start_files_drag,
             commands::get_plugins,
             commands::toggle_plugin,
             commands::set_plugin_executable,
@@ -210,6 +226,7 @@ pub fn run() {
             commands::rename_person,
             commands::merge_persons,
             commands::toggle_hide_person,
+            commands::set_person_favorite,
             commands::set_person_cover_face,
             commands::assign_face_to_person,
             commands::unassign_face,
@@ -217,6 +234,20 @@ pub fn run() {
             commands::query_media_by_persons,
             commands::count_media_by_persons,
             commands::scan_single_media_face,
+            commands::list_albums,
+            commands::create_album,
+            commands::rename_album,
+            commands::delete_album,
+            commands::set_album_cover,
+            commands::add_media_to_album,
+            commands::remove_media_from_album,
+            commands::list_album_media,
+            commands::list_media_albums,
+            commands::get_memories_overview,
+            commands::get_memory_media_items,
+            commands::get_memories_settings,
+            commands::set_memories_enabled,
+            commands::mark_memories_seen,
             commands::preview_batch_export,
             commands::start_batch_export,
             commands::cancel_batch_export,

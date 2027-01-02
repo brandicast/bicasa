@@ -22,7 +22,7 @@ import { localizeBackendError } from '@/i18n/localizeBackend'
 import { backend, pickDirectoryDialog } from '@/lib/backend'
 import { cn, formatFileSize } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
-import type { BatchExportPreview } from '@/types/bicasa'
+import type { BatchExportPreview, ExportStructure } from '@/types/bicasa'
 
 export function BatchExportModal() {
   const t = useT()
@@ -38,6 +38,7 @@ export function BatchExportModal() {
   const [targetDir, setTargetDir] = useState('')
   const [applyCropRecipes, setApplyCropRecipes] = useState(false)
   const [conflictMode, setConflictMode] = useState<'skip' | 'rename'>('skip')
+  const [exportStructure, setExportStructure] = useState<ExportStructure>('preserve_tree')
   const [preview, setPreview] = useState<BatchExportPreview | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
@@ -53,6 +54,7 @@ export function BatchExportModal() {
     if (!isDone) {
       setApplyCropRecipes(false)
       setConflictMode('skip')
+      setExportStructure('preserve_tree')
     }
   }, [open, isRunning, isDone])
 
@@ -65,7 +67,10 @@ export function BatchExportModal() {
         totalBytes: mediaIds.length * 6 * 1024 * 1024,
         editedCount: 0,
         spansMultipleRoots: false,
-        sampleOutputPaths: ['2026\\京都旅行\\IMG_001.jpg'],
+        sampleOutputPaths:
+          exportStructure === 'flat'
+            ? ['DSC04812_法觀寺暮色.jpg', 'DSC04825_鴨川散步.jpg', 'DSC04812_法觀寺暮色_1.jpg']
+            : ['2026\\京都旅行\\DSC04812_法觀寺暮色.jpg', '2026\\京都旅行\\DSC04825_鴨川散步.jpg'],
         targetValid: targetDir.trim().length > 0 && !targetDir.trim().startsWith('\\\\'),
         targetError: targetDir.trim().startsWith('\\\\')
           ? t('batchExport.mockUncBlocked')
@@ -82,7 +87,7 @@ export function BatchExportModal() {
       setPreviewLoading(true)
       setPreviewError(null)
       void backend
-        .previewBatchExport(numericIds, targetDir.trim() || null)
+        .previewBatchExport(numericIds, targetDir.trim() || null, exportStructure)
         .then((res) => {
           if (!cancelled) setPreview(res)
         })
@@ -98,7 +103,7 @@ export function BatchExportModal() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [open, backendMode, mediaIds, targetDir, isRunning, isDone, t])
+  }, [open, backendMode, mediaIds, targetDir, exportStructure, isRunning, isDone, t])
 
   const handleBrowse = async () => {
     const picked = await pickDirectoryDialog(t('batchExport.pickTargetTitle'), targetDir || undefined)
@@ -122,6 +127,7 @@ export function BatchExportModal() {
         targetDir: targetDir.trim(),
         applyCropRecipes,
         conflictMode,
+        exportStructure,
       })
     } catch (err) {
       pushToast(t('toast.batchExportStartFailed', { error: localizeBackendError(err, t) }), 'error')
@@ -424,6 +430,49 @@ export function BatchExportModal() {
                     </div>
                   </div>
                 </label>
+
+                <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+                  <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                    {t('batchExport.structureTitle')}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setExportStructure('preserve_tree')}
+                      className={cn(
+                        'rounded-[7px] border px-2.5 py-2 text-left text-[11px] transition-colors cursor-pointer',
+                        exportStructure === 'preserve_tree'
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]',
+                      )}
+                    >
+                      <div className="font-medium">{t('batchExport.structurePreserveTitle')}</div>
+                      <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                        {t('batchExport.structurePreserveDesc')}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExportStructure('flat')}
+                      className={cn(
+                        'rounded-[7px] border px-2.5 py-2 text-left text-[11px] transition-colors cursor-pointer',
+                        exportStructure === 'flat'
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]',
+                      )}
+                    >
+                      <div className="font-medium">{t('batchExport.structureFlatTitle')}</div>
+                      <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                        {t('batchExport.structureFlatDesc')}
+                      </div>
+                    </button>
+                  </div>
+                  {exportStructure === 'flat' && (
+                    <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      {t('batchExport.flatCollisionHint')}
+                    </p>
+                  )}
+                </div>
 
                 <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
                   <div className="text-[12px] font-medium text-[var(--text-primary)]">{t('batchExport.conflictTitle')}</div>

@@ -6,7 +6,9 @@ import {
   Merge,
   Pencil,
   ScanFace,
+  Search,
   Settings,
+  Star,
   Users,
   X,
 } from 'lucide-react'
@@ -25,6 +27,9 @@ import { backend } from '@/lib/backend'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 
+const PEOPLE_PAGE_SIZE = 120
+const MERGE_CANDIDATE_LIMIT = 60
+
 export function PeopleView() {
   const t = useT()
   const backendMode = useBicasaStore((s) => s.backendMode)
@@ -37,6 +42,7 @@ export function PeopleView() {
   const faceScanProgress = useBicasaStore((s) => s.faceScanProgress)
   const selectedPersonIds = useBicasaStore((s) => s.selectedPersonIds)
   const personFilterMode = useBicasaStore((s) => s.personFilterMode)
+  const pendingRenameMerge = useBicasaStore((s) => s.pendingRenameMerge)
 
   const startFaceScan = useBicasaStore((s) => s.startFaceScan)
   const openSettings = useBicasaStore((s) => s.openSettings)
@@ -51,18 +57,35 @@ export function PeopleView() {
   const renamePerson = useBicasaStore((s) => s.renamePerson)
   const mergePersons = useBicasaStore((s) => s.mergePersons)
   const toggleHidePerson = useBicasaStore((s) => s.toggleHidePerson)
+  const togglePersonFavorite = useBicasaStore((s) => s.togglePersonFavorite)
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const lastScrollTopRef = useRef(savedPeopleScrollOffset)
   const hasRestoredScrollRef = useRef(false)
+  const pendingScrollLockRef = useRef<number | null>(null)
+  const prevPendingRenameMergeRef = useRef(pendingRenameMerge)
+  const prevMergeSourceIdRef = useRef<string | null>(null)
+  const prevEditingIdRef = useRef<string | null>(null)
+  const prevVisibleCountRef = useRef(0)
 
   const [editingId, setEditingId] = useState<string | null>(null)
   const [nameDraft, setNameDraft] = useState('')
   const [mergeSourceId, setMergeSourceId] = useState<string | null>(null)
   const [mergeTargetId, setMergeTargetId] = useState<string>('')
+  const [mergeQuery, setMergeQuery] = useState('')
+  const [peopleQuery, setPeopleQuery] = useState('')
+  const [visibleLimit, setVisibleLimit] = useState(PEOPLE_PAGE_SIZE)
   const [multiSelectMode, setMultiSelectMode] = useState(false)
   const [matchCount, setMatchCount] = useState<number>(0)
   const [isCounting, setIsCounting] = useState(false)
+  const loadMoreRef = useRef<HTMLDivElement>(null)
+
+  const lockScrollPosition = () => {
+    const el = scrollRef.current
+    const top = el ? el.scrollTop : lastScrollTopRef.current
+    pendingScrollLockRef.current = top
+    lastScrollTopRef.current = top
+  }
 
   // Seamlessly cluster any Phase 3A unassigned faces upon entering People view (no rescan needed)
   useEffect(() => {
@@ -126,13 +149,78 @@ export function PeopleView() {
     setMatchCount(cnt)
   }, [backendMode, selectedPersonIds, personFilterMode, mediaItems])
 
-  const hiddenCount = persons.filter((p) => p.isHidden).length
-  const visiblePersons = showHiddenPersons ? persons : persons.filter((p) => !p.isHidden)
-  const mergeSource = mergeSourceId ? persons.find((p) => p.id === mergeSourceId) ?? null : null
-  const mergeCandidates = persons.filter((p) => p.id !== mergeSourceId)
-  const selectedPersons = selectedPersonIds
-    .map((id) => persons.find((p) => p.id === id))
-    .filter((p): p is NonNullable<typeof p> => Boolean(p))
+  const hiddenCount = useMemo(
+    () => persons.reduce((acc, p) => (p.isHidden ? acc + 1 : acc), 0),
+    [persons],
+  )
+  const visiblePersons = useMemo(
+    () => (showHiddenPersons ? persons : persons.filter((p) => !p.isHidden)),
+    [persons, showHiddenPersons],
+  )
+  const filteredPersons = useMemo(() => {
+    const q = peopleQuery.trim().toLowerCase()
+    if (!q) return visiblePersons
+    return visiblePersons.filter((p) => {
+      const localized = localizePersonName(p.name, p.isUnnamed, t).toLowerCase()
+      return localized.includes(q) || p.name.toLowerCase().includes(q)
+    })
+  }, [visiblePersons, peopleQuery, t])
+  const pagedPersons = useMemo(
+    () => filteredPersons.slice(0, visibleLimit),
+    [filteredPersons, visibleLimit],
+  )
+  const hasMorePersons = filteredPersons.length > pagedPersons.length
+
+  const mergeSource = useMemo(
+    () => (mergeSourceId ? persons.find((p) => p.id === mergeSourceId) ?? null : null),
+    [persons, mergeSourceId],
+  )
+  const mergeCandidates = useMemo(() => {
+    if (!mergeSourceId) return []
+    const q = mergeQuery.trim().toLowerCase()
+    const base = persons.filter((p) => {
+      if (p.id === mergeSourceId) return false
+      if (!q) return true
+      const localized = localizePersonName(p.name, p.isUnnamed, t).toLowerCase()
+      return localized.includes(q) || p.name.toLowerCase().includes(q)
+    })
+    base.sort((a, b) => {
+      if (a.isUnnamed !== b.isUnnamed) return a.isUnnamed ? 1 : -1
+      const diff = (photoCountByPerson.get(b.id) ?? 0) - (photoCountByPerson.get(a.id) ?? 0)
+      if (diff !== 0) return diff
+      return Number(a.id) - Number(b.id)
+    })
+    return base
+  }, [persons, mergeSourceId, mergeQuery, photoCountByPerson, t])
+  const displayedMergeCandidates = useMemo(
+    () => mergeCandidates.slice(0, MERGE_CANDIDATE_LIMIT),
+    [mergeCandidates],
+  )
+  const selectedPersons = useMemo(
+    () =>
+      selectedPersonIds
+        .map((id) => persons.find((p) => p.id === id))
+        .filter((p): p is NonNullable<typeof p> => Boolean(p)),
+    [selectedPersonIds, persons],
+  )
+
+  // Auto-load next batch when scrolling near the bottom sentinel
+  useEffect(() => {
+    if (!hasMorePersons) return
+    const sentinel = loadMoreRef.current
+    const root = scrollRef.current
+    if (!sentinel || !root || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleLimit((prev) => prev + PEOPLE_PAGE_SIZE)
+        }
+      },
+      { root, rootMargin: '200px' },
+    )
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [hasMorePersons, pagedPersons.length])
 
   const activeModel = aiModels.find((m) => m.active) ?? null
   const scannedImages = faceScanCounts?.scannedImages ?? 0
@@ -163,6 +251,51 @@ export function PeopleView() {
     }
   }, [visiblePersons.length, savedPeopleScrollOffset])
 
+  // Preserve scrollTop across merge dialog open/close, rename edit close, and person removal
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+
+    const renameMergeChanged = prevPendingRenameMergeRef.current !== pendingRenameMerge
+    const mergeDialogChanged = prevMergeSourceIdRef.current !== mergeSourceId
+    const editingChanged = prevEditingIdRef.current !== editingId
+    const countChanged = prevVisibleCountRef.current !== visiblePersons.length
+
+    prevPendingRenameMergeRef.current = pendingRenameMerge
+    prevMergeSourceIdRef.current = mergeSourceId
+    prevEditingIdRef.current = editingId
+    prevVisibleCountRef.current = visiblePersons.length
+
+    if (
+      pendingScrollLockRef.current === null &&
+      (renameMergeChanged || mergeDialogChanged || editingChanged || countChanged) &&
+      lastScrollTopRef.current > 0
+    ) {
+      pendingScrollLockRef.current = lastScrollTopRef.current
+    }
+
+    if (pendingScrollLockRef.current === null) return
+
+    const target = pendingScrollLockRef.current
+    const applyClamped = () => {
+      const container = scrollRef.current
+      if (!container) return
+      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
+      const clamped = Math.min(Math.max(0, target), maxScroll)
+      container.scrollTop = clamped
+      lastScrollTopRef.current = clamped
+    }
+
+    applyClamped()
+    const rafId = window.requestAnimationFrame(() => {
+      applyClamped()
+      pendingScrollLockRef.current = null
+    })
+    return () => {
+      window.cancelAnimationFrame(rafId)
+    }
+  }, [visiblePersons.length, mergeSourceId, pendingRenameMerge, editingId])
+
   // Persist last scroll offset on unmount (when navigating to detail/filter)
   useEffect(() => {
     return () => {
@@ -191,9 +324,10 @@ export function PeopleView() {
       <div
         ref={scrollRef}
         onScroll={(e) => {
+          if (pendingScrollLockRef.current !== null) return
           lastScrollTopRef.current = e.currentTarget.scrollTop
         }}
-        className="flex-1 overflow-y-auto px-6 py-5 pb-24"
+        className="flex-1 overflow-y-auto px-6 py-5 pb-24 [overflow-anchor:none]"
       >
         {/* Header */}
         <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
@@ -208,7 +342,29 @@ export function PeopleView() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {visiblePersons.length > 0 && (
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <input
+                  type="text"
+                  value={peopleQuery}
+                  onChange={(e) => setPeopleQuery(e.target.value)}
+                  placeholder={t('people.searchPlaceholder')}
+                  className="h-8 w-44 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] pl-8 pr-7 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
+                />
+                {peopleQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setPeopleQuery('')}
+                    className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    aria-label={t('people.clearSearch')}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
             {visiblePersons.length >= 2 && (
               <Button
                 variant={isSelecting ? 'primary' : 'default'}
@@ -256,6 +412,8 @@ export function PeopleView() {
                     <img
                       src={p.coverAvatarUrl}
                       alt={label}
+                      loading="lazy"
+                      decoding="async"
                       className="h-5 w-5 rounded-full object-cover"
                     />
                   ) : (
@@ -437,10 +595,25 @@ export function PeopleView() {
               </>
             )}
           </div>
+        ) : filteredPersons.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-sidebar)]/40 px-6 py-16 text-center">
+            <p className="text-[13px] text-[var(--text-secondary)]">
+              {t('people.noSearchMatches', { query: peopleQuery })}
+            </p>
+            <Button
+              variant="default"
+              size="sm"
+              className="mt-3"
+              onClick={() => setPeopleQuery('')}
+            >
+              {t('people.clearSearch')}
+            </Button>
+          </div>
         ) : (
           /* Circular Portrait Grid */
+          <>
           <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-            {visiblePersons.map((person) => {
+            {pagedPersons.map((person) => {
               const count = photoCountByPerson.get(person.id) ?? 0
               const isEditing = editingId === person.id
               const isChecked = selectedPersonIds.includes(person.id)
@@ -483,14 +656,53 @@ export function PeopleView() {
                   </button>
 
                   {/* Quick hover actions (top-right) */}
-                  <div className="absolute right-2 top-2 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                  <div
+                    className={cn(
+                      'absolute right-2 top-2 z-10 flex items-center gap-0.5 transition-opacity',
+                      person.isFavorite
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover:opacity-100',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        lockScrollPosition()
+                        togglePersonFavorite(person.id)
+                      }}
+                      className={cn(
+                        'flex h-6 w-6 items-center justify-center rounded-[5px] hover:bg-[var(--bg-chip)] cursor-pointer transition-colors',
+                        person.isFavorite
+                          ? 'text-[var(--accent)]'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] opacity-0 group-hover:opacity-100',
+                      )}
+                      title={
+                        person.isFavorite
+                          ? t('people.unfavoriteTitle')
+                          : t('people.favoriteTitle')
+                      }
+                      aria-label={
+                        person.isFavorite
+                          ? t('people.unfavoriteTitle')
+                          : t('people.favoriteTitle')
+                      }
+                    >
+                      <Star
+                        className={cn('h-3 w-3', person.isFavorite && 'fill-current')}
+                      />
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
+                        lockScrollPosition()
                         setEditingId(person.id)
                         setNameDraft(person.isUnnamed ? '' : person.name)
                       }}
-                      className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className={cn(
+                        'flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer transition-opacity',
+                        person.isFavorite && 'opacity-0 group-hover:opacity-100',
+                      )}
                       title={t('people.renameTitle')}
                     >
                       <Pencil className="h-3 w-3" />
@@ -498,18 +710,29 @@ export function PeopleView() {
                     <button
                       type="button"
                       onClick={() => {
+                        lockScrollPosition()
+                        setMergeQuery('')
                         setMergeSourceId(person.id)
                         setMergeTargetId(persons.find((p) => p.id !== person.id)?.id ?? '')
                       }}
-                      className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className={cn(
+                        'flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer transition-opacity',
+                        person.isFavorite && 'opacity-0 group-hover:opacity-100',
+                      )}
                       title={t('people.mergeTitle')}
                     >
                       <Merge className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
-                      onClick={() => toggleHidePerson(person.id)}
-                      className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer"
+                      onClick={() => {
+                        lockScrollPosition()
+                        toggleHidePerson(person.id)
+                      }}
+                      className={cn(
+                        'flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-chip)] hover:text-[var(--text-primary)] cursor-pointer transition-opacity',
+                        person.isFavorite && 'opacity-0 group-hover:opacity-100',
+                      )}
                       title={person.isHidden ? t('people.unhideTitle') : t('people.hideTitle')}
                     >
                       {person.isHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
@@ -536,6 +759,8 @@ export function PeopleView() {
                       <img
                         src={person.coverAvatarUrl}
                         alt={displayName}
+                        loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-cover"
                       />
                     ) : (
@@ -563,6 +788,7 @@ export function PeopleView() {
                       submitTitle={t('grid.saveNameTitle')}
                       className="w-full"
                       onSubmitText={(val) => {
+                        lockScrollPosition()
                         const trimmed = val.trim()
                         if (trimmed || !person.isUnnamed) {
                           if (person.isUnnamed || trimmed !== person.name) {
@@ -572,10 +798,14 @@ export function PeopleView() {
                         setEditingId(null)
                       }}
                       onSelectPerson={(cand) => {
+                        lockScrollPosition()
                         renamePerson(person.id, cand.name, { preferredTargetId: cand.id })
                         setEditingId(null)
                       }}
-                      onCancel={() => setEditingId(null)}
+                      onCancel={() => {
+                        lockScrollPosition()
+                        setEditingId(null)
+                      }}
                     />
                   ) : person.isUnnamed ? (
                     <button
@@ -609,12 +839,41 @@ export function PeopleView() {
               )
             })}
           </div>
+          {hasMorePersons && (
+            <div ref={loadMoreRef} className="mt-6 flex justify-center">
+              <Button
+                variant="default"
+                size="sm"
+                onClick={() => {
+                  lockScrollPosition()
+                  setVisibleLimit((prev) => prev + PEOPLE_PAGE_SIZE)
+                }}
+              >
+                {t('people.loadMore', {
+                  shown: pagedPersons.length.toLocaleString(),
+                  total: filteredPersons.length.toLocaleString(),
+                })}
+              </Button>
+            </div>
+          )}
+          </>
         )}
       </div>
 
       {/* Merge Person Dialog */}
-      <Dialog open={Boolean(mergeSource)} onOpenChange={(o) => !o && setMergeSourceId(null)}>
-        <DialogContent className="max-w-md">
+      <Dialog
+        open={Boolean(mergeSource)}
+        onOpenChange={(o) => {
+          if (!o) {
+            lockScrollPosition()
+            setMergeSourceId(null)
+          }
+        }}
+      >
+        <DialogContent
+          className="max-w-md"
+          onCloseAutoFocus={(e) => e.preventDefault()}
+        >
           <DialogHeader>
             <DialogTitle>{t('people.mergeDialogTitle')}</DialogTitle>
             <DialogDescription>
@@ -626,57 +885,100 @@ export function PeopleView() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 px-5 pb-5">
-            <div className="max-h-60 space-y-1.5 overflow-y-auto">
-              {mergeCandidates.map((cand) => {
-                const candName = localizePersonName(cand.name, cand.isUnnamed, t)
-                return (
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={mergeQuery}
+                onChange={(e) => setMergeQuery(e.target.value)}
+                placeholder={t('people.mergeSearchPlaceholder')}
+                className="h-8 w-full rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] pl-8 pr-7 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
+              />
+              {mergeQuery && (
                 <button
-                  key={cand.id}
                   type="button"
-                  onClick={() => setMergeTargetId(cand.id)}
-                  className={cn(
-                    'flex w-full items-center gap-3 rounded-[8px] border p-2 text-left transition-colors cursor-pointer',
-                    mergeTargetId === cand.id
-                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)]',
-                  )}
+                  onClick={() => setMergeQuery('')}
+                  className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  aria-label={t('people.clearSearch')}
                 >
-                  {cand.coverAvatarUrl ? (
-                    <img
-                      src={cand.coverAvatarUrl}
-                      alt={candName}
-                      className="h-9 w-9 rounded-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)]">
-                      {t('grid.personShort')}
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                      {candName}
-                    </div>
-                    <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                      {(() => {
-                        const c = photoCountByPerson.get(cand.id) ?? 0
-                        return t(c === 1 ? 'people.photoCountOne' : 'people.photoCount', {
-                          count: c.toLocaleString(),
-                        })
-                      })()}
-                    </div>
-                  </div>
+                  <X className="h-3 w-3" />
                 </button>
-                )
-              })}
+              )}
             </div>
+            <div className="max-h-60 space-y-1.5 overflow-y-auto">
+              {displayedMergeCandidates.length === 0 ? (
+                <div className="py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  {t('people.mergeSearchEmpty')}
+                </div>
+              ) : (
+                displayedMergeCandidates.map((cand) => {
+                  const candName = localizePersonName(cand.name, cand.isUnnamed, t)
+                  return (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      onClick={() => setMergeTargetId(cand.id)}
+                      className={cn(
+                        'flex w-full items-center gap-3 rounded-[8px] border p-2 text-left transition-colors cursor-pointer',
+                        mergeTargetId === cand.id
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)]',
+                      )}
+                    >
+                      {cand.coverAvatarUrl ? (
+                        <img
+                          src={cand.coverAvatarUrl}
+                          alt={candName}
+                          loading="lazy"
+                          decoding="async"
+                          className="h-9 w-9 rounded-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)]">
+                          {t('grid.personShort')}
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                          {candName}
+                        </div>
+                        <div className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                          {(() => {
+                            const c = photoCountByPerson.get(cand.id) ?? 0
+                            return t(c === 1 ? 'people.photoCountOne' : 'people.photoCount', {
+                              count: c.toLocaleString(),
+                            })
+                          })()}
+                        </div>
+                      </div>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+            {mergeCandidates.length > MERGE_CANDIDATE_LIMIT && (
+              <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                {t('people.mergeSearchTruncated', {
+                  shown: MERGE_CANDIDATE_LIMIT,
+                  total: mergeCandidates.length.toLocaleString(),
+                })}
+              </p>
+            )}
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setMergeSourceId(null)}>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  lockScrollPosition()
+                  setMergeSourceId(null)
+                }}
+              >
                 {t('common.cancel')}
               </Button>
               <Button
                 variant="primary"
                 disabled={!mergeSourceId || !mergeTargetId}
                 onClick={() => {
+                  lockScrollPosition()
                   if (mergeSourceId && mergeTargetId) {
                     mergePersons(mergeSourceId, mergeTargetId)
                   }

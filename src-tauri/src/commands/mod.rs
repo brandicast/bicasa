@@ -9,12 +9,12 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::ai::{cluster, models, pipeline, runtime, worker};
 use crate::db::queries::{
-    self, BatchRemovePersonMediaResultDto, FaceScanCountsDto, FolderAncestorDto, FolderCountDto,
-    FolderDto, LibraryRootDto, LibraryRootStatusDto, LibraryStatsDto, MediaFaceDto, MediaItemDto,
-    PersonDto, PersonFaceThumbDto, PersonMediaQueryResult, RelocateFolderResultDto,
-    RelocateRootResultDto,
+    self, AlbumDto, BatchRemovePersonMediaResultDto, FaceScanCountsDto, FolderAncestorDto,
+    FolderCountDto, FolderDto, LibraryRootDto, LibraryRootStatusDto, LibraryStatsDto,
+    MediaFaceDto, MediaItemDto, PersonDto, PersonFaceThumbDto, PersonMediaQueryResult,
+    RelocateFolderResultDto, RelocateRootResultDto,
 };
-use crate::media::{export, scanner, thumbs};
+use crate::media::{export, memories, scanner, thumbs};
 use crate::plugins::{self, crop, PluginManifestDto};
 use crate::state::AppState;
 
@@ -52,57 +52,80 @@ pub fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
 }
 
 #[tauri::command]
-pub fn get_library_roots(state: State<'_, Arc<AppState>>) -> Result<Vec<LibraryRootDto>, String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::list_library_roots(&conn)
+pub async fn get_library_roots(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<LibraryRootDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_library_roots(&conn)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn add_library_root(
+pub async fn add_library_root(
     path: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LibraryRootDto, String> {
-    let root = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        queries::insert_library_root(&conn, &path)?
-    };
-    if let Some(rfid) = root.root_folder_id {
-        let _ = scanner::scan_folder_shallow(&state, rfid, false);
-    }
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::list_library_roots(&conn)?
-        .into_iter()
-        .find(|r| r.id == root.id)
-        .ok_or_else(|| "Root not found".to_string())
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let root = {
+            let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            queries::insert_library_root(&conn, &path)?
+        };
+        if let Some(rfid) = root.root_folder_id {
+            let _ = scanner::scan_folder_shallow(&st, rfid, false);
+        }
+        let conn = st.open_read_conn()?;
+        queries::list_library_roots(&conn)?
+            .into_iter()
+            .find(|r| r.id == root.id)
+            .ok_or_else(|| "Root not found".to_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn remove_library_root(root_id: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let orphan_thumbs = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        queries::remove_library_root(&conn, root_id)?
-    };
-    if !orphan_thumbs.is_empty() {
-        pipeline::delete_orphan_face_thumbs(&state.current_face_thumbs_dir(), &orphan_thumbs);
-    }
-    Ok(())
+pub async fn remove_library_root(
+    root_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let orphan_thumbs = st.with_write_conn(|conn| {
+            let res = queries::remove_library_root(conn, root_id)?;
+            st.bump_persons_delete_gen();
+            Ok(res)
+        })?;
+        st.invalidate_protocol_cache_all();
+        if !orphan_thumbs.is_empty() {
+            pipeline::delete_orphan_face_thumbs(&st.current_face_thumbs_dir(), &orphan_thumbs);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
 pub async fn check_library_roots_availability(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<LibraryRootStatusDto>, String> {
-    let roots = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        queries::list_library_roots(&conn)?
-    };
-    if roots.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    tokio::task::spawn_blocking(move || {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<LibraryRootStatusDto>, String> {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
+
+        let roots = {
+            let conn = st.open_read_conn()?;
+            queries::list_library_roots(&conn)?
+        };
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let probes: Vec<(LibraryRootDto, mpsc::Receiver<bool>)> = roots
             .into_iter()
@@ -133,10 +156,10 @@ pub async fn check_library_roots_availability(
                 status: status.to_string(),
             });
         }
-        statuses
+        Ok(statuses)
     })
     .await
-    .map_err(|e| format!("檢查圖庫根目錄連線失敗：{}", e))
+    .map_err(|e| format!("檢查圖庫根目錄連線失敗：{}", e))?
 }
 
 pub(crate) fn relocate_library_root_inner(
@@ -274,7 +297,9 @@ pub(crate) fn relocate_library_root_inner(
     state.subtree_gen.fetch_add(1, Ordering::SeqCst);
     state.cancel_all_video_transcodes();
 
-    queries::relocate_library_root_tx(&conn, root_id, &new_norm)
+    let res = queries::relocate_library_root_tx(&conn, root_id, &new_norm)?;
+    state.invalidate_protocol_cache_all();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -472,7 +497,9 @@ pub(crate) fn relocate_folder_inner(
     state.subtree_gen.fetch_add(1, Ordering::SeqCst);
     state.cancel_all_video_transcodes();
 
-    queries::relocate_folder_tx(&conn, folder_id, &new_norm)
+    let res = queries::relocate_folder_tx(&conn, folder_id, &new_norm)?;
+    state.invalidate_protocol_cache_all();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -529,25 +556,40 @@ pub(crate) fn validate_open_folder_target(
 }
 
 #[tauri::command]
-pub fn open_folder_in_explorer(
+pub async fn open_folder_in_explorer(
     folder_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let safe_dir = {
-        let conn = state.open_read_conn()?;
-        validate_open_folder_target(&conn, folder_id)?
-    };
-    crate::storage::open_dir_in_explorer(&safe_dir)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let safe_dir = {
+            let conn = st.open_read_conn()?;
+            validate_open_folder_target(&conn, folder_id)?
+        };
+        crate::storage::open_dir_in_explorer(&safe_dir)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn batch_remove_media_from_person(
+pub async fn batch_remove_media_from_person(
     person_id: i64,
     media_ids: Vec<i64>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<BatchRemovePersonMediaResultDto, String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::batch_remove_media_from_person(&conn, person_id, &media_ids)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        st.with_write_conn(|conn| {
+            let res = queries::batch_remove_media_from_person(conn, person_id, &media_ids)?;
+            if res.person_deleted {
+                st.bump_persons_delete_gen();
+            }
+            Ok(res)
+        })
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -564,60 +606,81 @@ pub async fn backup_database_to_path(
 }
 
 #[tauri::command]
-pub fn get_folder_children(
+pub async fn get_folder_children(
     folder_id: Option<i64>,
     force_refresh: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<FolderDto>, String> {
     let force = force_refresh.unwrap_or(false);
-    match folder_id {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || match folder_id {
         None => {
             let roots = {
-                let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                let conn = st.open_read_conn()?;
                 queries::list_root_folders(&conn)?
             };
+            let mut scanned_any = false;
             // Lazily scan first level of each root folder if never scanned yet
             for r in &roots {
                 if force || r.last_scanned_at.is_none() {
-                    let _ = scanner::scan_folder_shallow(&state, r.id, force);
+                    scanned_any = true;
+                    let _ = scanner::scan_folder_shallow(&st, r.id, force);
                 }
             }
-            let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            if !scanned_any {
+                return Ok(roots);
+            }
+            let conn = st.open_read_conn()?;
             queries::list_root_folders(&conn)
         }
         Some(fid) => {
-            let (children, _) = scanner::scan_folder_shallow(&state, fid, force)?;
+            let (children, _) = scanner::scan_folder_shallow(&st, fid, force)?;
             Ok(children)
         }
-    }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn get_folder_ancestors(
+pub async fn get_folder_ancestors(
     folder_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<FolderAncestorDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::get_folder_ancestors(&conn, folder_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::get_folder_ancestors(&conn, folder_id)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn refresh_folder(
+pub async fn refresh_folder(
     folder_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<RefreshFolderResult, String> {
-    let out = scanner::refresh_folder_with_cleanup(&state, folder_id)?;
-    Ok(RefreshFolderResult {
-        children: out.children,
-        updated_count: out.updated_count,
-        removed: out.removed,
-        parent_folder_id: out.parent_folder_id,
-        folder_name: out.folder_name,
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let out = scanner::refresh_folder_with_cleanup(&st, folder_id)?;
+        if out.removed || out.updated_count > 0 {
+            st.invalidate_protocol_cache_all();
+        }
+        Ok(RefreshFolderResult {
+            children: out.children,
+            updated_count: out.updated_count,
+            removed: out.removed,
+            parent_folder_id: out.parent_folder_id,
+            folder_name: out.folder_name,
+        })
     })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn get_media_list(
+pub async fn get_media_list(
     scope: String,
     folder_id: Option<i64>,
     include_subfolders: Option<bool>,
@@ -625,24 +688,31 @@ pub fn get_media_list(
     limit: Option<i64>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<MediaItemDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::list_media(
-        &conn,
-        &scope,
-        folder_id,
-        include_subfolders.unwrap_or(false),
-        sort_by.as_deref().unwrap_or("date-desc"),
-        limit.unwrap_or(5000).clamp(1, 20000),
-    )
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_media(
+            &conn,
+            &scope,
+            folder_id,
+            include_subfolders.unwrap_or(false),
+            sort_by.as_deref().unwrap_or("date-desc"),
+            limit.unwrap_or(5000).clamp(1, 20000),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
 pub fn start_index_root(
     root_id: i64,
+    mode: Option<String>,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    scanner::spawn_background_index_root(app, state.inner().clone(), root_id);
+    let resolved_mode = mode.unwrap_or_else(|| "quick".to_string());
+    scanner::spawn_background_index_root(app, state.inner().clone(), root_id, resolved_mode);
     Ok(())
 }
 
@@ -687,7 +757,7 @@ pub fn set_gentle_bg_index(
     state.gentle_index_enabled.store(enabled, Ordering::SeqCst);
     if enabled {
         scanner::spawn_gentle_background_indexer(app, state.inner().clone());
-    } else {
+    } else if !state.gentle_index_running.load(Ordering::SeqCst) {
         use tauri::Emitter;
         let _ = app.emit(
             "gentle-index-status",
@@ -720,38 +790,77 @@ pub fn toggle_favorite(media_id: i64, state: State<'_, Arc<AppState>>) -> Result
 }
 
 #[tauri::command]
+pub async fn batch_set_favorite(
+    media_ids: Vec<i64>,
+    is_favorite: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let updated = st.with_write_conn(|conn| {
+            queries::batch_set_media_favorite(conn, &media_ids, is_favorite)
+        })?;
+        for id in &media_ids {
+            st.invalidate_protocol_cache_media(*id);
+        }
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
 pub fn save_edit_recipe(
     media_id: i64,
     steps_json: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::save_edit_recipe(&conn, media_id, &steps_json)
+    let res = queries::save_edit_recipe(&conn, media_id, &steps_json);
+    if res.is_ok() {
+        state.invalidate_protocol_cache_media(media_id);
+    }
+    res
 }
 
 #[tauri::command]
 pub fn reset_edit_recipe(media_id: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::reset_edit_recipe(&conn, media_id)
+    let res = queries::reset_edit_recipe(&conn, media_id);
+    if res.is_ok() {
+        state.invalidate_protocol_cache_media(media_id);
+    }
+    res
 }
 
 #[tauri::command]
-pub fn search_media(
+pub async fn search_media(
     query: String,
     limit: Option<i64>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<MediaItemDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::search_media_fts(&conn, &query, limit.unwrap_or(40).clamp(1, 200))
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::search_media_fts(&conn, &query, limit.unwrap_or(40).clamp(1, 200))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
-#[tauri::command]
-pub fn get_cache_settings(state: State<'_, Arc<AppState>>) -> Result<thumbs::CacheStats, String> {
-    let current = state.current_cache_dir();
-    let default = state.default_storage_dir.join("cache");
-    let (file_count, total_bytes) = thumbs::compute_cache_stats(&current);
+fn get_cache_settings_inner(
+    st: &AppState,
+    include_stats: bool,
+) -> Result<thumbs::CacheStats, String> {
+    let current = st.current_cache_dir();
+    let default = st.default_storage_dir.join("cache");
+    let (file_count, total_bytes) = if include_stats {
+        thumbs::compute_cache_stats(&current)
+    } else {
+        (0, 0)
+    };
     let limit_gb = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = st.open_read_conn()?;
         queries::get_setting(&conn, "cache_limit_gb")?
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(8)
@@ -766,6 +875,18 @@ pub fn get_cache_settings(state: State<'_, Arc<AppState>>) -> Result<thumbs::Cac
         total_bytes,
         limit_gb,
     })
+}
+
+#[tauri::command]
+pub async fn get_cache_settings(
+    include_stats: Option<bool>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<thumbs::CacheStats, String> {
+    let st = state.inner().clone();
+    let want_stats = include_stats.unwrap_or(true);
+    tokio::task::spawn_blocking(move || get_cache_settings_inner(&st, want_stats))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -786,56 +907,77 @@ pub async fn set_storage_dir(
 }
 
 #[tauri::command]
-pub fn set_cache_limit_gb(
+pub async fn set_cache_limit_gb(
     limit_gb: u64,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<thumbs::CacheStats, String> {
-    let clamped = limit_gb.clamp(1, 256);
-    let prev = state.cache_limit_gb.swap(clamped, Ordering::SeqCst);
-    {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        queries::set_setting(&conn, "cache_limit_gb", &clamped.to_string())?;
-    }
-    let stats = get_cache_settings(state.clone())?;
-    let limit_bytes = clamped.saturating_mul(1024 * 1024 * 1024);
-    if clamped < prev || stats.total_bytes > limit_bytes {
-        thumbs::spawn_cache_prune(state.inner().clone(), Some(app));
-    }
-    Ok(stats)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let clamped = limit_gb.clamp(1, 256);
+        let prev = st.cache_limit_gb.swap(clamped, Ordering::SeqCst);
+        st.with_write_conn(|conn| {
+            queries::set_setting(conn, "cache_limit_gb", &clamped.to_string())
+        })?;
+        let stats = get_cache_settings_inner(&st, true)?;
+        let limit_bytes = clamped.saturating_mul(1024 * 1024 * 1024);
+        if clamped < prev || stats.total_bytes > limit_bytes {
+            thumbs::spawn_cache_prune(st, Some(app));
+        }
+        Ok(stats)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn clear_cache(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
-    let current = state.current_cache_dir();
-    Ok(thumbs::clear_cache_dir(&current))
+pub async fn clear_cache(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let current = st.current_cache_dir();
+        Ok(thumbs::clear_cache_dir(&current))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn get_library_stats(state: State<'_, Arc<AppState>>) -> Result<LibraryStatsDto, String> {
-    let conn = state.open_read_conn()?;
-    queries::get_library_stats(&conn)
+pub async fn get_library_stats(
+    state: State<'_, Arc<AppState>>,
+) -> Result<LibraryStatsDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::get_library_stats(&conn)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn save_original_copy(
+pub async fn save_original_copy(
     media_id: i64,
     dest_path: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let row = {
-        let conn = state.open_read_conn()?;
-        queries::get_media_protocol_row(&conn, media_id)?
-            .ok_or_else(|| "找不到指定的媒體檔案".to_string())?
-    };
-    let src = Path::new(&row.full_path);
-    let dst = Path::new(&dest_path);
-    if thumbs::paths_refer_to_same_file(src, dst) {
-        return Err("目標路徑不能與原始檔案相同，請選擇其他檔名或位置".to_string());
-    }
-    std::fs::copy(src, dst)
-        .map_err(|e| format!("另存原檔副本失敗：{}", e))?;
-    Ok(())
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let row = {
+            let conn = st.open_read_conn()?;
+            queries::get_media_protocol_row(&conn, media_id)?
+                .ok_or_else(|| "找不到指定的媒體檔案".to_string())?
+        };
+        let src = Path::new(&row.full_path);
+        let dst = Path::new(&dest_path);
+        if thumbs::paths_refer_to_same_file(src, dst) {
+            return Err("目標路徑不能與原始檔案相同，請選擇其他檔名或位置".to_string());
+        }
+        std::fs::copy(src, dst)
+            .map_err(|e| format!("另存原檔副本失敗：{}", e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -843,39 +985,168 @@ pub async fn copy_image_to_clipboard(
     media_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let row = {
-        let conn = state.open_read_conn()?;
-        queries::get_media_protocol_row(&conn, media_id)?
-            .ok_or_else(|| "找不到指定的影像檔案".to_string())?
-    };
-    if row.media_type != "image" {
-        return Err("僅支援複製靜態影像至剪貼簿".to_string());
-    }
-    let path = PathBuf::from(&row.full_path);
-    let (width, height, rgba) = tokio::task::spawn_blocking(move || {
-        thumbs::load_oriented_rgba(&path, 4096)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let row = {
+            let conn = st.open_read_conn()?;
+            queries::get_media_protocol_row(&conn, media_id)?
+                .ok_or_else(|| "找不到指定的影像檔案".to_string())?
+        };
+        if row.media_type != "image" {
+            return Err("僅支援複製靜態影像至剪貼簿".to_string());
+        }
+        let path = PathBuf::from(&row.full_path);
+        let (width, height, rgba) = thumbs::load_oriented_rgba(&path, 4096)?;
+        let mut clipboard = Clipboard::new()
+            .map_err(|e| format!("無法存取系統剪貼簿：{}", e))?;
+        clipboard
+            .set_image(ImageData {
+                width,
+                height,
+                bytes: Cow::Owned(rgba),
+            })
+            .map_err(|e| format!("複製影像至剪貼簿失敗：{}", e))?;
+        Ok(())
     })
     .await
-    .map_err(|e| e.to_string())??;
-
-    let mut clipboard = Clipboard::new()
-        .map_err(|e| format!("無法存取系統剪貼簿：{}", e))?;
-    clipboard
-        .set_image(ImageData {
-            width,
-            height,
-            bytes: Cow::Owned(rgba),
-        })
-        .map_err(|e| format!("複製影像至剪貼簿失敗：{}", e))?;
-    Ok(())
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_all_folder_counts(
+pub async fn get_all_folder_counts(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<FolderCountDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::get_all_folder_counts(&conn)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::get_all_folder_counts(&conn)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DragStartResultDto {
+    pub dragged_count: usize,
+    pub skipped_count: usize,
+}
+
+fn parse_accent_hex(hex: Option<&str>) -> [u8; 3] {
+    let raw = hex.unwrap_or("#d97706").trim().trim_start_matches('#');
+    if raw.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&raw[0..2], 16),
+            u8::from_str_radix(&raw[2..4], 16),
+            u8::from_str_radix(&raw[4..6], 16),
+        ) {
+            return [r, g, b];
+        }
+    }
+    [217, 119, 6]
+}
+
+#[tauri::command]
+pub async fn start_files_drag(
+    media_ids: Vec<i64>,
+    anchor_media_id: Option<i64>,
+    accent_hex: Option<String>,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DragStartResultDto, String> {
+    if media_ids.is_empty() {
+        return Ok(DragStartResultDto {
+            dragged_count: 0,
+            skipped_count: 0,
+        });
+    }
+
+    let st = state.inner().clone();
+    let (file_paths, preview_png, dragged_count, skipped_count) =
+        tokio::task::spawn_blocking(move || {
+            let conn = st.open_read_conn()?;
+            let mut seen = std::collections::HashSet::new();
+            let mut ordered_ids = Vec::with_capacity(media_ids.len());
+            for id in media_ids {
+                if seen.insert(id) {
+                    ordered_ids.push(id);
+                }
+            }
+
+            let mut file_paths = Vec::with_capacity(ordered_ids.len());
+            let mut anchor_row = None;
+            let mut first_valid_row = None;
+            let mut skipped_count = 0usize;
+
+            for id in &ordered_ids {
+                match queries::get_media_protocol_row(&conn, *id)? {
+                    Some(row) => {
+                        let p = PathBuf::from(&row.full_path);
+                        if p.exists() {
+                            file_paths.push(p);
+                            if anchor_media_id == Some(*id) {
+                                anchor_row = Some(row.clone());
+                            }
+                            if first_valid_row.is_none() {
+                                first_valid_row = Some(row);
+                            }
+                        } else {
+                            skipped_count += 1;
+                        }
+                    }
+                    None => {
+                        skipped_count += 1;
+                    }
+                }
+            }
+
+            let dragged_count = file_paths.len();
+            if dragged_count == 0 {
+                return Ok::<_, String>((Vec::new(), Vec::new(), 0, skipped_count));
+            }
+
+            let preview_row = anchor_row.or(first_valid_row).unwrap();
+            let cache_dir = st.current_cache_dir();
+            let accent_rgb = parse_accent_hex(accent_hex.as_deref());
+            let preview_png = thumbs::build_multi_drag_preview_png(
+                &cache_dir,
+                &preview_row.full_path,
+                preview_row.mtime,
+                preview_row.size,
+                dragged_count,
+                accent_rgb,
+            );
+            Ok((file_paths, preview_png, dragged_count, skipped_count))
+        })
+        .await
+        .map_err(|e| format!("Task join error: {}", e))??;
+
+    if dragged_count == 0 {
+        return Ok(DragStartResultDto {
+            dragged_count: 0,
+            skipped_count,
+        });
+    }
+
+    let win_clone = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let item = drag::DragItem::Files(file_paths);
+            let preview = drag::Image::Raw(preview_png);
+            let _ = drag::start_drag(
+                &win_clone,
+                item,
+                preview,
+                |_result, _cursor_pos| {},
+                drag::Options::default(),
+            );
+        })
+        .map_err(|e| format!("無法啟動系統拖曳：{}", e))?;
+
+    Ok(DragStartResultDto {
+        dragged_count,
+        skipped_count,
+    })
 }
 
 #[tauri::command]
@@ -884,19 +1155,26 @@ pub async fn start_file_drag(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let row = {
-        let conn = state.open_read_conn()?;
-        queries::get_media_protocol_row(&conn, media_id)?
-            .ok_or_else(|| "找不到指定的媒體檔案".to_string())?
-    };
+    let st = state.inner().clone();
+    let (file_path, preview_png) = tokio::task::spawn_blocking(move || {
+        let row = {
+            let conn = st.open_read_conn()?;
+            queries::get_media_protocol_row(&conn, media_id)?
+                .ok_or_else(|| "找不到指定的媒體檔案".to_string())?
+        };
 
-    let file_path = PathBuf::from(&row.full_path);
-    if !file_path.exists() {
-        return Err("檔案已不存在或無法存取".to_string());
-    }
+        let file_path = PathBuf::from(&row.full_path);
+        if !file_path.exists() {
+            return Err("檔案已不存在或無法存取".to_string());
+        }
 
-    let cache_dir = state.current_cache_dir();
-    let preview_png = thumbs::build_drag_preview_png(&cache_dir, &row.full_path, row.mtime, row.size);
+        let cache_dir = st.current_cache_dir();
+        let preview_png =
+            thumbs::build_drag_preview_png(&cache_dir, &row.full_path, row.mtime, row.size);
+        Ok::<_, String>((file_path, preview_png))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))??;
 
     let win_clone = window.clone();
     window
@@ -917,15 +1195,22 @@ pub async fn start_file_drag(
 }
 
 #[tauri::command]
-pub fn get_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginManifestDto>, String> {
-    let conn = state.open_read_conn()?;
-    let active = state.current_active_model_profile();
-    let models_dir = state.current_models_dir();
-    Ok(plugins::load_plugin_manifests(
-        &conn,
-        Some(&models_dir),
-        &active,
-    ))
+pub async fn get_plugins(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PluginManifestDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        let active = st.current_active_model_profile();
+        let models_dir = st.current_models_dir();
+        Ok(plugins::load_plugin_manifests(
+            &conn,
+            Some(&models_dir),
+            &active,
+        ))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -936,6 +1221,7 @@ pub fn toggle_plugin(
     let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     let next = !plugins::is_plugin_enabled(&conn, &plugin_id);
     plugins::set_plugin_enabled(&conn, &plugin_id, next)?;
+    state.invalidate_plugin_cache();
     let active = state.current_active_model_profile();
     let models_dir = state.current_models_dir();
     Ok(plugins::load_plugin_manifests(
@@ -953,6 +1239,7 @@ pub fn set_plugin_executable(
 ) -> Result<Vec<PluginManifestDto>, String> {
     let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     plugins::set_plugin_executable_path(&conn, &plugin_id, executable_path)?;
+    state.invalidate_plugin_cache();
     let active = state.current_active_model_profile();
     let models_dir = state.current_models_dir();
     Ok(plugins::load_plugin_manifests(
@@ -1048,36 +1335,35 @@ pub async fn set_ai_settings(
     pause_on_browse: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<runtime::AiProviderStatus, String> {
-    let norm_mode = runtime::normalize_hardware_mode(&hardware_mode).to_string();
-    let threads = cpu_thread_limit.clamp(1, 8);
-    {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        queries::set_setting(&conn, "ai_hardware_mode", &norm_mode)?;
-        queries::set_setting(&conn, "ai_cpu_threads", &threads.to_string())?;
-        queries::set_setting(
-            &conn,
-            "ai_pause_on_browse",
-            if pause_on_browse { "1" } else { "0" },
-        )?;
-    }
-    if let Ok(mut guard) = state.ai_hardware_mode.write() {
-        *guard = norm_mode.clone();
-    }
-    state.ai_cpu_threads.store(threads, Ordering::SeqCst);
-    state.ai_pause_on_browse.store(pause_on_browse, Ordering::SeqCst);
-    if let Ok(mut cached) = state.cached_ai_status.lock() {
-        *cached = None;
-    }
-
-    let status = tokio::task::spawn_blocking(move || {
-        runtime::probe_runtime(&norm_mode, threads, pause_on_browse)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let norm_mode = runtime::normalize_hardware_mode(&hardware_mode).to_string();
+        let threads = cpu_thread_limit.clamp(1, 8);
+        st.with_write_conn(|conn| {
+            queries::set_setting(conn, "ai_hardware_mode", &norm_mode)?;
+            queries::set_setting(conn, "ai_cpu_threads", &threads.to_string())?;
+            queries::set_setting(
+                conn,
+                "ai_pause_on_browse",
+                if pause_on_browse { "1" } else { "0" },
+            )
+        })?;
+        if let Ok(mut guard) = st.ai_hardware_mode.write() {
+            *guard = norm_mode.clone();
+        }
+        st.ai_cpu_threads.store(threads, Ordering::SeqCst);
+        st.ai_pause_on_browse.store(pause_on_browse, Ordering::SeqCst);
+        if let Ok(mut cached) = st.cached_ai_status.lock() {
+            *cached = None;
+        }
+        let status = runtime::probe_runtime(&norm_mode, threads, pause_on_browse);
+        if let Ok(mut cached) = st.cached_ai_status.lock() {
+            *cached = Some(status.clone());
+        }
+        Ok(status)
     })
     .await
-    .map_err(|e| format!("AI 硬體探針執行失敗：{}", e))?;
-    if let Ok(mut cached) = state.cached_ai_status.lock() {
-        *cached = Some(status.clone());
-    }
-    Ok(status)
+    .map_err(|e| format!("AI 硬體探針執行失敗：{}", e))?
 }
 
 #[tauri::command]
@@ -1134,7 +1420,11 @@ pub async fn remove_ai_model(
 ) -> Result<Vec<models::AiModelProfileDto>, String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        models::remove_model_profile(&st, &profile_id, clear_face_data)
+        let res = models::remove_model_profile(&st, &profile_id, clear_face_data)?;
+        if clear_face_data {
+            st.persons_delete_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok::<_, String>(res)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1143,12 +1433,17 @@ pub async fn remove_ai_model(
 }
 
 #[tauri::command]
-pub fn has_other_model_face_data(
+pub async fn has_other_model_face_data(
     target_profile_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
-    let conn = state.open_read_conn()?;
-    queries::has_faces_from_other_model(&conn, &target_profile_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::has_faces_from_other_model(&conn, &target_profile_id)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -1159,7 +1454,11 @@ pub async fn switch_ai_model(
 ) -> Result<Vec<models::AiModelProfileDto>, String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        models::switch_active_model_profile(&st, &target_profile_id, confirm_clear_data)
+        let res = models::switch_active_model_profile(&st, &target_profile_id, confirm_clear_data)?;
+        if confirm_clear_data {
+            st.persons_delete_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok::<_, String>(res)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1206,17 +1505,17 @@ pub async fn reset_face_data(
     state: State<'_, Arc<AppState>>,
 ) -> Result<u64, String> {
     let mode = scope.unwrap_or_else(|| "all".to_string());
-    if mode == "errors_only" {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        return queries::reset_error_face_scans(&conn);
-    }
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || -> Result<u64, String> {
-        st.stop_and_wait_face_scan(std::time::Duration::from_millis(1500));
-        {
-            let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-            queries::clear_all_face_data_tx(&conn, None)?;
+        if mode == "errors_only" {
+            return st.with_write_conn(|conn| queries::reset_error_face_scans(conn));
         }
+        st.stop_and_wait_face_scan(std::time::Duration::from_millis(1500));
+        st.with_write_conn(|conn| {
+            queries::clear_all_face_data_tx(conn, None)?;
+            st.bump_persons_delete_gen();
+            Ok(())
+        })?;
         let freed = pipeline::clear_face_thumbs_dir(&st.current_face_thumbs_dir());
         Ok(freed)
     })
@@ -1225,18 +1524,30 @@ pub async fn reset_face_data(
 }
 
 #[tauri::command]
-pub fn get_face_scan_status(state: State<'_, Arc<AppState>>) -> Result<FaceScanCountsDto, String> {
-    let conn = state.open_read_conn()?;
-    queries::get_face_scan_counts(&conn)
+pub async fn get_face_scan_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<FaceScanCountsDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::get_face_scan_counts(&conn)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn get_media_faces(
+pub async fn get_media_faces(
     media_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<MediaFaceDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::list_media_faces(&conn, media_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_media_faces(&conn, media_id)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 // ============================================================================
@@ -1268,8 +1579,22 @@ pub async fn cluster_unassigned_faces(
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         let strictness = st.current_cluster_strictness();
-        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        cluster::cluster_unassigned_faces(&conn, &strictness)
+        // Avoid fighting for SQLite write lock while background face scanning or root indexing is active
+        if st.face_scan_running.load(Ordering::SeqCst) || st.index_running.load(Ordering::SeqCst) {
+            let conn = st.open_read_conn()?;
+            return cluster::current_cluster_stats(&conn, &strictness);
+        }
+        cluster::cluster_unassigned_faces_batched(
+            &st.db,
+            &strictness,
+            cluster::CLUSTER_BATCH_SIZE,
+            &st.persons_delete_gen,
+            || {
+                st.face_scan_running.load(Ordering::SeqCst)
+                    || st.index_running.load(Ordering::SeqCst)
+                    || st.shutdown_requested.load(Ordering::SeqCst)
+            },
+        )
     })
     .await
     .map_err(|e| format!("未分群補跑失敗：{}", e))?
@@ -1295,7 +1620,9 @@ pub async fn recluster_faces(
             if st.face_scan_running.load(Ordering::SeqCst) {
                 return Err("背景人臉掃描進行中，請先暫停或停止掃描後再執行重新分群".to_string());
             }
-            cluster::recluster_faces(&conn, &next_strictness)?
+            let res = cluster::recluster_faces(&conn, &next_strictness)?;
+            st.persons_delete_gen.fetch_add(1, Ordering::Relaxed);
+            res
         };
         st.set_cluster_strictness_mem(&stats.strictness);
         Ok(stats)
@@ -1305,106 +1632,173 @@ pub async fn recluster_faces(
 }
 
 #[tauri::command]
-pub fn list_persons(
+pub async fn list_persons(
     include_hidden: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<PersonDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::list_persons(&conn, include_hidden)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_persons(&conn, include_hidden)
+    })
+    .await
+    .map_err(|e| format!("載入人物清單失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn search_persons(
+pub async fn search_persons(
     query: String,
     limit: Option<u32>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<PersonDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::search_persons(&conn, &query, limit.unwrap_or(20))
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::search_persons(&conn, &query, limit.unwrap_or(20))
+    })
+    .await
+    .map_err(|e| format!("搜尋人物失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn list_person_faces(
+pub async fn list_person_faces(
     person_id: i64,
     limit: Option<u32>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<PersonFaceThumbDto>, String> {
-    let conn = state.open_read_conn()?;
-    queries::list_person_faces(&conn, person_id, limit.unwrap_or(80))
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_person_faces(&conn, person_id, limit.unwrap_or(80))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn rename_person(
+pub async fn rename_person(
     person_id: i64,
     name: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PersonDto, String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::rename_person(&conn, person_id, &name)
+    state
+        .last_browse_activity_ms
+        .store(worker::now_epoch_ms(), Ordering::Relaxed);
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::rename_person(&conn, person_id, &name)
+    })
+    .await
+    .map_err(|e| format!("重新命名人物失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn merge_persons(
+pub async fn merge_persons(
     source_id: i64,
     target_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PersonDto, String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::merge_persons(&conn, source_id, target_id)
+    state
+        .last_browse_activity_ms
+        .store(worker::now_epoch_ms(), Ordering::Relaxed);
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let res = queries::merge_persons(&conn, source_id, target_id)?;
+        st.persons_delete_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("合併人物失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn toggle_hide_person(
+pub async fn toggle_hide_person(
     person_id: i64,
     is_hidden: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::toggle_hide_person(&conn, person_id, is_hidden)
+    state
+        .last_browse_activity_ms
+        .store(worker::now_epoch_ms(), Ordering::Relaxed);
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::toggle_hide_person(&conn, person_id, is_hidden)
+    })
+    .await
+    .map_err(|e| format!("切換人物隱藏狀態失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn set_person_cover_face(
+pub async fn set_person_cover_face(
     person_id: i64,
     face_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::set_person_cover_face(&conn, person_id, face_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::set_person_cover_face(&conn, person_id, face_id)
+    })
+    .await
+    .map_err(|e| format!("設定人物封面失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn assign_face_to_person(
+pub async fn assign_face_to_person(
     face_id: i64,
     target_person_id: Option<i64>,
     new_name: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<i64, String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::assign_face_to_person(&conn, face_id, target_person_id, new_name.as_deref())
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let res = queries::assign_face_to_person(&conn, face_id, target_person_id, new_name.as_deref())?;
+        st.persons_delete_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("指派人臉失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn unassign_face(
+pub async fn unassign_face(
     face_id: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<i64, String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::unassign_face(&conn, face_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let res = queries::unassign_face(&conn, face_id)?;
+        st.persons_delete_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("移出人臉失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn ignore_face(
+pub async fn ignore_face(
     face_id: i64,
     ignored: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    queries::ignore_face(&conn, face_id, ignored)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::ignore_face(&conn, face_id, ignored)?;
+        st.persons_delete_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("忽略人臉失敗：{}", e))?
 }
 
 #[tauri::command]
-pub fn query_media_by_persons(
+pub async fn query_media_by_persons(
     person_ids: Vec<i64>,
     mode: String,
     sort_by: Option<String>,
@@ -1412,25 +1806,35 @@ pub fn query_media_by_persons(
     offset: Option<u32>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PersonMediaQueryResult, String> {
-    let conn = state.open_read_conn()?;
-    queries::query_media_by_persons(
-        &conn,
-        &person_ids,
-        &mode,
-        sort_by.as_deref().unwrap_or("date-desc"),
-        limit.unwrap_or(5000),
-        offset.unwrap_or(0),
-    )
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::query_media_by_persons(
+            &conn,
+            &person_ids,
+            &mode,
+            sort_by.as_deref().unwrap_or("date-desc"),
+            limit.unwrap_or(5000),
+            offset.unwrap_or(0),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn count_media_by_persons(
+pub async fn count_media_by_persons(
     person_ids: Vec<i64>,
     mode: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<u64, String> {
-    let conn = state.open_read_conn()?;
-    queries::count_media_by_persons(&conn, &person_ids, &mode)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::count_media_by_persons(&conn, &person_ids, &mode)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -1448,9 +1852,15 @@ pub async fn scan_single_media_face(
 pub fn preview_batch_export(
     media_ids: Vec<i64>,
     target_dir: Option<String>,
+    export_structure: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<export::BatchExportPreviewDto, String> {
-    export::preview_batch_export(&state, &media_ids, target_dir.as_deref())
+    export::preview_batch_export(
+        &state,
+        &media_ids,
+        target_dir.as_deref(),
+        export_structure.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -1459,6 +1869,7 @@ pub fn start_batch_export(
     target_dir: String,
     apply_crop_recipes: bool,
     conflict_mode: String,
+    export_structure: Option<String>,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
@@ -1469,7 +1880,183 @@ pub fn start_batch_export(
         target_dir,
         apply_crop_recipes,
         conflict_mode,
+        export_structure,
     )
+}
+
+#[tauri::command]
+pub async fn set_person_favorite(
+    person_id: i64,
+    is_favorite: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state
+        .last_browse_activity_ms
+        .store(worker::now_epoch_ms(), Ordering::Relaxed);
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        queries::set_person_favorite(&conn, person_id, is_favorite)
+    })
+    .await
+    .map_err(|e| format!("更新珍藏人物失敗：{}", e))?
+}
+
+#[tauri::command]
+pub async fn list_albums(state: State<'_, Arc<AppState>>) -> Result<Vec<AlbumDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_albums(&conn)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
+pub fn create_album(
+    name: String,
+    initial_media_ids: Option<Vec<i64>>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AlbumDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::create_album(&conn, &name, initial_media_ids)
+}
+
+#[tauri::command]
+pub fn rename_album(
+    album_id: i64,
+    name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AlbumDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::rename_album(&conn, album_id, &name)
+}
+
+#[tauri::command]
+pub fn delete_album(album_id: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::delete_album(&conn, album_id)
+}
+
+#[tauri::command]
+pub fn set_album_cover(
+    album_id: i64,
+    media_id: Option<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AlbumDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::set_album_cover(&conn, album_id, media_id)
+}
+
+#[tauri::command]
+pub fn add_media_to_album(
+    album_id: i64,
+    media_ids: Vec<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::add_media_to_album(&conn, album_id, &media_ids)
+}
+
+#[tauri::command]
+pub fn remove_media_from_album(
+    album_id: i64,
+    media_ids: Vec<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    queries::remove_media_from_album(&conn, album_id, &media_ids)
+}
+
+#[tauri::command]
+pub async fn list_album_media(
+    album_id: i64,
+    sort: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<MediaItemDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_album_media(&conn, album_id, sort.as_deref(), limit, offset)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn list_media_albums(
+    media_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<i64>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::list_media_albums(&conn, media_id)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_memories_overview(
+    seed_salt: Option<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<memories::MemoriesOverviewDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        memories::get_memories_overview(&conn, seed_salt)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_memory_media_items(
+    media_ids: Vec<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<MediaItemDto>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        queries::get_media_items_by_ids_ordered(&conn, &media_ids)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_memories_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<memories::MemoriesSettingsDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = st.open_read_conn()?;
+        memories::get_memories_settings(&conn)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
+pub fn set_memories_enabled(
+    enabled: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<memories::MemoriesSettingsDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    memories::set_memories_enabled(&conn, enabled)
+}
+
+#[tauri::command]
+pub fn mark_memories_seen(
+    date_key: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<memories::MemoriesSettingsDto, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    memories::mark_memories_seen(&conn, &date_key)
 }
 
 #[tauri::command]
@@ -1478,23 +2065,28 @@ pub fn cancel_batch_export(state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
-pub fn open_export_folder(
+pub async fn open_export_folder(
     path: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let lib_roots: Vec<String> = {
-        let conn = state.open_read_conn()?;
-        queries::list_library_roots(&conn)?
-            .into_iter()
-            .map(|r| r.path)
-            .collect()
-    };
-    let internals = export::forbidden_internal_dirs(&state);
-    let safe_dir = export::validate_export_target_dir(Path::new(&path), &lib_roots, &internals)?;
-    if !safe_dir.is_dir() {
-        return Err("目標資料夾不存在".to_string());
-    }
-    crate::storage::open_dir_in_explorer(&safe_dir)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let lib_roots: Vec<String> = {
+            let conn = st.open_read_conn()?;
+            queries::list_library_roots(&conn)?
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+        let internals = export::forbidden_internal_dirs(&st);
+        let safe_dir = export::validate_export_target_dir(Path::new(&path), &lib_roots, &internals)?;
+        if !safe_dir.is_dir() {
+            return Err("目標資料夾不存在".to_string());
+        }
+        crate::storage::open_dir_in_explorer(&safe_dir)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -1611,42 +2203,43 @@ pub async fn export_edited_media(
     overwrite_original: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<crop::ExportResult, String> {
-    let (row, raw_custom_exe, heic_custom_exe) = {
-        let conn = state.open_read_conn()?;
-        let row = queries::get_media_protocol_row(&conn, media_id)?
-            .ok_or_else(|| "找不到指定的媒體檔案".to_string())?;
-        let raw_custom = plugins::get_plugin_executable_path(&conn, "decoder-raw");
-        let heic_custom = plugins::get_plugin_executable_path(&conn, "decoder-heic");
-        (row, raw_custom, heic_custom)
-    };
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<crop::ExportResult, String> {
+        let (row, raw_custom_exe, heic_custom_exe) = {
+            let conn = st.open_read_conn()?;
+            let row = queries::get_media_protocol_row(&conn, media_id)?
+                .ok_or_else(|| "找不到指定的媒體檔案".to_string())?;
+            let raw_custom = plugins::get_plugin_executable_path(&conn, "decoder-raw");
+            let heic_custom = plugins::get_plugin_executable_path(&conn, "decoder-heic");
+            (row, raw_custom, heic_custom)
+        };
 
-    if row.media_type != "image" {
-        return Err("Crop 匯出目前僅支援靜態照片".to_string());
-    }
-
-    if overwrite_original {
-        crop::validate_overwrite_ext(&row.ext)?;
-    }
-
-    let src_path = PathBuf::from(&row.full_path);
-    let output_path = if overwrite_original {
-        src_path.clone()
-    } else {
-        let dst = PathBuf::from(&dest_path);
-        if thumbs::paths_refer_to_same_file(&src_path, &dst) {
-            return Err("「另存新檔」的目標路徑不可與原檔相同；若確定要覆寫原檔，請使用下方的「覆寫原檔」選項".to_string());
+        if row.media_type != "image" {
+            return Err("Crop 匯出目前僅支援靜態照片".to_string());
         }
-        dst
-    };
 
-    let ext_lower = row.ext.clone();
-    let fmt = if overwrite_original {
-        row.ext.trim_start_matches('.').to_lowercase()
-    } else {
-        format
-    };
+        if overwrite_original {
+            crop::validate_overwrite_ext(&row.ext)?;
+        }
 
-    let result = tokio::task::spawn_blocking(move || -> Result<crop::ExportResult, String> {
+        let src_path = PathBuf::from(&row.full_path);
+        let output_path = if overwrite_original {
+            src_path.clone()
+        } else {
+            let dst = PathBuf::from(&dest_path);
+            if thumbs::paths_refer_to_same_file(&src_path, &dst) {
+                return Err("「另存新檔」的目標路徑不可與原檔相同；若確定要覆寫原檔，請使用下方的「覆寫原檔」選項".to_string());
+            }
+            dst
+        };
+
+        let ext_lower = row.ext.clone();
+        let fmt = if overwrite_original {
+            row.ext.trim_start_matches('.').to_lowercase()
+        } else {
+            format
+        };
+
         let params = crop::parse_crop_params(&recipe_json)?;
         let oriented = thumbs::decode_full_oriented_image(
             &src_path,
@@ -1660,43 +2253,45 @@ pub async fn export_edited_media(
         let bytes = crop::encode_image_bytes(&edited, &fmt, quality)?;
         let size_bytes = bytes.len() as u64;
         crop::write_atomic_file(&output_path, &bytes)?;
-        Ok(crop::ExportResult {
+        let result = crop::ExportResult {
             output_path: output_path.to_string_lossy().to_string(),
             width,
             height,
             size_bytes,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+        };
 
-    // If user explicitly overwrote the original file, clear its edit recipe & update size/mtime
-    if overwrite_original {
-        if let Ok(meta) = std::fs::metadata(&result.output_path) {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if let Ok(conn) = state.db.lock() {
-                let _ = queries::reset_edit_recipe(&conn, media_id);
-                let _ = conn.execute(
-                    "UPDATE media_items SET size = ?2, mtime = ?3, width = ?4, height = ?5, updated_at = ?6 WHERE id = ?1",
-                    rusqlite::params![
-                        media_id,
-                        result.size_bytes as i64,
-                        mtime,
-                        result.width as i64,
-                        result.height as i64,
-                        queries::now_iso()
-                    ],
-                );
+        // If user explicitly overwrote the original file, clear its edit recipe & update size/mtime
+        if overwrite_original {
+            if let Ok(meta) = std::fs::metadata(&result.output_path) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let _ = st.with_write_conn(|conn| {
+                    let _ = queries::reset_edit_recipe(conn, media_id);
+                    let _ = conn.execute(
+                        "UPDATE media_items SET size = ?2, mtime = ?3, width = ?4, height = ?5, updated_at = ?6 WHERE id = ?1",
+                        rusqlite::params![
+                            media_id,
+                            result.size_bytes as i64,
+                            mtime,
+                            result.width as i64,
+                            result.height as i64,
+                            queries::now_iso()
+                        ],
+                    );
+                    Ok(())
+                });
+                st.invalidate_protocol_cache_media(media_id);
             }
         }
-    }
 
-    Ok(result)
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 const BLOCKED_EXTERNAL_EXTS: &[&str] = &[
@@ -1776,99 +2371,109 @@ fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 #[tauri::command]
-pub fn open_with_external_app(
+pub async fn open_with_external_app(
     path: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let safe_path = {
-        let conn = state.open_read_conn()?;
-        validate_external_target_path(&conn, &path)?
-    };
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::OsStr;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let op_w = to_wide_null(OsStr::new("open"));
-        let file_w = to_wide_null(safe_path.as_os_str());
-        let ret = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op_w.as_ptr(),
-                file_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let safe_path = {
+            let conn = st.open_read_conn()?;
+            validate_external_target_path(&conn, &path)?
         };
-        if (ret as usize) <= 32 {
-            return Err(format!("無法以外部程式開啟（錯誤碼 {}）", ret as usize));
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::OsStr;
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let op_w = to_wide_null(OsStr::new("open"));
+            let file_w = to_wide_null(safe_path.as_os_str());
+            let ret = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    op_w.as_ptr(),
+                    file_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (ret as usize) <= 32 {
+                return Err(format!("無法以外部程式開啟（錯誤碼 {}）", ret as usize));
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = safe_path;
-        Ok(())
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = safe_path;
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn reveal_in_explorer(
+pub async fn reveal_in_explorer(
     path: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let safe_path = {
-        let conn = state.open_read_conn()?;
-        validate_external_target_path(&conn, &path)?
-    };
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let safe_path = {
+            let conn = st.open_read_conn()?;
+            validate_external_target_path(&conn, &path)?
         };
-        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+            };
+            use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
-        struct ComGuard(bool);
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
                 }
             }
-        }
 
-        struct PidlGuard(*mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST);
-        impl Drop for PidlGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe { ILFree(self.0) };
+            struct PidlGuard(*mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST);
+            impl Drop for PidlGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe { ILFree(self.0) };
+                    }
                 }
             }
-        }
 
-        let com_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-        let _com_guard = ComGuard(com_hr >= 0);
+            let com_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            let _com_guard = ComGuard(com_hr >= 0);
 
-        let wide_path = to_wide_null(safe_path.as_os_str());
-        let pidl = unsafe { ILCreateFromPathW(wide_path.as_ptr()) };
-        if pidl.is_null() {
-            return Err("無法建立檔案總管項目位置".to_string());
-        }
-        let _pidl_guard = PidlGuard(pidl);
+            let wide_path = to_wide_null(safe_path.as_os_str());
+            let pidl = unsafe { ILCreateFromPathW(wide_path.as_ptr()) };
+            if pidl.is_null() {
+                return Err("無法建立檔案總管項目位置".to_string());
+            }
+            let _pidl_guard = PidlGuard(pidl);
 
-        let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
-        if hr < 0 {
-            return Err(format!("無法開啟檔案總管定位（HRESULT 0x{:08X}）", hr as u32));
+            let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+            if hr < 0 {
+                return Err(format!("無法開啟檔案總管定位（HRESULT 0x{:08X}）", hr as u32));
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = safe_path;
-        Ok(())
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = safe_path;
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -1895,59 +2500,68 @@ pub fn delete_custom_locale(
 }
 
 #[tauri::command]
-pub fn export_locale_template(
+pub async fn export_locale_template(
     dest_path: String,
     content_json: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let library_roots: Vec<String> = {
-        let conn = state.open_read_conn()?;
-        queries::list_library_roots(&conn)?
-            .into_iter()
-            .map(|r| r.path)
-            .collect()
-    };
-    let forbidden_dirs = vec![
-        state.default_storage_dir.clone(),
-        state.locales_dir.clone(),
-        state.current_storage_dir(),
-        state.current_cache_dir(),
-        state.current_face_thumbs_dir(),
-        state.current_models_dir(),
-        state.current_semantic_dir(),
-    ];
-    crate::i18n::export_locale_template_to_path_checked(
-        Path::new(&dest_path),
-        &content_json,
-        &library_roots,
-        &forbidden_dirs,
-    )
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let library_roots: Vec<String> = {
+            let conn = st.open_read_conn()?;
+            queries::list_library_roots(&conn)?
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+        let forbidden_dirs = vec![
+            st.default_storage_dir.clone(),
+            st.locales_dir.clone(),
+            st.current_storage_dir(),
+            st.current_cache_dir(),
+            st.current_face_thumbs_dir(),
+            st.current_models_dir(),
+            st.current_semantic_dir(),
+        ];
+        crate::i18n::export_locale_template_to_path_checked(
+            Path::new(&dest_path),
+            &content_json,
+            &library_roots,
+            &forbidden_dirs,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
-pub fn get_third_party_notices(app: AppHandle) -> Result<String, String> {
-    let mut candidates = Vec::new();
-    if let Ok(res_dir) = app.path().resource_dir() {
-        candidates.push(res_dir.join("THIRD_PARTY_NOTICES.md"));
-    }
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            candidates.push(exe_dir.join("THIRD_PARTY_NOTICES.md"));
+pub async fn get_third_party_notices(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut candidates = Vec::new();
+        if let Ok(res_dir) = app.path().resource_dir() {
+            candidates.push(res_dir.join("THIRD_PARTY_NOTICES.md"));
         }
-    }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("THIRD_PARTY_NOTICES.md"),
-    );
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                candidates.push(exe_dir.join("THIRD_PARTY_NOTICES.md"));
+            }
+        }
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("THIRD_PARTY_NOTICES.md"),
+        );
 
-    for path in candidates {
-        if path.is_file() {
-            return std::fs::read_to_string(&path)
-                .map_err(|e| format!("Failed to read THIRD_PARTY_NOTICES.md: {}", e));
+        for path in candidates {
+            if path.is_file() {
+                return std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Failed to read THIRD_PARTY_NOTICES.md: {}", e));
+            }
         }
-    }
-    Err("THIRD_PARTY_NOTICES.md not found".to_string())
+        Err("THIRD_PARTY_NOTICES.md not found".to_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
 }
 
 #[tauri::command]
@@ -2465,5 +3079,153 @@ mod tests {
         drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Automated Architecture Guard #2:
+    /// Parses every `#[tauri::command]` block in `commands/mod.rs` and blocks:
+    /// 1) Synchronous disk/DB I/O or un-whitelisted `.db.lock()` / `with_write_conn` on the UI thread.
+    /// 2) Calling `.db.lock()` / `.open_read_conn()` / `.with_write_conn(` inside an `async fn` BEFORE `spawn_blocking`.
+    #[test]
+    fn arch_guard_no_sync_io_commands() {
+        const LEGACY_SMALL_SYNC_COMMANDS: &[&str] = &[
+            "set_gentle_bg_index",
+            "toggle_favorite",
+            "save_edit_recipe",
+            "reset_edit_recipe",
+            "toggle_plugin",
+            "set_plugin_executable",
+            "set_cluster_strictness",
+            "create_album",
+            "rename_album",
+            "delete_album",
+            "set_album_cover",
+            "add_media_to_album",
+            "remove_media_from_album",
+            "set_memories_enabled",
+            "mark_memories_seen",
+        ];
+        // Hard ceiling: do NOT grow this whitelist; convert new DB/I/O commands to `async + spawn_blocking`.
+        assert!(
+            LEGACY_SMALL_SYNC_COMMANDS.len() <= 15,
+            "LEGACY_SMALL_SYNC_COMMANDS must not grow beyond 15 entries"
+        );
+
+        let mod_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/mod.rs");
+        let raw = std::fs::read_to_string(&mod_path).expect("read commands/mod.rs");
+        let prod = match raw.find("#[cfg(test)]") {
+            Some(pos) => &raw[..pos],
+            None => &raw,
+        };
+        let lines: Vec<&str> = prod.lines().collect();
+
+        let io_markers = [
+            "open_read_conn",
+            "std::fs",
+            "fs::",
+            "canonicalize",
+            "scan_folder_shallow",
+            "refresh_folder_with_cleanup",
+            "compute_cache_stats",
+            "clear_cache_dir",
+            "build_drag_preview_png",
+        ];
+        let lock_markers = [".db.lock()", "with_write_conn"];
+
+        let mut checked = 0usize;
+        let mut violations = Vec::new();
+
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].trim() != "#[tauri::command]" {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].contains("pub fn ") && !lines[j].contains("pub async fn ") {
+                j += 1;
+            }
+            if j >= lines.len() {
+                break;
+            }
+            let sig_line = lines[j].trim();
+            let is_async = sig_line.contains("pub async fn ");
+            let name_start = sig_line
+                .find("fn ")
+                .map(|p| p + 3)
+                .unwrap_or(0);
+            let fn_name: String = sig_line[name_start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+
+            // Collect function body by brace depth starting at signature line
+            let mut depth: i32 = 0;
+            let mut started = false;
+            let mut body_lines: Vec<String> = Vec::new();
+            let mut k = j;
+            while k < lines.len() {
+                let raw_line = lines[k];
+                let code_part = match raw_line.find("//") {
+                    Some(pos) => &raw_line[..pos],
+                    None => raw_line,
+                };
+                for ch in code_part.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                        started = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                body_lines.push(code_part.to_string());
+                if started && depth == 0 {
+                    break;
+                }
+                k += 1;
+            }
+            let body = body_lines.join("\n");
+            checked += 1;
+
+            let has_io = io_markers.iter().any(|m| body.contains(m));
+            let has_lock = lock_markers.iter().any(|m| body.contains(m));
+            let has_spawn_blocking = body.contains("spawn_blocking");
+
+            if has_io && !(is_async && has_spawn_blocking) {
+                violations.push(format!(
+                    "{}: touches I/O or read conn without `pub async fn` + `spawn_blocking`",
+                    fn_name
+                ));
+            }
+            if has_lock && !LEGACY_SMALL_SYNC_COMMANDS.contains(&fn_name.as_str()) {
+                if !(is_async && has_spawn_blocking) {
+                    violations.push(format!(
+                        "{}: acquires DB write lock synchronously (not in LEGACY_SMALL_SYNC_COMMANDS)",
+                        fn_name
+                    ));
+                }
+            }
+            if is_async && has_spawn_blocking {
+                let sb_pos = body.find("spawn_blocking").unwrap();
+                let before_sb = &body[..sb_pos];
+                if before_sb.contains(".db.lock()")
+                    || before_sb.contains("open_read_conn")
+                    || before_sb.contains("with_write_conn")
+                {
+                    violations.push(format!(
+                        "{}: acquires DB lock/read conn BEFORE `spawn_blocking`",
+                        fn_name
+                    ));
+                }
+            }
+
+            i = k + 1;
+        }
+
+        assert!(checked >= 50, "Parser found too few commands ({})", checked);
+        assert!(
+            violations.is_empty(),
+            "Architecture Guard #2 failed:\n{}",
+            violations.join("\n")
+        );
     }
 }

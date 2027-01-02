@@ -1,5 +1,4 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
@@ -11,6 +10,31 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::ai::runtime::{self, AiProviderStatus};
 use crate::db;
+use crate::db::queries::MediaProtocolRow;
+
+pub const IO_PRIO_FOREGROUND: u32 = 10;
+pub const IO_PRIO_THUMB_BASE: u32 = 100;
+pub const IO_PRIO_INDEX: u32 = 200_000;
+pub const IO_PRIO_BACKGROUND_AI: u32 = 300_000;
+
+pub const IO_GLOBAL_LIMIT: usize = 8;
+pub const IO_REMOTE_ROOT_LIMIT: usize = 2;
+pub const IO_LOCAL_ROOT_LIMIT: usize = 4;
+const PROTOCOL_CACHE_CAP: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct CachedPluginRuntime {
+    pub decoders_enabled: HashMap<String, bool>,
+    pub ffmpeg_exe: Option<PathBuf>,
+    pub raw_custom_exe: Option<String>,
+    pub heic_custom_exe: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedMediaProtocolEntry {
+    pub row: MediaProtocolRow,
+    pub recipe_json: Option<String>,
+}
 
 const READ_POOL_MAX: usize = 8;
 pub const CACHE_MARKER_FILE: &str = ".bicasa-cache-dir";
@@ -44,97 +68,235 @@ impl Drop for PooledReadConn {
     }
 }
 
-struct PriorityWaiter {
+struct IoWaiter {
     priority: u32,
     seq: u64,
+    root_key: String,
+    root_limit: usize,
     tx: oneshot::Sender<()>,
 }
 
-impl PartialEq for PriorityWaiter {
-    fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.seq == other.seq
-    }
-}
-
-impl Eq for PriorityWaiter {}
-
-impl PartialOrd for PriorityWaiter {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-// Min-heap semantics: smaller `priority` (topmost row) pops first; ties break FIFO by `seq`.
-impl Ord for PriorityWaiter {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .priority
-            .cmp(&self.priority)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
-struct GateInner {
-    active: usize,
+struct IoBudgetInner {
+    global_active: usize,
+    root_active: HashMap<String, usize>,
     next_seq: u64,
-    waiters: BinaryHeap<PriorityWaiter>,
+    waiters: Vec<IoWaiter>,
 }
 
-pub struct ThumbPriorityGate {
-    max_concurrent: usize,
-    inner: Mutex<GateInner>,
+/// Unified Per-Root NAS / Disk I/O Budget & Priority Gate.
+/// Enforces global concurrency (`8`), remote/NAS root cap (`2`), and local disk root cap (`4`)
+/// with priority-ordered wakeup and zero head-of-line blocking across independent roots.
+pub struct IoBudgetManager {
+    global_limit: usize,
+    remote_limit: usize,
+    local_limit: usize,
+    root_is_remote: Mutex<HashMap<String, bool>>,
+    inner: Mutex<IoBudgetInner>,
 }
 
-pub struct ThumbPermit<'a> {
-    gate: &'a ThumbPriorityGate,
+pub struct IoPermit<'a> {
+    mgr: &'a IoBudgetManager,
+    root_key: String,
 }
 
-impl ThumbPriorityGate {
-    pub fn new(max_concurrent: usize) -> Self {
+impl IoBudgetManager {
+    pub fn new(global_limit: usize, remote_limit: usize, local_limit: usize) -> Self {
         Self {
-            max_concurrent: max_concurrent.max(1),
-            inner: Mutex::new(GateInner {
-                active: 0,
+            global_limit: global_limit.max(1),
+            remote_limit: remote_limit.max(1),
+            local_limit: local_limit.max(1),
+            root_is_remote: Mutex::new(HashMap::new()),
+            inner: Mutex::new(IoBudgetInner {
+                global_active: 0,
+                root_active: HashMap::new(),
                 next_seq: 0,
-                waiters: BinaryHeap::new(),
+                waiters: Vec::new(),
             }),
         }
     }
 
-    pub async fn acquire(&self, priority: u32) -> ThumbPermit<'_> {
-        let rx = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.active < self.max_concurrent {
-                inner.active += 1;
-                return ThumbPermit { gate: self };
-            }
-            let seq = inner.next_seq;
-            inner.next_seq = inner.next_seq.wrapping_add(1);
-            let (tx, rx) = oneshot::channel();
-            inner.waiters.push(PriorityWaiter { priority, seq, tx });
-            rx
+    pub fn root_key_for_path(raw: &str) -> String {
+        let s = raw.trim().replace('/', "\\");
+        let lower = s.to_ascii_lowercase();
+        let stripped = if let Some(rest) = lower.strip_prefix("\\\\?\\unc\\") {
+            return Self::extract_unc_share(rest);
+        } else if let Some(rest) = lower.strip_prefix("\\\\?\\") {
+            rest
+        } else if let Some(rest) = lower.strip_prefix("\\\\") {
+            return Self::extract_unc_share(rest);
+        } else {
+            lower.as_str()
         };
 
-        // If woken via Drop handoff, our slot is already accounted for in `inner.active`.
-        let _ = rx.await;
-        ThumbPermit { gate: self }
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_lowercase());
+        }
+        "default".to_string()
     }
 
-    fn release(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(waiter) = inner.waiters.pop() {
-            if waiter.tx.send(()).is_ok() {
-                // Directly transfer the active slot to the highest-priority live waiter.
-                return;
+    fn extract_unc_share(after_slashes: &str) -> String {
+        let mut parts = after_slashes.split('\\').filter(|p| !p.is_empty());
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if !server.is_empty() && !share.is_empty() {
+            format!("\\\\{}\\{}\\", server, share)
+        } else if !server.is_empty() {
+            format!("\\\\{}\\", server)
+        } else {
+            "\\\\unknown\\".to_string()
+        }
+    }
+
+    fn detect_remote_uncached(root_key: &str) -> bool {
+        if root_key.starts_with("\\\\") {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+            const DRIVE_REMOTE: u32 = 4;
+            let bytes = root_key.as_bytes();
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+                let wide: Vec<u16> = std::ffi::OsStr::new(root_key)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+                return dtype == DRIVE_REMOTE;
             }
         }
-        inner.active = inner.active.saturating_sub(1);
+        false
+    }
+
+    pub fn is_remote_path(&self, path: &str) -> bool {
+        let root_key = Self::root_key_for_path(path);
+        if let Ok(map) = self.root_is_remote.lock() {
+            if let Some(&cached) = map.get(&root_key) {
+                return cached;
+            }
+        }
+        let remote = Self::detect_remote_uncached(&root_key);
+        if let Ok(mut map) = self.root_is_remote.lock() {
+            map.insert(root_key, remote);
+        }
+        remote
+    }
+
+    pub fn limit_for_root_key(&self, root_key: &str) -> usize {
+        let remote = {
+            if let Ok(map) = self.root_is_remote.lock() {
+                map.get(root_key).copied()
+            } else {
+                None
+            }
+        }
+        .unwrap_or_else(|| {
+            let detected = Self::detect_remote_uncached(root_key);
+            if let Ok(mut map) = self.root_is_remote.lock() {
+                map.insert(root_key.to_string(), detected);
+            }
+            detected
+        });
+        if remote {
+            self.remote_limit
+        } else {
+            self.local_limit
+        }
+    }
+
+    #[cfg(test)]
+    fn override_remote_for_test(&self, root_key: &str, is_remote: bool) {
+        if let Ok(mut map) = self.root_is_remote.lock() {
+            map.insert(root_key.to_string(), is_remote);
+        }
+    }
+
+    fn try_acquire_or_enqueue(&self, path: &str, priority: u32) -> (String, Option<oneshot::Receiver<()>>) {
+        let root_key = Self::root_key_for_path(path);
+        let root_limit = self.limit_for_root_key(&root_key);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let r_active = inner.root_active.get(&root_key).copied().unwrap_or(0);
+        if inner.global_active < self.global_limit && r_active < root_limit {
+            inner.global_active += 1;
+            *inner.root_active.entry(root_key.clone()).or_insert(0) += 1;
+            return (root_key, None);
+        }
+        let seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let (tx, rx) = oneshot::channel();
+        inner.waiters.push(IoWaiter {
+            priority,
+            seq,
+            root_key: root_key.clone(),
+            root_limit,
+            tx,
+        });
+        (root_key, Some(rx))
+    }
+
+    pub async fn acquire_async(&self, path: &str, priority: u32) -> IoPermit<'_> {
+        let (root_key, maybe_rx) = self.try_acquire_or_enqueue(path, priority);
+        if let Some(rx) = maybe_rx {
+            let _ = rx.await;
+        }
+        IoPermit {
+            mgr: self,
+            root_key,
+        }
+    }
+
+    /// Blocking acquire intended strictly for dedicated `std::thread::spawn` / `spawn_blocking` workers.
+    /// NEVER call from a Tokio async worker thread.
+    pub fn acquire_blocking(&self, path: &str, priority: u32) -> IoPermit<'_> {
+        let (root_key, maybe_rx) = self.try_acquire_or_enqueue(path, priority);
+        if let Some(rx) = maybe_rx {
+            let _ = rx.blocking_recv();
+        }
+        IoPermit {
+            mgr: self,
+            root_key,
+        }
+    }
+
+    fn release(&self, root_key: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = inner.root_active.get_mut(root_key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                inner.root_active.remove(root_key);
+            }
+        }
+        inner.global_active = inner.global_active.saturating_sub(1);
+
+        // Wake the highest-priority eligible waiter (no head-of-line blocking across roots).
+        while inner.global_active < self.global_limit && !inner.waiters.is_empty() {
+            let best_idx = inner
+                .waiters
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    inner.root_active.get(&w.root_key).copied().unwrap_or(0) < w.root_limit
+                })
+                .min_by_key(|(_, w)| (w.priority, w.seq))
+                .map(|(idx, _)| idx);
+
+            let Some(idx) = best_idx else {
+                break;
+            };
+            let waiter = inner.waiters.swap_remove(idx);
+            if waiter.tx.send(()).is_ok() {
+                inner.global_active += 1;
+                *inner.root_active.entry(waiter.root_key).or_insert(0) += 1;
+            }
+        }
     }
 }
 
-impl Drop for ThumbPermit<'_> {
+impl Drop for IoPermit<'_> {
     fn drop(&mut self) {
-        self.gate.release();
+        self.mgr.release(&self.root_key);
     }
 }
 
@@ -162,8 +324,10 @@ pub struct AppState {
     pub legacy_models_dir: RwLock<Option<PathBuf>>,
     pub locales_dir: PathBuf,
     pub db: Mutex<Connection>,
-    pub thumb_gate: Arc<ThumbPriorityGate>,
+    pub io_budget: Arc<IoBudgetManager>,
     pub thumb_inflight: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    pub cached_plugin_runtime: RwLock<Option<CachedPluginRuntime>>,
+    pub protocol_row_cache: Mutex<HashMap<i64, CachedMediaProtocolEntry>>,
     pub index_cancel: Arc<AtomicBool>,
     pub index_running: Arc<AtomicBool>,
     pub subtree_gen: Arc<AtomicU64>,
@@ -197,11 +361,19 @@ pub struct AppState {
     pub batch_export_done_mtx: Arc<Mutex<bool>>,
     pub batch_export_done_cv: Arc<Condvar>,
     pub last_browse_activity_ms: Arc<AtomicU64>,
+    pub persons_delete_gen: Arc<AtomicU64>,
     pub cached_ai_status: Mutex<Option<AiProviderStatus>>,
 }
 
 impl AppState {
     pub fn initialize() -> Result<Self, String> {
+        #[cfg(debug_assertions)]
+        if let Ok(custom) = std::env::var("BICASA_DATA_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Self::initialize_in_dir(PathBuf::from(trimmed), true);
+            }
+        }
         let base_dir = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("Bicasa");
@@ -315,8 +487,14 @@ impl AppState {
             legacy_models_dir: RwLock::new(legacy_models_dir),
             locales_dir,
             db: Mutex::new(conn),
-            thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
+            io_budget: Arc::new(IoBudgetManager::new(
+                IO_GLOBAL_LIMIT,
+                IO_REMOTE_ROOT_LIMIT,
+                IO_LOCAL_ROOT_LIMIT,
+            )),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
+            cached_plugin_runtime: RwLock::new(None),
+            protocol_row_cache: Mutex::new(HashMap::new()),
             index_cancel: Arc::new(AtomicBool::new(false)),
             index_running: Arc::new(AtomicBool::new(false)),
             subtree_gen: Arc::new(AtomicU64::new(0)),
@@ -349,6 +527,7 @@ impl AppState {
             batch_export_done_mtx: Arc::new(Mutex::new(true)),
             batch_export_done_cv: Arc::new(Condvar::new()),
             last_browse_activity_ms: Arc::new(AtomicU64::new(0)),
+            persons_delete_gen: Arc::new(AtomicU64::new(0)),
             cached_ai_status: Mutex::new(None),
         })
     }
@@ -372,8 +551,14 @@ impl AppState {
             legacy_models_dir: RwLock::new(None),
             locales_dir,
             db: Mutex::new(conn),
-            thumb_gate: Arc::new(ThumbPriorityGate::new(8)),
+            io_budget: Arc::new(IoBudgetManager::new(
+                IO_GLOBAL_LIMIT,
+                IO_REMOTE_ROOT_LIMIT,
+                IO_LOCAL_ROOT_LIMIT,
+            )),
             thumb_inflight: Arc::new(Mutex::new(HashMap::new())),
+            cached_plugin_runtime: RwLock::new(None),
+            protocol_row_cache: Mutex::new(HashMap::new()),
             index_cancel: Arc::new(AtomicBool::new(false)),
             index_running: Arc::new(AtomicBool::new(false)),
             subtree_gen: Arc::new(AtomicU64::new(0)),
@@ -406,6 +591,7 @@ impl AppState {
             batch_export_done_mtx: Arc::new(Mutex::new(true)),
             batch_export_done_cv: Arc::new(Condvar::new()),
             last_browse_activity_ms: Arc::new(AtomicU64::new(0)),
+            persons_delete_gen: Arc::new(AtomicU64::new(0)),
             cached_ai_status: Mutex::new(None),
         })
     }
@@ -578,6 +764,70 @@ impl AppState {
             pool: self.read_pool.clone(),
         })
     }
+
+    #[track_caller]
+    pub fn with_write_conn<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, String>,
+    {
+        #[cfg(debug_assertions)]
+        let caller = std::panic::Location::caller();
+        let mut conn = self.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        #[cfg(debug_assertions)]
+        let started = std::time::Instant::now();
+        let res = f(&mut conn);
+        #[cfg(debug_assertions)]
+        {
+            let elapsed_ms = started.elapsed().as_millis();
+            if elapsed_ms > 50 {
+                eprintln!(
+                    "[bicasa][LOCK-WARN] db write lock held {}ms at {}:{}",
+                    elapsed_ms,
+                    caller.file(),
+                    caller.line()
+                );
+            }
+        }
+        res
+    }
+
+    pub fn bump_persons_delete_gen(&self) {
+        self.persons_delete_gen.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub fn invalidate_plugin_cache(&self) {
+        if let Ok(mut guard) = self.cached_plugin_runtime.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn get_cached_protocol_entry(&self, media_id: i64) -> Option<CachedMediaProtocolEntry> {
+        self.protocol_row_cache
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&media_id).cloned())
+    }
+
+    pub fn put_cached_protocol_entry(&self, media_id: i64, entry: CachedMediaProtocolEntry) {
+        if let Ok(mut map) = self.protocol_row_cache.lock() {
+            if map.len() >= PROTOCOL_CACHE_CAP {
+                map.clear();
+            }
+            map.insert(media_id, entry);
+        }
+    }
+
+    pub fn invalidate_protocol_cache_media(&self, media_id: i64) {
+        if let Ok(mut map) = self.protocol_row_cache.lock() {
+            map.remove(&media_id);
+        }
+    }
+
+    pub fn invalidate_protocol_cache_all(&self) {
+        if let Ok(mut map) = self.protocol_row_cache.lock() {
+            map.clear();
+        }
+    }
 }
 
 pub fn ensure_cache_subdirs(dir: &Path) -> Result<(), String> {
@@ -626,54 +876,91 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn thumb_priority_gate_orders_by_priority_fifo_and_handles_drop() {
+    fn io_budget_enforces_priority_and_per_root_limits_without_hol_blocking() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
 
         rt.block_on(async {
-            let gate = Arc::new(ThumbPriorityGate::new(1));
+            let mgr = Arc::new(IoBudgetManager::new(8, 2, 4));
+            mgr.override_remote_for_test("\\\\nas\\photos\\", true);
+            mgr.override_remote_for_test("c:\\", false);
+
+            // 1. Priority ordering + no slot leak on waiter drop
+            let h1 = mgr.acquire_async("\\\\nas\\photos\\a.jpg", IO_PRIO_INDEX).await;
+            let h2 = mgr.acquire_async("\\\\nas\\photos\\b.jpg", IO_PRIO_INDEX).await;
+
+            // Local SSD must acquire immediately even while remote NAS root is saturated at 2!
+            let local_immediate = tokio::time::timeout(
+                Duration::from_millis(80),
+                mgr.acquire_async("C:\\Local\\x.jpg", IO_PRIO_THUMB_BASE),
+            )
+            .await;
+            assert!(
+                local_immediate.is_ok(),
+                "local root must not be blocked by saturated remote NAS root"
+            );
+            drop(local_immediate.unwrap());
+
             let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-
-            // Hold the single slot while we enqueue waiters
-            let holder = gate.acquire(100).await;
-
             let mut tasks = Vec::new();
-            for (label, prio) in [("low", 50u32), ("high-1", 1), ("high-2", 1), ("mid", 10)] {
-                let g = gate.clone();
+            for (label, prio) in [
+                ("bg-ai", IO_PRIO_BACKGROUND_AI),
+                ("fg-1", IO_PRIO_FOREGROUND),
+                ("fg-2", IO_PRIO_FOREGROUND),
+                ("thumb", IO_PRIO_THUMB_BASE),
+            ] {
+                let m = mgr.clone();
                 let o = order.clone();
                 tasks.push(tokio::spawn(async move {
-                    let _p = g.acquire(prio).await;
+                    let _p = m.acquire_async("\\\\nas\\photos\\q.jpg", prio).await;
                     o.lock().unwrap().push(label);
                 }));
                 tokio::task::yield_now().await;
             }
 
-            // Spawn a waiter and cancel/drop it before releasing holder (must NOT leak active slot)
-            let g_cancel = gate.clone();
+            let m_cancel = mgr.clone();
             let cancel_handle = tokio::spawn(async move {
-                let _p = g_cancel.acquire(0).await;
+                let _p = m_cancel.acquire_async("\\\\nas\\photos\\c.jpg", 0).await;
             });
             tokio::task::yield_now().await;
             cancel_handle.abort();
             let _ = cancel_handle.await;
 
-            drop(holder);
+            drop(h1);
+            drop(h2);
             for t in tasks {
                 t.await.unwrap();
             }
 
-            assert_eq!(
-                *order.lock().unwrap(),
-                vec!["high-1", "high-2", "mid", "low"]
-            );
+            let got = order.lock().unwrap().clone();
+            assert_eq!(got, vec!["fg-1", "fg-2", "thumb", "bg-ai"]);
 
-            // Confirm active count returned to 0 (no slot leak from aborted waiter)
-            let final_permit =
-                tokio::time::timeout(Duration::from_millis(200), gate.acquire(0)).await;
-            assert!(final_permit.is_ok(), "active slot must not leak on waiter drop");
+            // Ensure no active slot leaked after cancellations
+            let p1 = tokio::time::timeout(
+                Duration::from_millis(100),
+                mgr.acquire_async("\\\\nas\\photos\\end1.jpg", 0),
+            )
+            .await;
+            let p2 = tokio::time::timeout(
+                Duration::from_millis(100),
+                mgr.acquire_async("\\\\nas\\photos\\end2.jpg", 0),
+            )
+            .await;
+            assert!(p1.is_ok() && p2.is_ok(), "active slots must not leak on waiter drop");
         });
+
+        assert_eq!(
+            IoBudgetManager::root_key_for_path("\\\\NAS\\MyAlbums\\2026\\a.jpg"),
+            "\\\\nas\\myalbums\\"
+        );
+        assert_eq!(
+            IoBudgetManager::root_key_for_path("\\\\?\\UNC\\NAS\\MyAlbums\\a.jpg"),
+            "\\\\nas\\myalbums\\"
+        );
+        assert_eq!(IoBudgetManager::root_key_for_path("Z:\\Photos\\1.jpg"), "z:\\");
+        assert_eq!(IoBudgetManager::root_key_for_path("\\\\?\\E:\\Albums\\1.jpg"), "e:\\");
     }
 
     #[test]

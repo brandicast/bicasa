@@ -1,8 +1,11 @@
 import type {
+  Album,
   CropRecipe,
   FolderNode,
   LibraryRoot,
   MediaItem,
+  MemoriesOverview,
+  MemoryCard,
   Person,
   PluginManifest,
 } from '@/types/bicasa'
@@ -178,6 +181,24 @@ const PERSON_LOOKS: Record<string, Omit<FaceRenderSpec, 'bbox'> & { bg: string }
     smile: false,
     bg: '#2f384a',
   },
+  'p-kevin': { skin: '#e6c0a2', hair: '#1d1b1f', shirt: '#334e68', hairStyle: 'short', glasses: true, smile: true, bg: '#2f3e4d' },
+  'p-hana': { skin: '#f2d2bc', hair: '#3a261f', shirt: '#7b4b5a', hairStyle: 'long', smile: true, bg: '#4f3841' },
+  'p-uncle': { skin: '#dfb796', hair: '#57534e', shirt: '#4d5b49', hairStyle: 'short', glasses: true, smile: true, bg: '#3e483d' },
+  'p-aunt': { skin: '#edc8aa', hair: '#44352f', shirt: '#6b4c5e', hairStyle: 'bun', smile: true, bg: '#4a3a44' },
+  'p-kai': { skin: '#e2b895', hair: '#232024', shirt: '#4b5563', hairStyle: 'cap', smile: true, bg: '#374151' },
+  'p-yuki': { skin: '#f4d5c0', hair: '#2e221e', shirt: '#3f5c6e', hairStyle: 'long', smile: true, bg: '#344450' },
+  'p-david': { skin: '#e5bea0', hair: '#2f241d', shirt: '#5c4b3c', hairStyle: 'short', smile: true, bg: '#43382f' },
+  'p-sofia': { skin: '#efd0b6', hair: '#4a3022', shirt: '#7c4d3e', hairStyle: 'long', glasses: true, smile: true, bg: '#523b34' },
+  'p-min': { skin: '#ecc7a8', hair: '#1e1c21', shirt: '#3e544c', hairStyle: 'short', smile: true, bg: '#33423d' },
+  'p-chloe': { skin: '#f3d4be', hair: '#543b2a', shirt: '#62486b', hairStyle: 'long', smile: true, bg: '#46374b' },
+  'p-alex': { skin: '#e4bc9c', hair: '#292524', shirt: '#475569', hairStyle: 'cap', glasses: true, smile: false, bg: '#334155' },
+  'p-nana': { skin: '#f1cfb4', hair: '#2d2320', shirt: '#754652', hairStyle: 'bun', smile: true, bg: '#4c343b' },
+  'p-jason': { skin: '#e1b996', hair: '#1f1d20', shirt: '#3b4a5e', hairStyle: 'short', smile: true, bg: '#2e3847' },
+  'p-eva': { skin: '#f0ccb2', hair: '#3b2821', shirt: '#4f5d52', hairStyle: 'long', smile: true, bg: '#3c453e' },
+  'p-ray': { skin: '#e6c1a3', hair: '#302926', shirt: '#594a42', hairStyle: 'short', glasses: true, smile: false, bg: '#403632' },
+  'p-u3': { skin: '#e8c3a5', hair: '#2a221d', shirt: '#4b5563', hairStyle: 'short', smile: false, bg: '#383e47' },
+  'p-u4': { skin: '#f0cdb5', hair: '#35251f', shirt: '#5e4954', hairStyle: 'long', smile: false, bg: '#43363d' },
+  'p-u5': { skin: '#e3b999', hair: '#1c1a1e', shirt: '#44524a', hairStyle: 'cap', smile: false, bg: '#343e38' },
 }
 
 export const INITIAL_PERSONS: Person[] = [
@@ -186,6 +207,7 @@ export const INITIAL_PERSONS: Person[] = [
     name: 'Brandon',
     isUnnamed: false,
     isHidden: false,
+    isFavorite: true,
     coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-brandon'], PERSON_LOOKS['p-brandon'].bg),
     accentTone: '#3b82f6',
   },
@@ -194,6 +216,7 @@ export const INITIAL_PERSONS: Person[] = [
     name: '小美',
     isUnnamed: false,
     isHidden: false,
+    isFavorite: true,
     coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-mei'], PERSON_LOOKS['p-mei'].bg),
     accentTone: '#f472b6',
   },
@@ -229,6 +252,24 @@ export const INITIAL_PERSONS: Person[] = [
     coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-u2'], PERSON_LOOKS['p-u2'].bg),
     accentTone: '#94a3b8',
   },
+  { id: 'p-kevin', name: 'Kevin', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-kevin'], PERSON_LOOKS['p-kevin'].bg), accentTone: '#60a5fa' },
+  { id: 'p-hana', name: 'Hana', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-hana'], PERSON_LOOKS['p-hana'].bg), accentTone: '#fb7185' },
+  { id: 'p-uncle', name: '阿舅', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-uncle'], PERSON_LOOKS['p-uncle'].bg), accentTone: '#4ade80' },
+  { id: 'p-aunt', name: '阿姨', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-aunt'], PERSON_LOOKS['p-aunt'].bg), accentTone: '#c084fc' },
+  { id: 'p-kai', name: 'Kai', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-kai'], PERSON_LOOKS['p-kai'].bg), accentTone: '#38bdf8' },
+  { id: 'p-yuki', name: 'Yuki', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-yuki'], PERSON_LOOKS['p-yuki'].bg), accentTone: '#2dd4bf' },
+  { id: 'p-david', name: 'David', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-david'], PERSON_LOOKS['p-david'].bg), accentTone: '#fb923c' },
+  { id: 'p-sofia', name: 'Sofia', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-sofia'], PERSON_LOOKS['p-sofia'].bg), accentTone: '#f59e0b' },
+  { id: 'p-min', name: '阿明', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-min'], PERSON_LOOKS['p-min'].bg), accentTone: '#34d399' },
+  { id: 'p-chloe', name: 'Chloe', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-chloe'], PERSON_LOOKS['p-chloe'].bg), accentTone: '#a78bfa' },
+  { id: 'p-alex', name: 'Alex', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-alex'], PERSON_LOOKS['p-alex'].bg), accentTone: '#64748b' },
+  { id: 'p-nana', name: 'Nana', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-nana'], PERSON_LOOKS['p-nana'].bg), accentTone: '#f472b6' },
+  { id: 'p-jason', name: 'Jason', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-jason'], PERSON_LOOKS['p-jason'].bg), accentTone: '#3b82f6' },
+  { id: 'p-eva', name: 'Eva', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-eva'], PERSON_LOOKS['p-eva'].bg), accentTone: '#22c55e' },
+  { id: 'p-ray', name: 'Ray', isUnnamed: false, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-ray'], PERSON_LOOKS['p-ray'].bg), accentTone: '#eab308' },
+  { id: 'p-u3', name: '未命名 #3', isUnnamed: true, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-u3'], PERSON_LOOKS['p-u3'].bg), accentTone: '#94a3b8' },
+  { id: 'p-u4', name: '未命名 #4', isUnnamed: true, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-u4'], PERSON_LOOKS['p-u4'].bg), accentTone: '#cbd5e1' },
+  { id: 'p-u5', name: '未命名 #5', isUnnamed: true, isHidden: false, coverAvatarUrl: generateAvatarSvg(PERSON_LOOKS['p-u5'], PERSON_LOOKS['p-u5'].bg), accentTone: '#a8a29e' },
 ]
 
 const CAMERAS = [
@@ -551,3 +592,199 @@ export const INITIAL_PLUGINS: PluginManifest[] = [
     healthStatus: 'healthy',
   },
 ]
+
+export const INITIAL_ALBUM_MEDIA_IDS: Record<string, string[]> = {
+  'alb-kyoto': ['m-01', 'm-02', 'm-05', 'm-08', 'm-09'],
+  'alb-summer': ['m-13', 'm-14', 'm-15', 'm-20'],
+}
+
+const mockMediaById = new Map(INITIAL_MEDIA_ITEMS.map((m) => [m.id, m]))
+
+export const INITIAL_ALBUMS: Album[] = [
+  {
+    id: 'alb-kyoto',
+    name: '京都紅葉精選',
+    coverMediaId: 'm-05',
+    coverThumbUrl: mockMediaById.get('m-05')?.thumbUrl ?? null,
+    itemCount: INITIAL_ALBUM_MEDIA_IDS['alb-kyoto'].length,
+    createdAt: '2026-11-22T10:00:00+08:00',
+    updatedAt: '2026-12-20T18:30:00+08:00',
+  },
+  {
+    id: 'alb-summer',
+    name: '海島夏日',
+    coverMediaId: 'm-13',
+    coverThumbUrl: mockMediaById.get('m-13')?.thumbUrl ?? null,
+    itemCount: INITIAL_ALBUM_MEDIA_IDS['alb-summer'].length,
+    createdAt: '2026-08-20T09:15:00+08:00',
+    updatedAt: '2026-12-10T21:00:00+08:00',
+  },
+]
+
+const MOCK_TODAY_KEY = '2026-12-31'
+
+export function buildMockMemoriesOverview(
+  enabled: boolean,
+  lastSeenDate: string,
+  seedSalt = 0,
+): MemoriesOverview {
+  if (!enabled) {
+    return {
+      enabled: false,
+      dateKey: MOCK_TODAY_KEY,
+      lastSeenDate,
+      hasUnseen: false,
+      cards: [],
+    }
+  }
+
+  const spotlightOptions: Array<{
+    personId: string
+    personName: string
+    coverMediaId: string
+    mediaIds: string[]
+  }> = [
+    {
+      personId: 'p-mei',
+      personName: '小美',
+      coverMediaId: 'm-38',
+      mediaIds: ['m-02', 'm-08', 'm-15', 'm-38', 'm-51', 'm-64'],
+    },
+    {
+      personId: 'p-brandon',
+      personName: 'Brandon',
+      coverMediaId: 'm-25',
+      mediaIds: ['m-02', 'm-15', 'm-25', 'm-41', 'm-49', 'm-51'],
+    },
+    {
+      personId: 'p-grandma',
+      personName: '阿嬤',
+      coverMediaId: 'm-20',
+      mediaIds: ['m-20', 'm-49', 'm-51', 'm-52'],
+    },
+  ]
+
+  const revisitOptions: Array<{
+    folderId: string
+    folderName: string
+    year: number
+    coverMediaId: string
+    mediaIds: string[]
+  }> = [
+    {
+      folderId: 'folder-tokyo',
+      folderName: '東京賞櫻',
+      year: 2025,
+      coverMediaId: 'm-37',
+      mediaIds: ['m-37', 'm-38', 'm-39', 'm-40', 'm-41', 'm-42', 'm-43', 'm-44'],
+    },
+    {
+      folderId: 'folder-taroko',
+      folderName: '花蓮太魯閣',
+      year: 2025,
+      coverMediaId: 'm-45',
+      mediaIds: ['m-45', 'm-46', 'm-47', 'm-49', 'm-50'],
+    },
+    {
+      folderId: 'folder-family',
+      folderName: '家庭聚餐',
+      year: 2025,
+      coverMediaId: 'm-51',
+      mediaIds: ['m-51', 'm-52', 'm-54', 'm-55', 'm-56'],
+    },
+  ]
+
+  const spot = spotlightOptions[Math.abs(seedSalt) % spotlightOptions.length]
+  const rev = revisitOptions[Math.abs(seedSalt) % revisitOptions.length]
+
+  const cards: MemoryCard[] = [
+    {
+      id: `on-this-day-${MOCK_TODAY_KEY}`,
+      slot: 'on_this_day',
+      titleKey: 'memories.slot.onThisDay',
+      titleParams: { month: '12', day: '31', spanYears: '10' },
+      personId: null,
+      personName: null,
+      folderId: null,
+      folderName: null,
+      year: 2016,
+      month: 12,
+      spanYears: 10,
+      subtitleHint: '2016',
+      coverMediaId: 'm-35',
+      coverThumbUrl: mockMediaById.get('m-35')?.thumbUrl ?? null,
+      mediaIds: ['m-35', 'm-36', 'm-57', 'm-58', 'm-59', 'm-60'],
+      itemCount: 6,
+      canShuffle: false,
+      dateKey: MOCK_TODAY_KEY,
+    },
+    {
+      id: `person-spotlight-${spot.personId}`,
+      slot: 'person_spotlight',
+      titleKey: 'memories.slot.personSpotlight',
+      titleParams: { name: spot.personName },
+      personId: spot.personId,
+      personName: spot.personName,
+      folderId: null,
+      folderName: null,
+      year: null,
+      month: null,
+      spanYears: null,
+      subtitleHint: spot.personName,
+      coverMediaId: spot.coverMediaId,
+      coverThumbUrl: mockMediaById.get(spot.coverMediaId)?.thumbUrl ?? null,
+      mediaIds: spot.mediaIds,
+      itemCount: spot.mediaIds.length,
+      canShuffle: true,
+      dateKey: MOCK_TODAY_KEY,
+    },
+    {
+      id: `revisit-folder-${rev.folderId}`,
+      slot: 'revisit_moment',
+      titleKey: 'memories.slot.revisitMoment',
+      titleParams: { folder: rev.folderName, year: String(rev.year) },
+      personId: null,
+      personName: null,
+      folderId: rev.folderId,
+      folderName: rev.folderName,
+      year: rev.year,
+      month: null,
+      spanYears: 1,
+      subtitleHint: String(rev.year),
+      coverMediaId: rev.coverMediaId,
+      coverThumbUrl: mockMediaById.get(rev.coverMediaId)?.thumbUrl ?? null,
+      mediaIds: rev.mediaIds,
+      itemCount: rev.mediaIds.length,
+      canShuffle: true,
+      dateKey: MOCK_TODAY_KEY,
+    },
+    {
+      id: `year-in-review-2026`,
+      slot: 'year_in_review',
+      titleKey: 'memories.slot.yearInReview',
+      titleParams: { year: '2026' },
+      personId: null,
+      personName: null,
+      folderId: null,
+      folderName: null,
+      year: 2026,
+      month: null,
+      spanYears: null,
+      subtitleHint: '2026',
+      coverMediaId: 'm-02',
+      coverThumbUrl: mockMediaById.get('m-02')?.thumbUrl ?? null,
+      mediaIds: ['m-02', 'm-08', 'm-15', 'm-25', 'm-38', 'm-41', 'm-49', 'm-51'],
+      itemCount: 8,
+      canShuffle: false,
+      dateKey: MOCK_TODAY_KEY,
+    },
+  ]
+
+  return {
+    enabled: true,
+    dateKey: MOCK_TODAY_KEY,
+    lastSeenDate,
+    hasUnseen: cards.length > 0 && lastSeenDate !== MOCK_TODAY_KEY,
+    cards,
+  }
+}

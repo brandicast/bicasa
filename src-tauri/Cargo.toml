@@ -1,13 +1,13 @@
 [package]
 name = "bicasa"
-version = "0.3.4"
+version = "0.4.0"
 description = "Bicasa v2 - Modern darkroom photo manager"
 authors = ["brandicast"]
 edition = "2021"
 
 [lib]
 name = "bicasa_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["staticlib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -52,6 +52,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Optimize app crate in dev mode while keeping debug assertions enabled so
+# `BICASA_DATA_DIR` isolation stays strictly dev-only.
+[profile.dev]
+opt-level = 2
 
 # Optimize third-party crates (image, tiff, fast_image_resize, libwebp, rusqlite) even in dev mode
 # so thumbnail decoding runs at near-release speed while keeping incremental edits fast.

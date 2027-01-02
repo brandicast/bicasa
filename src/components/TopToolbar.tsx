@@ -4,6 +4,7 @@ import {
   ChevronRight,
   FileText,
   FolderOutput,
+  FolderPlus,
   Heart,
   Info,
   Loader2,
@@ -22,7 +23,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useT } from '@/i18n'
-import { localizePersonName } from '@/i18n/localizeBackend'
+import { localizeMemoryTitle, localizePersonName } from '@/i18n/localizeBackend'
 import { cn } from '@/lib/utils'
 import { useBicasaStore } from '@/stores/useBicasaStore'
 import type { SortOption } from '@/types/bicasa'
@@ -51,7 +52,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
   const activePersonId = useBicasaStore((s) => s.activePersonId)
   const personFilterIds = useBicasaStore((s) => s.personFilterIds)
   const personFilterMode = useBicasaStore((s) => s.personFilterMode)
-  const personReturnStack = useBicasaStore((s) => s.personReturnStack)
+  const viewReturnStack = useBicasaStore((s) => s.viewReturnStack)
   const folders = useBicasaStore((s) => s.folders)
   const persons = useBicasaStore((s) => s.persons)
 
@@ -61,6 +62,8 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
   const toggleShowFilenames = useBicasaStore((s) => s.toggleShowFilenames)
   const sortBy = useBicasaStore((s) => s.sortBy)
   const setSortBy = useBicasaStore((s) => s.setSortBy)
+  const memorySortBy = useBicasaStore((s) => s.memorySortBy)
+  const setMemorySortBy = useBicasaStore((s) => s.setMemorySortBy)
 
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const isCropMode = useBicasaStore((s) => s.isCropMode)
@@ -71,7 +74,14 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
   const navigateToAll = useBicasaStore((s) => s.navigateToAll)
   const navigateToFolder = useBicasaStore((s) => s.navigateToFolder)
   const navigateToPeople = useBicasaStore((s) => s.navigateToPeople)
-  const navigateBackFromPersonView = useBicasaStore((s) => s.navigateBackFromPersonView)
+  const navigateToMemories = useBicasaStore((s) => s.navigateToMemories)
+  const navigateToAlbums = useBicasaStore((s) => s.navigateToAlbums)
+  const navigateBackFromReturnStack = useBicasaStore((s) => s.navigateBackFromReturnStack)
+  const albums = useBicasaStore((s) => s.albums)
+  const activeAlbumId = useBicasaStore((s) => s.activeAlbumId)
+  const memoriesOverview = useBicasaStore((s) => s.memoriesOverview)
+  const activeMemoryCardId = useBicasaStore((s) => s.activeMemoryCardId)
+  const openAddToAlbumDialog = useBicasaStore((s) => s.openAddToAlbumDialog)
   const closeLightbox = useBicasaStore((s) => s.closeLightbox)
   const exitCropMode = useBicasaStore((s) => s.exitCropMode)
   const toggleFaceOverlay = useBicasaStore((s) => s.toggleFaceOverlay)
@@ -111,36 +121,57 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
   const filterSuffix =
     personFilterMode === 'and' ? t('toolbar.filterSuffixAnd') : t('toolbar.filterSuffixOr')
 
-  const prevReturn = personReturnStack[personReturnStack.length - 1] ?? null
-  const personBackTooltip = (() => {
-    if (!prevReturn) return t('toolbar.backToPeopleTooltip')
+  const prevReturn = viewReturnStack[viewReturnStack.length - 1] ?? null
+  const returnTargetLabel = (() => {
+    if (!prevReturn) return t('toolbar.peopleShort')
     switch (prevReturn.view) {
       case 'all':
-        return t('toolbar.backToAllTooltip')
+        return t('toolbar.allMedia')
       case 'favorites':
-        return t('toolbar.backToFavoritesTooltip')
-      case 'folder': {
-        const name = folders[prevReturn.folderId]?.name || prevReturn.label || t('toolbar.library')
-        return t('toolbar.backToTargetTooltip', { name })
+        return t('toolbar.favorites')
+      case 'folder':
+        return folders[prevReturn.folderId]?.name || prevReturn.label || t('toolbar.library')
+      case 'album-detail':
+        return (
+          (prevReturn.albumId ? albums.find((a) => a.id === prevReturn.albumId)?.name : undefined) ||
+          prevReturn.label ||
+          t('toolbar.albums')
+        )
+      case 'memory-detail': {
+        const card = prevReturn.memoryCardId
+          ? memoriesOverview?.cards.find((c) => c.id === prevReturn.memoryCardId)
+          : undefined
+        return card ? localizeMemoryTitle(card, t) : prevReturn.label || t('toolbar.memories')
       }
       case 'person-detail': {
         const p = prevReturn.personId
           ? persons.find((x) => x.id === prevReturn.personId)
           : undefined
-        const name = p
+        return p
           ? localizePersonName(p.name, p.isUnnamed, t)
-          : (prevReturn.label || t('toolbar.peopleShort'))
-        return t('toolbar.backToTargetTooltip', { name })
+          : prevReturn.label || t('toolbar.peopleShort')
       }
       case 'people-filter':
-        return t('toolbar.backToTargetTooltip', {
-          name: prevReturn.label || t('toolbar.multiSelectFilter'),
-        })
+        return prevReturn.label || t('toolbar.multiSelectFilter')
       case 'people':
       default:
-        return t('toolbar.backToPeopleTooltip')
+        return t('toolbar.peopleShort')
     }
   })()
+  const showBackReturnButton =
+    !lightboxItem &&
+    (viewReturnStack.length > 0 || activeView === 'person-detail' || activeView === 'people-filter')
+  const backButtonTooltip = prevReturn
+    ? t('toolbar.backToTargetTooltip', { name: returnTargetLabel })
+    : t('toolbar.backToPeopleTooltip')
+
+  const activeAlbum = activeAlbumId ? albums.find((a) => a.id === activeAlbumId) ?? null : null
+  const activeMemoryCard = activeMemoryCardId
+    ? memoriesOverview?.cards.find((c) => c.id === activeMemoryCardId) ?? null
+    : null
+  const activeMemoryTitle = activeMemoryCard
+    ? localizeMemoryTitle(activeMemoryCard, t)
+    : t('toolbar.memories')
 
   const canBatchExport =
     !lightboxItem &&
@@ -159,16 +190,16 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
         : `${filterTitle}${filterSuffix}`
 
   return (
-    <header className="chrome-select-none z-20 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-toolbar)] px-3 backdrop-blur-md">
+    <header className="chrome-select-none z-20 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-toolbar)] px-3 backdrop-blur-md overflow-hidden">
       {/* Left: Sidebar toggle + Breadcrumbs */}
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
               variant="ghost"
               size="icon-sm"
               onClick={toggleLeftSidebar}
-              className={cn(leftSidebarOpen && 'text-[var(--text-primary)]')}
+              className={cn('shrink-0', leftSidebarOpen && 'text-[var(--text-primary)]')}
               aria-label={t('toolbar.toggleLeftSidebar')}
             >
               <PanelLeft className="h-4 w-4" />
@@ -184,9 +215,9 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                 variant="ghost"
                 size="sm"
                 onClick={isCropMode ? exitCropMode : closeLightbox}
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                className="shrink-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
+                <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
                 <span>{isCropMode ? t('toolbar.cancelEdit') : t('common.back')}</span>
               </Button>
             </TooltipTrigger>
@@ -194,24 +225,28 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
               {isCropMode ? t('toolbar.exitEditTooltip') : t('toolbar.backToGridTooltip')}
             </TooltipContent>
           </Tooltip>
-        ) : (activeView === 'person-detail' || activeView === 'people-filter') ? (
+        ) : showBackReturnButton ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={navigateBackFromPersonView}
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                onClick={navigateBackFromReturnStack}
+                className="max-w-[168px] shrink-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>{t('common.back')}</span>
+                <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                <span className="max-w-[136px] truncate">
+                  {prevReturn
+                    ? t('toolbar.backToShort', { name: returnTargetLabel })
+                    : t('common.back')}
+                </span>
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{personBackTooltip}</TooltipContent>
+            <TooltipContent>{backButtonTooltip}</TooltipContent>
           </Tooltip>
         ) : null}
 
-        <nav className="flex min-w-0 items-center gap-1 text-[13px] font-medium">
+        <nav className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-[13px] font-medium">
           {lightboxItem ? (
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="truncate text-[var(--text-primary)]">{lightboxItem.filename}</span>
@@ -227,6 +262,36 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
             <span className="truncate text-[var(--text-primary)]">{t('toolbar.favorites')}</span>
           ) : activeView === 'people' ? (
             <span className="truncate text-[var(--text-primary)]">{t('toolbar.people')}</span>
+          ) : activeView === 'memories' ? (
+            <span className="truncate text-[var(--text-primary)]">{t('toolbar.memories')}</span>
+          ) : activeView === 'memory-detail' ? (
+            <div className="flex min-w-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={navigateToMemories}
+                className="shrink-0 whitespace-nowrap text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {t('toolbar.memories')}
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span className="truncate text-[var(--text-primary)]">{activeMemoryTitle}</span>
+            </div>
+          ) : activeView === 'albums' ? (
+            <span className="truncate text-[var(--text-primary)]">{t('toolbar.albums')}</span>
+          ) : activeView === 'album-detail' ? (
+            <div className="flex min-w-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={navigateToAlbums}
+                className="shrink-0 whitespace-nowrap text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {t('toolbar.albums')}
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span className="truncate text-[var(--text-primary)]">
+                {activeAlbum?.name ?? t('toolbar.albums')}
+              </span>
+            </div>
           ) : activeView === 'person-detail' ? (
             <div className="flex min-w-0 items-center gap-1">
               <button
@@ -265,7 +330,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                   {i > 0 && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />}
                   <button
                     type="button"
-                    onClick={() => navigateToFolder(node.id)}
+                    onClick={() => navigateToFolder(node.id, { preserveReturnStack: viewReturnStack.length > 0 })}
                     className={cn(
                       'truncate rounded-[4px] px-1 py-0.5 transition-colors cursor-pointer',
                       i === folderChain.length - 1
@@ -292,18 +357,18 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
         <button
           type="button"
           onClick={() => setSearchOpen(true)}
-          className="hidden h-8 w-[260px] shrink-0 items-center gap-2 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)] md:flex cursor-pointer"
+          className="hidden h-8 w-[180px] min-w-[148px] shrink items-center gap-2 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)] md:flex lg:w-[210px] xl:w-[260px] cursor-pointer"
         >
           <Search className="h-3.5 w-3.5 shrink-0" />
           <span className="flex-1 truncate text-left">{t('toolbar.searchPlaceholder')}</span>
-          <kbd className="rounded bg-[var(--bg-chip)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--text-muted)]">
+          <kbd className="shrink-0 rounded bg-[var(--bg-chip)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--text-muted)]">
             Ctrl+K
           </kbd>
         </button>
       )}
 
       {/* Right: Context-sensitive minimal controls */}
-      <div className="flex flex-1 items-center justify-end gap-1.5">
+      <div className="flex shrink-0 items-center justify-end gap-1.5">
         <Button
           variant="ghost"
           size="icon-sm"
@@ -359,6 +424,20 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
               <TooltipContent>
                 {lightboxItem.isFavorite ? t('toolbar.removeFavoriteTooltip') : t('toolbar.addFavoriteTooltip')}
               </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => openAddToAlbumDialog([lightboxItem.id])}
+                  aria-label={t('toolbar.addToAlbum')}
+                >
+                  <FolderPlus className="h-4 w-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t('toolbar.addToAlbum')}</TooltipContent>
             </Tooltip>
 
             {lightboxItem.mediaType === 'image' && (
@@ -422,7 +501,7 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
               </Button>
             )}
 
-            {activeView !== 'people' && (
+            {activeView !== 'people' && activeView !== 'memories' && activeView !== 'albums' && (
               <>
                 {/* Thumbnail size slider: left = small (10 cols), right = large (3 cols) */}
                 <Tooltip>
@@ -470,14 +549,41 @@ export function TopToolbar({ zoomPercent, onResetZoom, visibleIds }: TopToolbarP
                         </Button>
                       </DropdownMenuTrigger>
                     </TooltipTrigger>
-                    <TooltipContent>{t('toolbar.sortTooltip', { label: sortLabels[sortBy] })}</TooltipContent>
+                    <TooltipContent>
+                      {t('toolbar.sortTooltip', {
+                        label:
+                          activeView === 'memory-detail'
+                            ? memorySortBy === 'curated'
+                              ? t('toolbar.sortCurated')
+                              : sortLabels[memorySortBy]
+                            : sortLabels[sortBy],
+                      })}
+                    </TooltipContent>
                   </Tooltip>
                   <DropdownMenuContent align="end">
+                    {activeView === 'memory-detail' && (
+                      <DropdownMenuCheckboxItem
+                        checked={memorySortBy === 'curated'}
+                        onCheckedChange={() => setMemorySortBy('curated')}
+                      >
+                        {t('toolbar.sortCurated')}
+                      </DropdownMenuCheckboxItem>
+                    )}
                     {(Object.keys(sortLabels) as SortOption[]).map((key) => (
                       <DropdownMenuCheckboxItem
                         key={key}
-                        checked={sortBy === key}
-                        onCheckedChange={() => setSortBy(key)}
+                        checked={
+                          activeView === 'memory-detail'
+                            ? memorySortBy === key
+                            : sortBy === key
+                        }
+                        onCheckedChange={() => {
+                          if (activeView === 'memory-detail') {
+                            setMemorySortBy(key)
+                          } else {
+                            setSortBy(key)
+                          }
+                        }}
                       >
                         {sortLabels[key]}
                       </DropdownMenuCheckboxItem>

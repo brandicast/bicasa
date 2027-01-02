@@ -138,3 +138,40 @@ body,
 .animate-toast-in {
   animation: slideUpFade 180ms cubic-bezier(0.2, 0, 0, 1);
 }
+
+@keyframes memoryDotPulse {
+  0%, 100% {
+    opacity: 0.72;
+    transform: scale(1);
+    box-shadow: 0 0 0 0 var(--accent-soft);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.22);
+    box-shadow: 0 0 0 4px var(--accent-soft);
+  }
+}
+
+.memory-dot-pulse {
+  animation: memoryDotPulse 1.5s ease-in-out 3 forwards;
+}
+
+@keyframes twinOrbitSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.bicasa-twin-orbit {
+  animation: twinOrbitSpin 1.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .memory-dot-pulse,
+  .bicasa-twin-orbit {
+    animation: none;
+  }
+}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BicasaLoader } from '@/components/BicasaLoader'
 import { applyTheme } from '@/lib/themes'
 import { useLocale } from '@/i18n'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -11,6 +12,9 @@ import { LightboxView } from '@/features/lightbox/LightboxView'
 import { CropEditor } from '@/features/editor/CropEditor'
 import { PeopleView } from '@/features/people/PeopleView'
 import { RenameMergeDialog } from '@/features/people/RenameMergeDialog'
+import { MemoriesView } from '@/features/albums/MemoriesView'
+import { AlbumsView } from '@/features/albums/AlbumsView'
+import { AddToAlbumDialog } from '@/features/albums/AddToAlbumDialog'
 import { SettingsModal } from '@/features/settings/SettingsModal'
 import { SearchModal } from '@/features/search/SearchModal'
 import { BatchExportModal } from '@/features/export/BatchExportModal'
@@ -70,7 +74,12 @@ export default function AppShell() {
   const activePersonId = useBicasaStore((s) => s.activePersonId)
   const personFilterIds = useBicasaStore((s) => s.personFilterIds)
   const personFilterMode = useBicasaStore((s) => s.personFilterMode)
+  const activeAlbumId = useBicasaStore((s) => s.activeAlbumId)
+  const albumMediaIdsMap = useBicasaStore((s) => s.albumMediaIdsMap)
+  const activeMemoryCardId = useBicasaStore((s) => s.activeMemoryCardId)
+  const memoriesOverview = useBicasaStore((s) => s.memoriesOverview)
   const sortBy = useBicasaStore((s) => s.sortBy)
+  const memorySortBy = useBicasaStore((s) => s.memorySortBy)
   const gridColumns = useBicasaStore((s) => s.gridColumns)
   const leftSidebarOpen = useBicasaStore((s) => s.leftSidebarOpen)
   const rightInspectorOpen = useBicasaStore((s) => s.rightInspectorOpen)
@@ -144,9 +153,29 @@ export default function AppShell() {
         activePersonId,
         personFilterIds,
         personFilterMode,
+        activeAlbumId,
+        albumMediaIdsMap,
+        activeMemoryCardId,
+        memoriesOverview,
         sortBy,
+        memorySortBy,
       }),
-    [backendMode, mediaItems, folders, activeView, activeFolderId, activePersonId, personFilterIds, personFilterMode, sortBy],
+    [
+      backendMode,
+      mediaItems,
+      folders,
+      activeView,
+      activeFolderId,
+      activePersonId,
+      personFilterIds,
+      personFilterMode,
+      activeAlbumId,
+      albumMediaIdsMap,
+      activeMemoryCardId,
+      memoriesOverview,
+      sortBy,
+      memorySortBy,
+    ],
   )
 
   const visibleIds = useMemo(() => visibleItems.map((m) => m.id), [visibleItems])
@@ -160,12 +189,11 @@ export default function AppShell() {
 
   if (backendMode === 'tauri' && isInitializing) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-muted)] select-none">
-        {/* Future app logo slot */}
-        <div className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--bg-surface)] ring-1 ring-[var(--border-subtle)]">
-          <span className="h-3.5 w-3.5 rounded-full bg-[var(--accent)] opacity-90" />
-        </div>
-        <span className="text-[12px] font-medium tracking-wider opacity-70">Bicasa</span>
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-3.5 bg-[var(--bg-canvas)] text-[var(--text-muted)] select-none">
+        <BicasaLoader size="md" />
+        <span className="text-[12px] font-medium tracking-[0.14em] text-[var(--text-muted)]">
+          Bicasa
+        </span>
       </div>
     )
   }
@@ -192,6 +220,10 @@ export default function AppShell() {
             <div className="h-full w-full" aria-hidden={Boolean(lightboxMediaId)}>
               {activeView === 'people' ? (
                 <PeopleView />
+              ) : activeView === 'memories' ? (
+                <MemoriesView />
+              ) : activeView === 'albums' ? (
+                <AlbumsView />
               ) : (
                 <PhotoGrid items={visibleItems} />
               )}
@@ -228,6 +260,7 @@ export default function AppShell() {
         <SearchModal />
         <BatchExportModal />
         <RenameMergeDialog />
+        <AddToAlbumDialog />
         <SettingsModal />
         <ToastViewport />
       </div>

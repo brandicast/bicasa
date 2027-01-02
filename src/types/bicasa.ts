@@ -2,9 +2,21 @@ export type MediaType = 'image' | 'video'
 
 export type SortOption = 'date-desc' | 'date-asc' | 'name-asc' | 'size-desc'
 
-export type ActiveView = 'all' | 'favorites' | 'people' | 'folder' | 'person-detail' | 'people-filter'
+export type ActiveView =
+  | 'all'
+  | 'favorites'
+  | 'people'
+  | 'folder'
+  | 'person-detail'
+  | 'people-filter'
+  | 'memories'
+  | 'memory-detail'
+  | 'albums'
+  | 'album-detail'
 
-export type SettingsTab = 'general' | 'storage' | 'plugins' | 'ai' | 'appearance'
+export type ExportStructure = 'preserve_tree' | 'flat'
+
+export type SettingsTab = 'general' | 'storage' | 'plugins' | 'ai' | 'appearance' | 'about'
 
 export type HardwareMode = 'directml' | 'cpu'
 
@@ -116,12 +128,65 @@ export interface Person {
   name: string
   isUnnamed: boolean
   isHidden: boolean
+  isFavorite?: boolean
   coverFaceId?: string | null
   coverAvatarUrl: string
   accentTone: string
   faceCount?: number
   photoCount?: number
   createdAt?: string
+}
+
+export interface Album {
+  id: string
+  name: string
+  coverMediaId: string | null
+  coverThumbUrl: string | null
+  itemCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export type MemorySlot =
+  | 'on_this_day'
+  | 'this_week'
+  | 'this_month'
+  | 'person_spotlight'
+  | 'revisit_moment'
+  | 'year_in_review'
+
+export interface MemoryCard {
+  id: string
+  slot: MemorySlot
+  titleKey: string
+  titleParams: Record<string, string>
+  personId: string | null
+  personName: string | null
+  folderId: string | null
+  folderName: string | null
+  year: number | null
+  month: number | null
+  spanYears: number | null
+  subtitleHint: string | null
+  coverMediaId: string
+  coverThumbUrl?: string | null
+  mediaIds: string[]
+  itemCount: number
+  canShuffle: boolean
+  dateKey: string
+}
+
+export interface MemoriesSettings {
+  enabled: boolean
+  lastSeenDate: string
+}
+
+export interface MemoriesOverview {
+  enabled: boolean
+  dateKey: string
+  lastSeenDate: string
+  hasUnseen: boolean
+  cards: MemoryCard[]
 }
 
 export interface ClusterStats {
@@ -276,6 +341,9 @@ export interface FaceScanProgress {
   yielding: boolean
   processed: number
   total: number
+  alreadyScanned: number
+  overallTotal: number
+  isResuming: boolean
   facesFound: number
   currentFilename: string
   activeProvider: string
@@ -355,15 +423,19 @@ export interface CustomLocalePack {
   coverage: number
 }
 
-export interface PersonReturnContext {
+export interface ViewReturnContext {
   view: ActiveView
   folderId: string
   personId: string | null
   personFilterIds: string[]
   personFilterMode: PersonFilterMode
+  albumId: string | null
+  memoryCardId: string | null
   scrollOffset: number
   lightboxMediaId: string | null
   selectedMediaId: string | null
   mediaLoadLimit: number
   label?: string
 }
+
+export type PersonReturnContext = ViewReturnContext

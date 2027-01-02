@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   AlertCircle,
   AlertTriangle,
@@ -466,7 +467,23 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
   const [imageLoadError, setImageLoadError] = useState(false)
 
   const item = items.find((m) => m.id === lightboxMediaId) ?? null
-  const visibleIds = items.map((m) => m.id)
+  const visibleIds = useMemo(() => items.map((m) => m.id), [items])
+  const activeItemIdx = useMemo(
+    () => (lightboxMediaId ? items.findIndex((m) => m.id === lightboxMediaId) : -1),
+    [items, lightboxMediaId],
+  )
+  const FILMSTRIP_ITEM_W = 64
+  const FILMSTRIP_GAP = 6
+  const FILMSTRIP_STRIDE = FILMSTRIP_ITEM_W + FILMSTRIP_GAP
+  const filmstripVirtualizer = useVirtualizer({
+    horizontal: true,
+    count: items.length,
+    getScrollElement: () => filmstripRef.current,
+    estimateSize: () => FILMSTRIP_STRIDE,
+    overscan: 10,
+  })
+  const totalFilmstripWidth =
+    items.length > 0 ? Math.max(0, filmstripVirtualizer.getTotalSize() - FILMSTRIP_GAP) : 0
   const recipe = item ? editRecipes[item.id] : undefined
   const isEdited = hasCropChanges(recipe)
   const canShowFaceOverlay = showFaceOverlay && (backendMode === 'tauri' || !isEdited)
@@ -505,14 +522,11 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
     dragStartRef.current = null
   }, [lightboxMediaId, item?.fullUrl, setZoom, setPan])
 
-  // Auto-center active thumbnail inside filmstrip
+  // Auto-center active thumbnail inside virtualized filmstrip
   useEffect(() => {
-    if (!lightboxMediaId || !filmstripRef.current) return
-    const activeBtn = filmstripRef.current.querySelector(
-      `[data-film-id="${lightboxMediaId}"]`,
-    ) as HTMLElement | null
-    activeBtn?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
-  }, [lightboxMediaId])
+    if (activeItemIdx < 0) return
+    filmstripVirtualizer.scrollToIndex(activeItemIdx, { align: 'center', behavior: 'auto' })
+  }, [activeItemIdx, filmstripVirtualizer])
 
   // Clear face popover state immediately if overlay cannot be shown or active face disappears (e.g. cropped out)
   useEffect(() => {
@@ -1085,43 +1099,55 @@ export function LightboxView({ items, zoom, setZoom, pan, setPan }: LightboxView
         )}
       </div>
 
-      {/* Bottom Filmstrip (auto-dims subtly when pointer moves away) */}
+      {/* Bottom Filmstrip (horizontally virtualized; auto-dims subtly when pointer moves away) */}
       <div className="chrome-select-none shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-filmstrip)] px-3 py-2 opacity-85 transition-opacity duration-200 hover:opacity-100">
         <div
           ref={filmstripRef}
-          className="mx-auto flex max-w-full items-center gap-1.5 overflow-x-auto pb-0.5"
+          className="h-14 w-full overflow-x-auto overflow-y-hidden"
         >
-          {items.map((thumb) => {
-            const active = thumb.id === item.id
-            return (
-              <button
-                key={thumb.id}
-                data-film-id={thumb.id}
-                type="button"
-                onClick={() => openLightbox(thumb.id)}
-                className={cn(
-                  'relative h-12 w-16 shrink-0 overflow-hidden rounded-[4px] bg-[var(--bg-tile-placeholder)] transition-all duration-150 cursor-pointer',
-                  active
-                    ? 'opacity-100 ring-2 ring-[var(--accent)] scale-[1.03]'
-                    : 'opacity-50 hover:opacity-90',
-                )}
-                title={thumb.filename}
-              >
-                <img
-                  src={thumb.thumbUrl}
-                  alt={thumb.filename}
-                  loading="lazy"
-                  draggable={false}
-                  className="h-full w-full object-cover"
-                />
-                {thumb.mediaType === 'video' && (
-                  <span className="absolute bottom-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-black/70 text-white">
-                    <Play className="h-2 w-2 fill-current" />
-                  </span>
-                )}
-              </button>
-            )
-          })}
+          <div
+            className="relative mx-auto h-full"
+            style={{ width: `${totalFilmstripWidth}px` }}
+          >
+            {filmstripVirtualizer.getVirtualItems().map((vItem) => {
+              const thumb = items[vItem.index]
+              if (!thumb) return null
+              const active = thumb.id === item.id
+              return (
+                <button
+                  key={thumb.id}
+                  data-film-id={thumb.id}
+                  type="button"
+                  onClick={() => openLightbox(thumb.id)}
+                  style={{
+                    transform: `translateX(${vItem.start}px)`,
+                    width: `${FILMSTRIP_ITEM_W}px`,
+                  }}
+                  className={cn(
+                    'absolute left-0 top-1 h-12 overflow-hidden rounded-[4px] bg-[var(--bg-tile-placeholder)] transition-opacity duration-150 cursor-pointer',
+                    active
+                      ? 'z-10 opacity-100 ring-2 ring-[var(--accent)]'
+                      : 'opacity-50 hover:opacity-90',
+                  )}
+                  title={thumb.filename}
+                >
+                  <img
+                    src={thumb.thumbUrl}
+                    alt={thumb.filename}
+                    loading="lazy"
+                    decoding="async"
+                    draggable={false}
+                    className="h-full w-full object-cover"
+                  />
+                  {thumb.mediaType === 'video' && (
+                    <span className="pointer-events-none absolute bottom-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-black/70 text-white">
+                      <Play className="h-2 w-2 fill-current" />
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
         </div>
       </div>
 

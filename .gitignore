@@ -52,6 +52,8 @@ docs/RELEASE_READINESS_AUDIT*.md
 # Local QA reports
 QA/
 bicasa.code-workspace
+.checkpoint.md
+.ai_team/
 
 # MSIX packaging & local signing artifacts
 src-tauri/msix/store-identity.local.json

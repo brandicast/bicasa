@@ -26,6 +26,47 @@ pub struct SingleMediaFaceScanResult {
 
 pub const FACE_SCAN_PROGRESS_EVENT: &str = "bicasa://face-scan-progress";
 const YIELD_DURATION_MS: u64 = 1500;
+const CLUSTER_INTERVAL_MEDIA: usize = 200;
+const BUSY_MAX_RETRIES: usize = 5;
+const BUSY_RETRY_DELAYS_MS: [u64; 5] = [120, 180, 240, 300, 300];
+
+pub fn is_sqlite_busy_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("sqlite_busy")
+        || lower.contains("busy")
+}
+
+pub fn retry_on_busy<T, F>(max_retries: usize, mut op: F) -> Result<T, String>
+where
+    F: FnMut() -> Result<T, String>,
+{
+    let cap = max_retries.min(BUSY_RETRY_DELAYS_MS.len());
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(err) if is_sqlite_busy_error(&err) && attempt < cap => {
+                std::thread::sleep(Duration::from_millis(BUSY_RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn mark_media_scan_status_with_retry(state: &AppState, media_id: i64, status: i32) -> Result<(), String> {
+    retry_on_busy(BUSY_MAX_RETRIES, || {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "UPDATE media_items SET face_scan_status = ?2 WHERE id = ?1",
+            params![media_id, status],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +76,9 @@ pub struct FaceScanProgressEvent {
     pub yielding: bool,
     pub processed: usize,
     pub total: usize,
+    pub already_scanned: usize,
+    pub overall_total: usize,
+    pub is_resuming: bool,
     pub faces_found: usize,
     pub current_filename: String,
     pub active_provider: String,
@@ -53,6 +97,9 @@ struct FaceScanGuard {
     app: AppHandle,
     processed: usize,
     total: usize,
+    already_scanned: usize,
+    overall_total: usize,
+    is_resuming: bool,
     faces_found: usize,
     active_provider: String,
     last_error: Option<String>,
@@ -74,6 +121,9 @@ impl Drop for FaceScanGuard {
                 yielding: false,
                 processed: self.processed,
                 total: self.total,
+                already_scanned: self.already_scanned,
+                overall_total: self.overall_total,
+                is_resuming: self.is_resuming,
                 faces_found: self.faces_found,
                 current_filename: String::new(),
                 active_provider: self.active_provider.clone(),
@@ -83,12 +133,16 @@ impl Drop for FaceScanGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_progress(
     app: &AppHandle,
     paused: bool,
     yielding: bool,
     processed: usize,
     total: usize,
+    already_scanned: usize,
+    overall_total: usize,
+    is_resuming: bool,
     faces_found: usize,
     current_filename: &str,
     active_provider: &str,
@@ -102,6 +156,9 @@ fn emit_progress(
             yielding,
             processed,
             total,
+            already_scanned,
+            overall_total,
+            is_resuming,
             faces_found,
             current_filename: current_filename.to_string(),
             active_provider: active_provider.to_string(),
@@ -152,6 +209,9 @@ pub fn spawn_face_scan(
             app: worker_app.clone(),
             processed: 0,
             total: 0,
+            already_scanned: 0,
+            overall_total: 0,
+            is_resuming: false,
             faces_found: 0,
             active_provider: "unavailable".to_string(),
             last_error: None,
@@ -167,6 +227,9 @@ pub fn spawn_face_scan(
             false,
             0,
             0,
+            0,
+            0,
+            false,
             0,
             "正在載入人臉模型…",
             &configured_mode,
@@ -212,7 +275,7 @@ pub fn spawn_face_scan(
             });
         }
 
-        let (targets, raw_custom_exe, heic_custom_exe) = {
+        let (targets, already_scanned, overall_total, raw_custom_exe, heic_custom_exe) = {
             let Ok(conn) = worker_state.open_read_conn() else {
                 guard.last_error = Some("無法開啟資料庫讀取連線".to_string());
                 return;
@@ -224,12 +287,23 @@ pub fn spawn_face_scan(
                     return;
                 }
             };
+            let (already, overall) = match queries::get_face_scan_scope_counts(&conn, &scope, folder_id) {
+                Ok(c) => c,
+                Err(e) => {
+                    guard.last_error = Some(e);
+                    return;
+                }
+            };
             let raw_exe = plugins::get_plugin_executable_path(&conn, "decoder-raw");
             let heic_exe = plugins::get_plugin_executable_path(&conn, "decoder-heic");
-            (list, raw_exe, heic_exe)
+            (list, already, overall, raw_exe, heic_exe)
         };
 
+        let is_resuming = already_scanned > 0 && overall_total > 0;
         guard.total = targets.len();
+        guard.already_scanned = already_scanned;
+        guard.overall_total = overall_total;
+        guard.is_resuming = is_resuming;
         if targets.is_empty() {
             return;
         }
@@ -240,6 +314,9 @@ pub fn spawn_face_scan(
             false,
             0,
             guard.total,
+            guard.already_scanned,
+            guard.overall_total,
+            guard.is_resuming,
             0,
             "",
             active_provider,
@@ -249,6 +326,7 @@ pub fn spawn_face_scan(
         let mut last_emit = Instant::now();
         let mut emitted_paused = false;
         let mut emitted_yielding = false;
+        let mut faces_media_since_cluster: usize = 0;
 
         for item in targets {
             if worker_state.shutdown_requested.load(Ordering::SeqCst)
@@ -272,6 +350,9 @@ pub fn spawn_face_scan(
                         false,
                         guard.processed,
                         guard.total,
+                        guard.already_scanned,
+                        guard.overall_total,
+                        guard.is_resuming,
                         guard.faces_found,
                         &item.filename,
                         active_provider,
@@ -281,6 +362,33 @@ pub fn spawn_face_scan(
                 std::thread::sleep(Duration::from_millis(150));
             }
             emitted_paused = false;
+
+            // Yield to full manual root index so indexing and face scan never hammer NAS & db.lock() together
+            while worker_state.index_running.load(Ordering::SeqCst) {
+                if worker_state.shutdown_requested.load(Ordering::SeqCst)
+                    || worker_state.face_scan_cancel.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                if !emitted_yielding {
+                    emitted_yielding = true;
+                    emit_progress(
+                        &worker_app,
+                        false,
+                        true,
+                        guard.processed,
+                        guard.total,
+                        guard.already_scanned,
+                        guard.overall_total,
+                        guard.is_resuming,
+                        guard.faces_found,
+                        &item.filename,
+                        active_provider,
+                        None,
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
 
             // Yield to user browsing/video playback when enabled
             while worker_state.ai_pause_on_browse.load(Ordering::SeqCst) {
@@ -305,6 +413,9 @@ pub fn spawn_face_scan(
                         true,
                         guard.processed,
                         guard.total,
+                        guard.already_scanned,
+                        guard.overall_total,
+                        guard.is_resuming,
                         guard.faces_found,
                         &item.filename,
                         active_provider,
@@ -316,24 +427,27 @@ pub fn spawn_face_scan(
             emitted_yielding = false;
 
             let cache_dir = worker_state.current_cache_dir();
-            let img = match pipeline::load_image_for_face_scan(
-                &cache_dir,
-                &item.full_path,
-                &item.ext,
-                item.mtime,
-                item.size,
-                raw_custom_exe.as_deref(),
-                heic_custom_exe.as_deref(),
-            ) {
+            // Hold background I/O permit ONLY during source file read/decode; release before ONNX inference.
+            let img = {
+                let _io_permit = worker_state
+                    .io_budget
+                    .acquire_blocking(&item.full_path, crate::state::IO_PRIO_BACKGROUND_AI);
+                pipeline::load_image_for_face_scan(
+                    &cache_dir,
+                    &item.full_path,
+                    &item.ext,
+                    item.mtime,
+                    item.size,
+                    raw_custom_exe.as_deref(),
+                    heic_custom_exe.as_deref(),
+                )
+            };
+            let img = match img {
                 Ok(i) => i,
                 Err(_) => {
-                    if let Ok(conn) = worker_state.db.lock() {
-                        let _ = conn.execute(
-                            "UPDATE media_items SET face_scan_status = 3 WHERE id = ?1",
-                            params![item.id],
-                        );
+                    if mark_media_scan_status_with_retry(&worker_state, item.id, 3).is_ok() {
+                        guard.processed += 1;
                     }
-                    guard.processed += 1;
                     continue;
                 }
             };
@@ -341,27 +455,20 @@ pub fn spawn_face_scan(
             let detected = match detector.detect(&img) {
                 Ok(d) => d,
                 Err(_) => {
-                    if let Ok(conn) = worker_state.db.lock() {
-                        let _ = conn.execute(
-                            "UPDATE media_items SET face_scan_status = 3 WHERE id = ?1",
-                            params![item.id],
-                        );
+                    if mark_media_scan_status_with_retry(&worker_state, item.id, 3).is_ok() {
+                        guard.processed += 1;
                     }
-                    guard.processed += 1;
                     continue;
                 }
             };
 
             if detected.is_empty() {
-                if let Ok(conn) = worker_state.db.lock() {
-                    let _ = conn.execute(
-                        "UPDATE media_items SET face_scan_status = 2 WHERE id = ?1",
-                        params![item.id],
-                    );
+                if mark_media_scan_status_with_retry(&worker_state, item.id, 2).is_err() {
+                    continue;
                 }
             } else {
                 // Compute embeddings before taking DB write lock so UI DB queries stay snappy
-                let mut prepared: Vec<([f32; 4], f32, Vec<f32>, Vec<u8>)> = Vec::with_capacity(detected.len());
+                let mut prepared: Vec<([f32; 4], f32, Vec<u8>)> = Vec::with_capacity(detected.len());
                 for face in &detected {
                     if worker_state.shutdown_requested.load(Ordering::SeqCst)
                         || worker_state.face_scan_cancel.load(Ordering::SeqCst)
@@ -371,64 +478,78 @@ pub fn spawn_face_scan(
                     let aligned = pipeline::align_face_112(&img, &face.keypoints);
                     if let Ok(emb) = recognizer.extract_embedding(&aligned) {
                         let blob = pipeline::embedding_to_le_bytes(&emb);
-                        prepared.push((face.bbox, face.score, emb, blob));
+                        prepared.push((face.bbox, face.score, blob));
                     }
                 }
 
                 if prepared.is_empty() {
-                    if let Ok(conn) = worker_state.db.lock() {
-                        let _ = conn.execute(
-                            "UPDATE media_items SET face_scan_status = 3 WHERE id = ?1",
-                            params![item.id],
-                        );
+                    if mark_media_scan_status_with_retry(&worker_state, item.id, 3).is_err() {
+                        continue;
                     }
                 } else {
-                    let strictness = worker_state.current_cluster_strictness();
-                    let mut inserted_ids: Vec<(i64, [f32; 4])> = Vec::with_capacity(prepared.len());
-                    if let Ok(conn) = worker_state.db.lock() {
-                        if conn.execute_batch("BEGIN IMMEDIATE;").is_ok() {
-                            let tx_ok = (|| -> Result<(), String> {
-                                for (bbox, score, emb, blob) in &prepared {
-                                    let bbox_json = serde_json::json!({
-                                        "x": bbox[0],
-                                        "y": bbox[1],
-                                        "w": bbox[2],
-                                        "h": bbox[3],
-                                    })
-                                    .to_string();
-                                    conn.execute(
-                                        "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, thumb_path, is_manual, is_ignored, model_profile)
-                                         VALUES (?1, NULL, ?2, ?3, ?4, NULL, 0, 0, ?5)",
-                                        params![item.id, bbox_json, score, blob, &active_profile],
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                    let face_id = conn.last_insert_rowid();
-                                    let _ = cluster::assign_new_face_to_cluster(&conn, face_id, emb, &strictness)?;
-                                    inserted_ids.push((face_id, *bbox));
-                                }
+                    // Decoupled scan (Scheme B): insert unassigned faces only (`person_id = NULL`).
+                    // Incremental batched clustering runs every 200 face-containing images and at scan end.
+                    let insert_res = retry_on_busy(BUSY_MAX_RETRIES, || -> Result<Vec<(i64, [f32; 4])>, String> {
+                        let conn = worker_state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                        conn.execute_batch("BEGIN IMMEDIATE;")
+                            .map_err(|e| e.to_string())?;
+                        let mut ids: Vec<(i64, [f32; 4])> = Vec::with_capacity(prepared.len());
+                        let tx_res = (|| -> Result<(), String> {
+                            for (bbox, score, blob) in &prepared {
+                                let bbox_json = serde_json::json!({
+                                    "x": bbox[0],
+                                    "y": bbox[1],
+                                    "w": bbox[2],
+                                    "h": bbox[3],
+                                })
+                                .to_string();
                                 conn.execute(
-                                    "UPDATE media_items SET face_scan_status = 1 WHERE id = ?1",
-                                    params![item.id],
+                                    "INSERT INTO faces (media_id, person_id, bbox_json, confidence, embedding, thumb_path, is_manual, is_ignored, model_profile)
+                                     VALUES (?1, NULL, ?2, ?3, ?4, NULL, 0, 0, ?5)",
+                                    params![item.id, bbox_json, score, blob, &active_profile],
                                 )
                                 .map_err(|e| e.to_string())?;
-                                Ok(())
-                            })();
-                            if tx_ok.is_ok() {
-                                let _ = conn.execute_batch("COMMIT;");
-                            } else {
+                                let face_id = conn.last_insert_rowid();
+                                ids.push((face_id, *bbox));
+                            }
+                            conn.execute(
+                                "UPDATE media_items SET face_scan_status = 1 WHERE id = ?1",
+                                params![item.id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(())
+                        })();
+                        match tx_res {
+                            Ok(()) => {
+                                conn.execute_batch("COMMIT;").map_err(|e| {
+                                    let _ = conn.execute_batch("ROLLBACK;");
+                                    e.to_string()
+                                })?;
+                                Ok(ids)
+                            }
+                            Err(e) => {
                                 let _ = conn.execute_batch("ROLLBACK;");
-                                inserted_ids.clear();
-                                let _ = conn.execute(
-                                    "UPDATE media_items SET face_scan_status = 3 WHERE id = ?1",
-                                    params![item.id],
-                                );
+                                Err(e)
                             }
                         }
-                    }
+                    });
+
+                    let inserted_ids = match insert_res {
+                        Ok(ids) => ids,
+                        Err(e) => {
+                            if is_sqlite_busy_error(&e) {
+                                // RED FLAG 1 fix: leave face_scan_status = 0 (pending) and do NOT increment processed
+                                continue;
+                            }
+                            let _ = mark_media_scan_status_with_retry(&worker_state, item.id, 3);
+                            Vec::new()
+                        }
+                    };
 
                     // Generate independent face crop thumbnails and update thumb_path
                     if !inserted_ids.is_empty() {
                         guard.faces_found += inserted_ids.len();
+                        faces_media_since_cluster += 1;
                         let mut thumb_updates: Vec<(i64, String)> = Vec::new();
                         for (face_id, bbox) in inserted_ids {
                             if let Ok(rel) = pipeline::generate_face_thumb_webp(
@@ -441,14 +562,31 @@ pub fn spawn_face_scan(
                             }
                         }
                         if !thumb_updates.is_empty() {
-                            if let Ok(conn) = worker_state.db.lock() {
-                                for (face_id, rel) in thumb_updates {
-                                    let _ = conn.execute(
+                            let _ = retry_on_busy(BUSY_MAX_RETRIES, || -> Result<(), String> {
+                                let conn = worker_state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                                conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+                                let tx_ok = thumb_updates.iter().try_for_each(|(face_id, rel)| {
+                                    conn.execute(
                                         "UPDATE faces SET thumb_path = ?2 WHERE id = ?1",
                                         params![face_id, rel],
-                                    );
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string())
+                                });
+                                match tx_ok {
+                                    Ok(()) => {
+                                        conn.execute_batch("COMMIT;").map_err(|e| {
+                                            let _ = conn.execute_batch("ROLLBACK;");
+                                            e.to_string()
+                                        })?;
+                                        Ok(())
+                                    }
+                                    Err(e) => {
+                                        let _ = conn.execute_batch("ROLLBACK;");
+                                        Err(e)
+                                    }
                                 }
-                            }
+                            });
                         }
                     }
                 }
@@ -467,11 +605,77 @@ pub fn spawn_face_scan(
                     false,
                     guard.processed,
                     guard.total,
+                    guard.already_scanned,
+                    guard.overall_total,
+                    guard.is_resuming,
                     guard.faces_found,
                     &item.filename,
                     active_provider,
                     None,
                 );
+            }
+
+            // Periodically settle newly scanned unassigned faces in lightweight batches
+            if faces_media_since_cluster >= CLUSTER_INTERVAL_MEDIA
+                && !worker_state.shutdown_requested.load(Ordering::SeqCst)
+                && !worker_state.face_scan_cancel.load(Ordering::SeqCst)
+                && !worker_state.face_scan_paused.load(Ordering::SeqCst)
+                && !worker_state.index_running.load(Ordering::SeqCst)
+            {
+                faces_media_since_cluster = 0;
+                let strictness = worker_state.current_cluster_strictness();
+                if let Err(err) = cluster::cluster_unassigned_faces_batched_quiet(
+                    &worker_state.db,
+                    &strictness,
+                    cluster::CLUSTER_BATCH_SIZE,
+                    &worker_state.persons_delete_gen,
+                    || {
+                        let yield_for_browse = if worker_state.ai_pause_on_browse.load(Ordering::SeqCst) {
+                            let last_act = worker_state.last_browse_activity_ms.load(Ordering::Relaxed);
+                            last_act != 0 && now_epoch_ms().saturating_sub(last_act) < YIELD_DURATION_MS
+                        } else {
+                            false
+                        };
+                        worker_state.shutdown_requested.load(Ordering::SeqCst)
+                            || worker_state.face_scan_cancel.load(Ordering::SeqCst)
+                            || worker_state.face_scan_paused.load(Ordering::SeqCst)
+                            || worker_state.index_running.load(Ordering::SeqCst)
+                            || yield_for_browse
+                    },
+                ) {
+                    eprintln!("[bicasa] batched clustering warning: {}", err);
+                }
+            }
+        }
+
+        // Final incremental clustering pass on loop exit (unless shutting down, cancelled, paused, or indexing)
+        if !worker_state.shutdown_requested.load(Ordering::SeqCst)
+            && !worker_state.face_scan_cancel.load(Ordering::SeqCst)
+            && !worker_state.face_scan_paused.load(Ordering::SeqCst)
+            && !worker_state.index_running.load(Ordering::SeqCst)
+            && faces_media_since_cluster > 0
+        {
+            let strictness = worker_state.current_cluster_strictness();
+            if let Err(err) = cluster::cluster_unassigned_faces_batched_quiet(
+                &worker_state.db,
+                &strictness,
+                cluster::CLUSTER_BATCH_SIZE,
+                &worker_state.persons_delete_gen,
+                || {
+                    let yield_for_browse = if worker_state.ai_pause_on_browse.load(Ordering::SeqCst) {
+                        let last_act = worker_state.last_browse_activity_ms.load(Ordering::Relaxed);
+                        last_act != 0 && now_epoch_ms().saturating_sub(last_act) < YIELD_DURATION_MS
+                    } else {
+                        false
+                    };
+                    worker_state.shutdown_requested.load(Ordering::SeqCst)
+                        || worker_state.face_scan_cancel.load(Ordering::SeqCst)
+                        || worker_state.face_scan_paused.load(Ordering::SeqCst)
+                        || worker_state.index_running.load(Ordering::SeqCst)
+                        || yield_for_browse
+                },
+            ) {
+                eprintln!("[bicasa] batched clustering warning: {}", err);
             }
         }
     });
@@ -659,4 +863,41 @@ pub fn scan_single_media_face(
         faces,
         newly_scanned: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_busy_detection_and_retry_logic() {
+        assert!(is_sqlite_busy_error("database is locked"));
+        assert!(is_sqlite_busy_error("Error code 5: SQLITE_BUSY"));
+        assert!(is_sqlite_busy_error("Database table is locked"));
+        assert!(!is_sqlite_busy_error("UNIQUE constraint failed"));
+        assert!(!is_sqlite_busy_error("FOREIGN KEY constraint failed"));
+
+        // Succeeds after 2 transient busy failures
+        let mut calls = 0usize;
+        let res = retry_on_busy(5, || {
+            calls += 1;
+            if calls < 3 {
+                Err("database is locked".to_string())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(calls, 3);
+
+        // Non-busy error fails immediately without retrying
+        let mut non_busy_calls = 0usize;
+        let err = retry_on_busy(5, || -> Result<(), String> {
+            non_busy_calls += 1;
+            Err("FOREIGN KEY constraint failed".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("FOREIGN KEY"));
+        assert_eq!(non_busy_calls, 1);
+    }
 }

@@ -56,15 +56,17 @@ export function CropEditor() {
   const existing = item ? editRecipes[item.id] : undefined
 
   const [crop, setCrop] = useState({
-    x: existing?.x ?? 0.08,
-    y: existing?.y ?? 0.08,
-    w: existing?.w ?? 0.84,
-    h: existing?.h ?? 0.84,
+    x: existing?.x ?? 0,
+    y: existing?.y ?? 0,
+    w: existing?.w ?? 1,
+    h: existing?.h ?? 1,
   })
   const [aspectPreset, setAspectPreset] = useState<AspectPreset>(existing?.aspectPreset ?? 'free')
   const [portraitSwap, setPortraitSwap] = useState(false)
   const [straightenDeg, setStraightenDeg] = useState(existing?.straightenDeg ?? 0)
   const [rotate90, setRotate90] = useState<0 | 90 | 180 | 270>(existing?.rotate90 ?? 0)
+  const [showGrid, setShowGrid] = useState(false)
+  const gridFadeTimerRef = useRef<number | null>(null)
   const [exportOpen, setExportOpen] = useState(false)
   const [exportFormat, setExportFormat] = useState<'jpg' | 'png' | 'webp'>('jpg')
   const [exportQuality, setExportQuality] = useState(92)
@@ -94,8 +96,8 @@ export function CropEditor() {
     if (!el) return
     const update = (w: number, h: number) => {
       setStageSize({
-        w: Math.max(120, w - 48),
-        h: Math.max(120, h - 48),
+        w: Math.max(120, w - 56),
+        h: Math.max(120, h - 56),
       })
     }
     const observer = new ResizeObserver((entries) => {
@@ -209,29 +211,48 @@ export function CropEditor() {
     }
   }
 
+  useEffect(() => {
+    return () => {
+      if (gridFadeTimerRef.current !== null) {
+        window.clearTimeout(gridFadeTimerRef.current)
+      }
+    }
+  }, [])
+
+  const revealGrid = () => {
+    if (gridFadeTimerRef.current !== null) {
+      window.clearTimeout(gridFadeTimerRef.current)
+      gridFadeTimerRef.current = null
+    }
+    setShowGrid(true)
+  }
+
+  const scheduleHideGrid = () => {
+    if (gridFadeTimerRef.current !== null) {
+      window.clearTimeout(gridFadeTimerRef.current)
+    }
+    gridFadeTimerRef.current = window.setTimeout(() => {
+      gridFadeTimerRef.current = null
+      setShowGrid(false)
+    }, 250)
+  }
+
   const applyAspectPreset = (preset: AspectPreset, swapped = portraitSwap) => {
     setAspectPreset(preset)
     if (preset === 'free') return
-    let targetRatio = imageAspect
     if (preset === 'original') {
-      targetRatio = imageAspect
-    } else {
-      const def = PRESET_LIST.find((p) => p.key === preset)
-      if (def?.ratio) {
-        targetRatio = swapped ? 1 / def.ratio : def.ratio
-      }
+      setCrop({ x: 0, y: 0, w: 1, h: 1 })
+      return
     }
-    // Convert desired real aspect ratio into normalized box (w/h) relative to image aspect
+    const def = PRESET_LIST.find((p) => p.key === preset)
+    const targetRatio = def?.ratio ? (swapped ? 1 / def.ratio : def.ratio) : imageAspect
+    // Maximal inscribed centered rectangle inside 1x1 normalized image canvas
     const normRatio = targetRatio / imageAspect
-    let nextW = 0.84
-    let nextH = nextW / normRatio
-    if (nextH > 0.86) {
-      nextH = 0.86
-      nextW = nextH * normRatio
-    }
-    if (nextW > 0.92) {
-      nextW = 0.92
-      nextH = nextW / normRatio
+    let nextW = 1
+    let nextH = 1 / normRatio
+    if (nextH > 1) {
+      nextH = 1
+      nextW = normRatio
     }
     setCrop({
       x: (1 - nextW) / 2,
@@ -243,6 +264,7 @@ export function CropEditor() {
 
   const startDrag = (handle: DragHandle, e: React.PointerEvent) => {
     e.stopPropagation()
+    revealGrid()
     dragRef.current = {
       handle,
       startX: e.clientX,
@@ -272,6 +294,10 @@ export function CropEditor() {
       return
     }
 
+    if (aspectPreset !== 'free') {
+      setAspectPreset('free')
+    }
+
     let left = init.x
     let top = init.y
     let right = init.x + init.w
@@ -291,7 +317,10 @@ export function CropEditor() {
   }
 
   const onPointerUp = () => {
-    dragRef.current = null
+    if (dragRef.current) {
+      dragRef.current = null
+      scheduleHideGrid()
+    }
   }
 
   const handleApply = async () => {
@@ -334,59 +363,63 @@ export function CropEditor() {
       {/* Interactive Crop Canvas */}
       <div
         ref={stageRef}
-        className="relative flex flex-1 min-w-0 min-h-0 items-center justify-center p-6 select-none overflow-hidden"
+        className="relative flex flex-1 min-w-0 min-h-0 items-center justify-center p-7 select-none overflow-hidden"
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
       >
+        {/* Outer frame has NO overflow-hidden so L-corner handles never clip at 100% full-bleed */}
         <div
           ref={frameRef}
-          className="relative shrink-0 overflow-hidden rounded-[2px] bg-black/20 shadow-2xl"
+          className="relative shrink-0"
           style={{ width: frameW, height: frameH }}
         >
-          <img
-            src={rawImageUrl}
-            alt={item.filename}
-            draggable={false}
-            onLoad={(e) => {
-              const nw = e.currentTarget.naturalWidth
-              const nh = e.currentTarget.naturalHeight
-              if (nw > 0 && nh > 0) {
-                setNaturalSize({ w: nw, h: nh })
-              }
-            }}
-            className="pointer-events-none absolute left-1/2 top-1/2 max-w-none max-h-none select-none"
-            style={{
-              width: rotated ? frameH : frameW,
-              height: rotated ? frameW : frameH,
-              transform: `translate(-50%, -50%) scale(${straightenZoom}) rotate(${rotate90 + straightenDeg}deg)`,
-            }}
-          />
+          {/* Inner visual-only layer clips rotated image and dimmed mask cleanly */}
+          <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[2px] bg-black/20 shadow-2xl">
+            <img
+              src={rawImageUrl}
+              alt={item.filename}
+              draggable={false}
+              onLoad={(e) => {
+                const nw = e.currentTarget.naturalWidth
+                const nh = e.currentTarget.naturalHeight
+                if (nw > 0 && nh > 0) {
+                  setNaturalSize({ w: nw, h: nh })
+                }
+              }}
+              className="pointer-events-none absolute left-1/2 top-1/2 max-w-none max-h-none select-none"
+              style={{
+                width: rotated ? frameH : frameW,
+                height: rotated ? frameW : frameH,
+                transform: `translate(-50%, -50%) scale(${straightenZoom}) rotate(${rotate90 + straightenDeg}deg)`,
+              }}
+            />
 
-          {/* Dimmed mask outside crop box */}
-          <div
-            className="pointer-events-none absolute bg-black/68"
-            style={{ left: 0, right: 0, top: 0, height: `${crop.y * 100}%` }}
-          />
-          <div
-            className="pointer-events-none absolute bg-black/68"
-            style={{ left: 0, right: 0, top: `${(crop.y + crop.h) * 100}%`, bottom: 0 }}
-          />
-          <div
-            className="pointer-events-none absolute bg-black/68"
-            style={{ left: 0, width: `${crop.x * 100}%`, top: `${crop.y * 100}%`, height: `${crop.h * 100}%` }}
-          />
-          <div
-            className="pointer-events-none absolute bg-black/68"
-            style={{
-              left: `${(crop.x + crop.w) * 100}%`,
-              right: 0,
-              top: `${crop.y * 100}%`,
-              height: `${crop.h * 100}%`,
-            }}
-          />
+            {/* Dimmed mask outside crop box */}
+            <div
+              className="pointer-events-none absolute bg-black/68"
+              style={{ left: 0, right: 0, top: 0, height: `${crop.y * 100}%` }}
+            />
+            <div
+              className="pointer-events-none absolute bg-black/68"
+              style={{ left: 0, right: 0, top: `${(crop.y + crop.h) * 100}%`, bottom: 0 }}
+            />
+            <div
+              className="pointer-events-none absolute bg-black/68"
+              style={{ left: 0, width: `${crop.x * 100}%`, top: `${crop.y * 100}%`, height: `${crop.h * 100}%` }}
+            />
+            <div
+              className="pointer-events-none absolute bg-black/68"
+              style={{
+                left: `${(crop.x + crop.w) * 100}%`,
+                right: 0,
+                top: `${crop.y * 100}%`,
+                height: `${crop.h * 100}%`,
+              }}
+            />
+          </div>
 
-          {/* Draggable Crop Box with Rule of Thirds */}
+          {/* Draggable Crop Box with interactive Rule of Thirds */}
           <div
             onPointerDown={(e) => startDrag('move', e)}
             className="absolute border border-white/90 shadow-[0_0_0_1px_rgba(0,0,0,0.5)] cursor-move"
@@ -397,12 +430,17 @@ export function CropEditor() {
               height: `${crop.h * 100}%`,
             }}
           >
-            {/* Rule of thirds gridlines */}
-            <div className="pointer-events-none absolute inset-0">
-              <div className="absolute left-1/3 top-0 bottom-0 w-px bg-white/32" />
-              <div className="absolute left-2/3 top-0 bottom-0 w-px bg-white/32" />
-              <div className="absolute top-1/3 left-0 right-0 h-px bg-white/32" />
-              <div className="absolute top-2/3 left-0 right-0 h-px bg-white/32" />
+            {/* Rule of thirds gridlines (hidden at rest, fades in on drag/straighten) */}
+            <div
+              className={cn(
+                'pointer-events-none absolute inset-0 transition-opacity',
+                showGrid ? 'opacity-100 duration-150' : 'opacity-0 duration-300',
+              )}
+            >
+              <div className="absolute left-1/3 top-0 bottom-0 w-px bg-white/40" />
+              <div className="absolute left-2/3 top-0 bottom-0 w-px bg-white/40" />
+              <div className="absolute top-1/3 left-0 right-0 h-px bg-white/40" />
+              <div className="absolute top-2/3 left-0 right-0 h-px bg-white/40" />
             </div>
 
             {/* Corner handles */}
@@ -412,10 +450,10 @@ export function CropEditor() {
                 onPointerDown={(e) => startDrag(corner, e)}
                 className={cn(
                   'absolute h-4 w-4 border-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]',
-                  corner === 'nw' && '-left-[2px] -top-[2px] border-l-[3px] border-t-[3px] cursor-nwse-resize',
-                  corner === 'ne' && '-right-[2px] -top-[2px] border-r-[3px] border-t-[3px] cursor-nesw-resize',
-                  corner === 'sw' && '-left-[2px] -bottom-[2px] border-l-[3px] border-b-[3px] cursor-nesw-resize',
-                  corner === 'se' && '-right-[2px] -bottom-[2px] border-r-[3px] border-b-[3px] cursor-nwse-resize',
+                  corner === 'nw' && '-left-[1px] -top-[1px] border-l-[3px] border-t-[3px] cursor-nwse-resize',
+                  corner === 'ne' && '-right-[1px] -top-[1px] border-r-[3px] border-t-[3px] cursor-nesw-resize',
+                  corner === 'sw' && '-left-[1px] -bottom-[1px] border-l-[3px] border-b-[3px] cursor-nesw-resize',
+                  corner === 'se' && '-right-[1px] -bottom-[1px] border-r-[3px] border-b-[3px] cursor-nwse-resize',
                 )}
               />
             ))}
@@ -514,7 +552,11 @@ export function CropEditor() {
                   max={45}
                   step={0.5}
                   value={[straightenDeg]}
-                  onValueChange={([v]) => setStraightenDeg(v)}
+                  onValueChange={([v]) => {
+                    revealGrid()
+                    setStraightenDeg(v)
+                  }}
+                  onValueCommit={() => scheduleHideGrid()}
                   aria-label={t('editor.straighten')}
                 />
               </div>

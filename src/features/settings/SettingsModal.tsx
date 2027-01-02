@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import bicasaIcon from '@/assets/bicasa-icon-64.png'
 import {
   AlertTriangle,
   Check,
@@ -110,6 +111,8 @@ export function SettingsModal() {
   const startIndexRoot = useBicasaStore((s) => s.startIndexRoot)
   const gentleBgIndex = useBicasaStore((s) => s.gentleBgIndex)
   const setGentleBgIndex = useBicasaStore((s) => s.setGentleBgIndex)
+  const memoriesEnabled = useBicasaStore((s) => s.memoriesEnabled)
+  const setMemoriesEnabled = useBicasaStore((s) => s.setMemoriesEnabled)
 
   const cacheDir = useBicasaStore((s) => s.cacheDir)
   const isCustomCacheDir = useBicasaStore((s) => s.isCustomCacheDir)
@@ -182,6 +185,8 @@ export function SettingsModal() {
     { key: 'Enter / Space', desc: t('settings.shortcutOpenLightbox') },
     { key: 'Esc', desc: t('settings.shortcutEscape') },
     { key: '← / →', desc: t('settings.shortcutArrows') },
+    { key: 'Ctrl+A', desc: t('settings.shortcutSelectAll') },
+    { key: 'Alt+← / Mouse 4', desc: t('settings.shortcutBackReturn') },
     { key: 'F', desc: t('settings.shortcutFavorite') },
     { key: 'C', desc: t('settings.shortcutCrop') },
     { key: 'O', desc: t('settings.shortcutFaceOverlay') },
@@ -400,6 +405,10 @@ export function SettingsModal() {
                 <Keyboard className="h-3.5 w-3.5" />
                 {t('settings.tabAppearance')}
               </TabsTrigger>
+              <TabsTrigger value="about" className="gap-1.5">
+                <Info className="h-3.5 w-3.5" />
+                {t('settings.tabAbout')}
+              </TabsTrigger>
             </TabsList>
           </div>
 
@@ -474,13 +483,25 @@ export function SettingsModal() {
                               variant="ghost"
                               size="sm"
                               onClick={() => {
-                                startIndexRoot(root.id)
+                                startIndexRoot(root.id, 'quick')
                                 pushToast(t('toast.scanStartBg', { path: root.path }), 'info')
                               }}
                               title={t('settings.scanSubdirsTitle')}
                             >
                               <RefreshCw className="h-3 w-3" />
                               {t('settings.scanButton')}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                startIndexRoot(root.id, 'deep')
+                                pushToast(t('toast.scanStartBg', { path: root.path }), 'info')
+                              }}
+                              title={t('settings.deepScanSubdirsTitle')}
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              {t('settings.deepScanButton')}
                             </Button>
                             <Button
                               variant="ghost"
@@ -565,6 +586,22 @@ export function SettingsModal() {
                     />
                   </div>
                 )}
+
+                <div className="flex items-center justify-between gap-4 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                      {t('settings.memoriesTitle')}
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      {t('settings.memoriesDesc')}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={memoriesEnabled}
+                    onCheckedChange={(checked) => void setMemoriesEnabled(checked)}
+                    aria-label={t('settings.memoriesTitle')}
+                  />
+                </div>
               </section>
             </TabsContent>
 
@@ -1439,41 +1476,86 @@ export function SettingsModal() {
                   </div>
                 </div>
 
-                {faceScanProgress && (
-                  <div className="space-y-1.5 rounded-[8px] bg-[var(--bg-canvas)] p-3">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-[var(--text-secondary)]">
-                        {faceScanProgress.paused
-                          ? t('sidebar.faceScanPaused')
-                          : faceScanProgress.yielding
-                            ? t('sidebar.faceScanYielding')
-                            : t('settings.faceQueueScanning', {
-                                provider: faceScanProgress.activeProvider.toUpperCase(),
-                              })}
-                        {faceScanProgress.currentFilename ? ` · ${faceScanProgress.currentFilename}` : ''}
-                      </span>
-                      <span className="tabular-nums text-[var(--text-muted)]">
-                        {faceScanProgress.processed}/{faceScanProgress.total} · {faceScanProgress.facesFound}
-                      </span>
+                {faceScanProgress ? (() => {
+                  const isResuming = faceScanProgress.isResuming && faceScanProgress.overallTotal > 0
+                  const displayDone = isResuming
+                    ? Math.min(
+                        faceScanProgress.overallTotal,
+                        faceScanProgress.alreadyScanned + faceScanProgress.processed,
+                      )
+                    : faceScanProgress.processed
+                  const displayTotal = isResuming
+                    ? faceScanProgress.overallTotal
+                    : faceScanProgress.total
+                  const percent =
+                    displayTotal > 0
+                      ? Math.min(100, Math.round((displayDone / displayTotal) * 100))
+                      : 5
+                  return (
+                    <div className="space-y-1.5 rounded-[8px] bg-[var(--bg-canvas)] p-3">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--text-secondary)]">
+                          {faceScanProgress.paused
+                            ? t('sidebar.faceScanPaused')
+                            : faceScanProgress.yielding
+                              ? t('sidebar.faceScanYielding')
+                              : isResuming
+                                ? t('settings.faceQueueScanningResuming', {
+                                    provider: faceScanProgress.activeProvider.toUpperCase(),
+                                  })
+                                : t('settings.faceQueueScanning', {
+                                    provider: faceScanProgress.activeProvider.toUpperCase(),
+                                  })}
+                          {faceScanProgress.currentFilename ? ` · ${faceScanProgress.currentFilename}` : ''}
+                        </span>
+                        <span className="tabular-nums text-[var(--text-muted)]">
+                          {displayDone}/{displayTotal} · {faceScanProgress.facesFound}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
+                        <div
+                          className={cn(
+                            'h-full rounded-full transition-all duration-150',
+                            faceScanProgress.paused || faceScanProgress.yielding
+                              ? 'bg-[var(--text-muted)]'
+                              : 'bg-[var(--accent)]',
+                          )}
+                          style={{ width: `${percent}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
-                      <div
-                        className={cn(
-                          'h-full rounded-full transition-all duration-150',
-                          faceScanProgress.paused || faceScanProgress.yielding
-                            ? 'bg-[var(--text-muted)]'
-                            : 'bg-[var(--accent)]',
-                        )}
-                        style={{
-                          width: `${
-                            faceScanProgress.total > 0
-                              ? Math.min(100, Math.round((faceScanProgress.processed / faceScanProgress.total) * 100))
-                              : 5
-                          }%`,
-                        }}
-                      />
+                  )
+                })() : (
+                  (faceScanCounts?.scannedImages ?? 0) > 0 &&
+                  (faceScanCounts?.pendingImages ?? 0) > 0 && (
+                    <div className="space-y-1.5 rounded-[8px] bg-[var(--bg-canvas)] p-3">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--text-secondary)]">
+                          {t('settings.faceQueueStaticResuming')}
+                        </span>
+                        <span className="tabular-nums text-[var(--text-muted)]">
+                          {faceScanCounts?.scannedImages ?? 0}/
+                          {faceScanCounts?.totalImages ??
+                            (faceScanCounts?.scannedImages ?? 0) +
+                              (faceScanCounts?.pendingImages ?? 0)}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
+                        <div
+                          className="h-full rounded-full bg-[var(--accent)]/80"
+                          style={{
+                            width: `${(() => {
+                              const scanned = faceScanCounts?.scannedImages ?? 0
+                              const total =
+                                faceScanCounts?.totalImages ??
+                                scanned + (faceScanCounts?.pendingImages ?? 0)
+                              return total > 0 ? Math.min(100, Math.round((scanned / total) * 100)) : 0
+                            })()}%`,
+                          }}
+                        />
+                      </div>
                     </div>
-                  </div>
+                  )
                 )}
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1486,7 +1568,12 @@ export function SettingsModal() {
                         onClick={() => void startFaceScan('all')}
                       >
                         <ScanFace className="h-3.5 w-3.5" />
-                        {t('people.scanAllIndexed')}
+                        {(faceScanCounts?.scannedImages ?? 0) > 0 &&
+                        (faceScanCounts?.pendingImages ?? 0) > 0
+                          ? t('settings.continueScanRemaining', {
+                              count: (faceScanCounts?.pendingImages ?? 0).toLocaleString(),
+                            })
+                          : t('people.scanAllIndexed')}
                       </Button>
                       {activeFolder && (
                         <Button
@@ -1946,33 +2033,25 @@ export function SettingsModal() {
                   </div>
                 </div>
               </div>
+            </TabsContent>
 
-              <div className="space-y-2">
-                <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
-                  {t('settings.shortcutsTitle')}
-                </h3>
-                <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-                  {shortcuts.map((sc) => (
-                    <div key={sc.key} className="flex items-center justify-between gap-4 px-3.5 py-2 text-[12px]">
-                      <span className="text-[var(--text-secondary)]">{sc.desc}</span>
-                      <kbd className="shrink-0 whitespace-nowrap rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 font-sans text-[11px] font-medium text-[var(--text-primary)]">
-                        {sc.key}
-                      </kbd>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
+            {/* Tab 6: About & Keyboard Shortcuts */}
+            <TabsContent value="about" className="space-y-5">
               <section className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Info className="h-4 w-4 text-[var(--accent-text)]" />
-                    <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                  <div className="flex items-center gap-2">
+                    <img
+                      src={bicasaIcon}
+                      alt=""
+                      draggable={false}
+                      className="h-6 w-6 shrink-0 select-none"
+                    />
+                    <h3 className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
                       {t('settings.aboutTitle')}
                     </h3>
                   </div>
                   <span className="rounded-full bg-[var(--bg-chip)] px-2.5 py-0.5 tabular-nums text-[11px] font-medium text-[var(--text-secondary)]">
-                    v{appVersion || '0.3.3'}
+                    v{appVersion || '0.4.0'}
                   </span>
                 </div>
 
@@ -2005,6 +2084,22 @@ export function SettingsModal() {
                   </Button>
                 </div>
               </section>
+
+              <div className="space-y-2">
+                <h3 className="text-[13px] font-medium text-[var(--text-primary)]">
+                  {t('settings.shortcutsTitle')}
+                </h3>
+                <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  {shortcuts.map((sc) => (
+                    <div key={sc.key} className="flex items-center justify-between gap-4 px-3.5 py-2 text-[12px]">
+                      <span className="text-[var(--text-secondary)]">{sc.desc}</span>
+                      <kbd className="shrink-0 whitespace-nowrap rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 font-sans text-[11px] font-medium text-[var(--text-primary)]">
+                        {sc.key}
+                      </kbd>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </TabsContent>
           </div>
         </Tabs>

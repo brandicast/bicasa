@@ -1,15 +1,20 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   Camera,
   Copy,
   Crop,
+  FolderMinus,
   FolderOpen,
+  FolderOutput,
+  FolderPlus,
   Heart,
   Loader2,
   PanelRightClose,
   RotateCcw,
   ScanFace,
   SlidersHorizontal,
+  UserMinus,
+  X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -33,7 +38,14 @@ export function MetadataInspector() {
   const isCropMode = useBicasaStore((s) => s.isCropMode)
   const width = useBicasaStore((s) => s.rightInspectorWidth)
   const activeView = useBicasaStore((s) => s.activeView)
+  const activeFolderId = useBicasaStore((s) => s.activeFolderId)
+  const activeAlbumId = useBicasaStore((s) => s.activeAlbumId)
+  const activePersonId = useBicasaStore((s) => s.activePersonId)
+  const albums = useBicasaStore((s) => s.albums)
+  const folders = useBicasaStore((s) => s.folders)
   const selectedMediaId = useBicasaStore((s) => s.selectedMediaId)
+  const selectedMediaIds = useBicasaStore((s) => s.selectedMediaIds)
+  const selectedPhotoFolderTrail = useBicasaStore((s) => s.selectedPhotoFolderTrail)
   const lightboxMediaId = useBicasaStore((s) => s.lightboxMediaId)
   const mediaItems = useBicasaStore((s) => s.mediaItems)
   const persons = useBicasaStore((s) => s.persons)
@@ -42,6 +54,13 @@ export function MetadataInspector() {
 
   const toggleRightInspector = useBicasaStore((s) => s.toggleRightInspector)
   const toggleFavorite = useBicasaStore((s) => s.toggleFavorite)
+  const batchSetFavorite = useBicasaStore((s) => s.batchSetFavorite)
+  const clearMediaSelection = useBicasaStore((s) => s.clearMediaSelection)
+  const openAddToAlbumDialog = useBicasaStore((s) => s.openAddToAlbumDialog)
+  const openBatchExport = useBicasaStore((s) => s.openBatchExport)
+  const removeMediaFromAlbum = useBicasaStore((s) => s.removeMediaFromAlbum)
+  const batchRemoveMediaFromPerson = useBicasaStore((s) => s.batchRemoveMediaFromPerson)
+  const navigateToFolderFromInspector = useBicasaStore((s) => s.navigateToFolderFromInspector)
   const navigateToPersonDetail = useBicasaStore((s) => s.navigateToPersonDetail)
   const renamePerson = useBicasaStore((s) => s.renamePerson)
   const scanSingleMediaFace = useBicasaStore((s) => s.scanSingleMediaFace)
@@ -56,6 +75,7 @@ export function MetadataInspector() {
 
   // Crop mode renders its own panel in CropEditor instead of MetadataInspector
   const isVisible = open && !isCropMode
+  const isMultiSelectSummary = !lightboxMediaId && selectedMediaIds.length >= 2
   const activeId = lightboxMediaId ?? selectedMediaId
 
   useEffect(() => {
@@ -69,6 +89,62 @@ export function MetadataInspector() {
     ? plugins.find((p) => p.id === item.decoderPluginId)
     : undefined
 
+  const multiItems = useMemo(() => {
+    if (!isMultiSelectSummary) return []
+    const idSet = new Set(selectedMediaIds)
+    return mediaItems.filter((m) => idSet.has(m.id))
+  }, [isMultiSelectSummary, selectedMediaIds, mediaItems])
+
+  const multiSummary = useMemo(() => {
+    let photoCount = 0
+    let videoCount = 0
+    let totalBytes = 0
+    let anyUnfav = false
+    let minTaken = ''
+    let maxTaken = ''
+    const folderIdSet = new Set<string>()
+    for (const m of multiItems) {
+      if (m.mediaType === 'video') videoCount += 1
+      else photoCount += 1
+      totalBytes += m.sizeBytes || 0
+      if (!m.isFavorite) anyUnfav = true
+      if (m.folderId) folderIdSet.add(m.folderId)
+      if (m.takenAt) {
+        if (!minTaken || m.takenAt < minTaken) minTaken = m.takenAt
+        if (!maxTaken || m.takenAt > maxTaken) maxTaken = m.takenAt
+      }
+    }
+    const onlyFolderId = folderIdSet.size === 1 ? Array.from(folderIdSet)[0] : null
+    const folderLabel = onlyFolderId
+      ? folders[onlyFolderId]?.name || t('inspector.unknownFolder')
+      : t('inspector.multiFolderCount', { count: folderIdSet.size })
+    const formatShortDate = (iso: string) => (iso.length >= 10 ? iso.slice(0, 10) : iso)
+    const dateRange =
+      minTaken && maxTaken
+        ? formatShortDate(minTaken) === formatShortDate(maxTaken)
+          ? formatShortDate(minTaken)
+          : `${formatShortDate(minTaken)} – ${formatShortDate(maxTaken)}`
+        : '—'
+    return {
+      photoCount,
+      videoCount,
+      totalBytes,
+      anyUnfav,
+      dateRange,
+      folderLabel,
+    }
+  }, [multiItems, folders, t])
+
+  const activeAlbum = activeAlbumId ? albums.find((a) => a.id === activeAlbumId) ?? null : null
+  const activePerson = activePersonId ? persons.find((p) => p.id === activePersonId) ?? null : null
+
+  const fallbackDirPath = useMemo(() => {
+    if (!item) return ''
+    const p = item.fullPath
+    const idx = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'))
+    return idx > 0 ? p.slice(0, idx) : p
+  }, [item])
+
   const handleCopyPath = async () => {
     if (!item) return
     try {
@@ -76,6 +152,17 @@ export function MetadataInspector() {
       pushToast(t('toast.pathCopiedFull'), 'success')
     } catch {
       pushToast(t('toast.pathFallback', { path: item.fullPath }), 'info')
+    }
+  }
+
+  const handleCopyAllPaths = async () => {
+    if (multiItems.length === 0) return
+    const text = multiItems.map((m) => m.fullPath).join('\n')
+    try {
+      await navigator.clipboard.writeText(text)
+      pushToast(t('toast.pathsCopiedBatch', { count: multiItems.length }), 'success')
+    } catch {
+      pushToast(t('toast.pathFallback', { path: multiItems[0].fullPath }), 'info')
     }
   }
 
@@ -112,6 +199,171 @@ export function MetadataInspector() {
             <p className="text-[12px] leading-relaxed">
               {t('inspector.peopleOverviewEmpty')}
             </p>
+          </div>
+        ) : isMultiSelectSummary && multiItems.length >= 2 ? (
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+            {/* Section 1: Stacked preview + selected count */}
+            <div className="space-y-2.5">
+              <div className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-[8px] bg-[var(--bg-canvas)] ring-1 ring-[var(--border-subtle)]">
+                {multiItems.slice(0, 3).reverse().map((m, revIdx, arr) => {
+                  const stackIdx = arr.length - 1 - revIdx
+                  const rot = stackIdx === 0 ? 0 : stackIdx === 1 ? -6 : 6
+                  const tx = stackIdx === 0 ? 0 : stackIdx === 1 ? -14 : 14
+                  return (
+                    <img
+                      key={m.id}
+                      src={m.thumbUrl}
+                      alt=""
+                      className="absolute h-[74%] w-[58%] rounded-[6px] object-cover shadow-lg ring-1 ring-white/20"
+                      style={{
+                        transform: `translateX(${tx}px) rotate(${rot}deg)`,
+                        zIndex: 10 - stackIdx,
+                      }}
+                    />
+                  )
+                })}
+                {multiItems.length > 3 && (
+                  <span className="pointer-events-none absolute bottom-2 right-2 z-20 rounded-full bg-black/70 px-2 py-0.5 tabular-nums text-[10px] font-semibold text-white backdrop-blur-sm">
+                    +{multiItems.length - 3}
+                  </span>
+                )}
+              </div>
+              <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                {t('inspector.multiSelectedTitle', { count: multiItems.length })}
+              </h3>
+            </div>
+
+            {/* Section 2: 4 aggregate stats */}
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="text-[var(--text-secondary)]">{t('inspector.multiComposition')}</span>
+                <span className="tabular-nums text-[var(--text-primary)]">
+                  {[
+                    multiSummary.photoCount > 0
+                      ? t('inspector.multiPhotos', { count: multiSummary.photoCount })
+                      : '',
+                    multiSummary.videoCount > 0
+                      ? t('inspector.multiVideos', { count: multiSummary.videoCount })
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || '—'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="text-[var(--text-secondary)]">{t('inspector.multiTotalSize')}</span>
+                <span className="tabular-nums text-[var(--text-primary)]">
+                  {formatFileSize(multiSummary.totalBytes)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="text-[var(--text-secondary)]">{t('inspector.multiDateRange')}</span>
+                <span className="tabular-nums text-[var(--text-primary)]">
+                  {multiSummary.dateRange}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="text-[var(--text-secondary)]">{t('inspector.multiSourceFolder')}</span>
+                <span className="max-w-[140px] truncate text-[var(--text-primary)]" title={multiSummary.folderLabel}>
+                  {multiSummary.folderLabel}
+                </span>
+              </div>
+            </div>
+
+            {/* Section 3: 2x2 batch actions */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <Button
+                variant="default"
+                size="sm"
+                className="justify-start truncate"
+                onClick={() => void batchSetFavorite(selectedMediaIds, multiSummary.anyUnfav)}
+              >
+                <Heart
+                  className={cn(
+                    'h-3.5 w-3.5 shrink-0',
+                    multiSummary.anyUnfav ? 'text-[var(--danger)]' : 'fill-current text-[var(--danger)]',
+                  )}
+                />
+                <span className="truncate">
+                  {multiSummary.anyUnfav ? t('batch.favoriteAll') : t('batch.unfavoriteAll')}
+                </span>
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                className="justify-start truncate"
+                onClick={() => openAddToAlbumDialog(selectedMediaIds)}
+              >
+                <FolderPlus className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{t('toolbar.addToAlbum')}</span>
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                className="justify-start truncate"
+                onClick={() =>
+                  openBatchExport(
+                    t('inspector.multiSelectedTitle', { count: multiItems.length }),
+                    selectedMediaIds,
+                  )
+                }
+              >
+                <FolderOutput className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{t('memories.exportBtn')}</span>
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                className="justify-start truncate"
+                onClick={() => void handleCopyAllPaths()}
+              >
+                <Copy className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{t('inspector.copyAllPaths')}</span>
+              </Button>
+            </div>
+
+            {/* Section 4: View-specific danger action + Clear selection */}
+            <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+              {activeView === 'album-detail' && activeAlbum && (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => {
+                    void removeMediaFromAlbum(activeAlbum.id, selectedMediaIds).then(() => {
+                      clearMediaSelection()
+                    })
+                  }}
+                >
+                  <FolderMinus className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{t('albums.removeFromAlbumBtn')}</span>
+                </Button>
+              )}
+              {activeView === 'person-detail' && activePerson && (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => {
+                    void batchRemoveMediaFromPerson(activePerson.id, selectedMediaIds).then(() => {
+                      clearMediaSelection()
+                    })
+                  }}
+                >
+                  <UserMinus className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{t('batch.removeFromPersonShort')}</span>
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="w-full text-[var(--text-secondary)]"
+                onClick={clearMediaSelection}
+              >
+                <X className="h-3.5 w-3.5" />
+                {t('inspector.clearSelectionEsc')}
+              </Button>
+            </div>
           </div>
         ) : !item ? (
           <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-[var(--text-muted)]">
@@ -154,9 +406,45 @@ export function MetadataInspector() {
                 <h3 className="break-all text-[13px] font-medium text-[var(--text-primary)] leading-snug">
                   {item.filename}
                 </h3>
-                <p className="mt-1 break-all text-[11px] text-[var(--text-muted)]">
-                  {item.fullPath}
-                </p>
+                {selectedPhotoFolderTrail.length > 0 ? (
+                  <div
+                    className="mt-1 flex flex-wrap items-center gap-y-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]"
+                    title={item.fullPath}
+                  >
+                    {selectedPhotoFolderTrail.map((step, i) => {
+                      const label = i === 0 ? step.fullPath : step.name
+                      const isCurrentFolderGrid =
+                        !lightboxMediaId &&
+                        activeView === 'folder' &&
+                        activeFolderId === step.id &&
+                        i === selectedPhotoFolderTrail.length - 1
+                      return (
+                        <span key={step.id} className="inline-flex min-w-0 items-center">
+                          {i > 0 && (
+                            <span className="mx-0.5 text-[var(--text-muted)]/60" aria-hidden="true">
+                              \
+                            </span>
+                          )}
+                          {isCurrentFolderGrid ? (
+                            <span className="break-all text-[var(--text-muted)]">{label}</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => navigateToFolderFromInspector(step.id, item.id)}
+                              className="break-all rounded-[3px] px-0.5 text-left transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] hover:underline cursor-pointer"
+                            >
+                              {label}
+                            </button>
+                          )}
+                        </span>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <p className="mt-1 break-all text-[11px] text-[var(--text-muted)]" title={item.fullPath}>
+                    {fallbackDirPath}
+                  </p>
+                )}
                 <div className="mt-2 flex items-center gap-1.5">
                   <Button variant="default" size="sm" onClick={handleCopyPath} className="flex-1 whitespace-nowrap">
                     <Copy className="h-3 w-3" />

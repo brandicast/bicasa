@@ -4,6 +4,7 @@ import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialo
 import type {
   AiModelProfile,
   AiProviderStatus,
+  Album,
   BatchExportPreview,
   BatchExportProgress,
   BatchRemovePersonMediaResult,
@@ -13,6 +14,7 @@ import type {
   CustomLocalePack,
   DbBackupResult,
   ExifInfo,
+  ExportStructure,
   FaceBbox,
   FaceScanCounts,
   FaceScanProgress,
@@ -21,6 +23,9 @@ import type {
   LibraryRootAvailability,
   LocaleMeta,
   MediaItem,
+  MemoriesSettings,
+  MemoryCard,
+  MemorySlot,
   ModelDownloadProgress,
   Person,
   PersonFilterMode,
@@ -177,11 +182,50 @@ export interface BackendPerson {
   name: string
   isUnnamed: boolean
   isHidden: boolean
+  isFavorite: boolean
   coverFaceId: number | null
   coverAvatarUrl: string
   faceCount: number
   photoCount: number
   createdAt: string
+}
+
+export interface BackendAlbum {
+  id: number
+  name: string
+  coverMediaId: number | null
+  coverThumbUrl: string | null
+  itemCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface BackendMemoryCard {
+  id: string
+  slot: MemorySlot
+  titleKey: string
+  titleParams: Record<string, string>
+  personId: number | null
+  personName: string | null
+  folderId: number | null
+  folderName: string | null
+  year: number | null
+  month: number | null
+  spanYears: number | null
+  subtitleHint: string | null
+  coverMediaId: number
+  mediaIds: number[]
+  itemCount: number
+  canShuffle: boolean
+  dateKey: string
+}
+
+export interface BackendMemoriesOverview {
+  enabled: boolean
+  dateKey: string
+  lastSeenDate: string
+  hasUnseen: boolean
+  cards: BackendMemoryCard[]
 }
 
 export interface BackendPersonFaceThumb {
@@ -279,18 +323,63 @@ export function mapFolderToUi(f: BackendFolder, existingChildrenIds: string[] = 
   }
 }
 
+export function resolveBicasaThumbUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null
+  if (rawUrl.startsWith('bicasa://thumb/')) {
+    const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent)
+    const base = isWindows ? 'http://bicasa.localhost' : 'bicasa://localhost'
+    return `${base}/thumb/${rawUrl.slice('bicasa://thumb/'.length)}`
+  }
+  return rawUrl
+}
+
 export function mapPersonToUi(p: BackendPerson): Person {
   return {
     id: String(p.id),
     name: p.name,
     isUnnamed: p.isUnnamed,
     isHidden: p.isHidden,
+    isFavorite: Boolean(p.isFavorite),
     coverFaceId: p.coverFaceId != null ? String(p.coverFaceId) : null,
     coverAvatarUrl: p.coverFaceId != null ? bicasaFaceUrl(p.coverFaceId) : '',
     accentTone: 'var(--accent)',
     faceCount: p.faceCount,
     photoCount: p.photoCount,
     createdAt: p.createdAt,
+  }
+}
+
+export function mapAlbumToUi(a: BackendAlbum): Album {
+  return {
+    id: String(a.id),
+    name: a.name,
+    coverMediaId: a.coverMediaId != null ? String(a.coverMediaId) : null,
+    coverThumbUrl: resolveBicasaThumbUrl(a.coverThumbUrl),
+    itemCount: a.itemCount,
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt,
+  }
+}
+
+export function mapMemoryCardToUi(c: BackendMemoryCard): MemoryCard {
+  return {
+    id: c.id,
+    slot: c.slot,
+    titleKey: c.titleKey,
+    titleParams: c.titleParams ?? {},
+    personId: c.personId != null ? String(c.personId) : null,
+    personName: c.personName,
+    folderId: c.folderId != null ? String(c.folderId) : null,
+    folderName: c.folderName,
+    year: c.year,
+    month: c.month,
+    spanYears: c.spanYears,
+    subtitleHint: c.subtitleHint,
+    coverMediaId: String(c.coverMediaId),
+    mediaIds: c.mediaIds.map(String),
+    itemCount: c.itemCount,
+    canShuffle: c.canShuffle,
+    dateKey: c.dateKey,
   }
 }
 
@@ -478,7 +567,8 @@ export const backend = {
     sortBy?: SortOption
     limit?: number
   }) => invoke<BackendMediaItem[]>('get_media_list', params),
-  startIndexRoot: (rootId: number) => invoke<void>('start_index_root', { rootId }),
+  startIndexRoot: (rootId: number, mode: 'quick' | 'deep' = 'quick') =>
+    invoke<void>('start_index_root', { rootId, mode }),
   cancelIndexRoot: () => invoke<void>('cancel_index_root'),
   scanFolderSubtree: (folderId: number, maxFolders = 40, forceRefresh = false) =>
     invoke<void>('scan_folder_subtree', { folderId, maxFolders, forceRefresh }),
@@ -487,12 +577,15 @@ export const backend = {
   setGentleBgIndex: (enabled: boolean) => invoke<boolean>('set_gentle_bg_index', { enabled }),
   cancelVideoTranscodes: () => invoke<void>('cancel_video_transcodes'),
   toggleFavorite: (mediaId: number) => invoke<boolean>('toggle_favorite', { mediaId }),
+  batchSetFavorite: (mediaIds: number[], isFavorite: boolean) =>
+    invoke<number>('batch_set_favorite', { mediaIds, isFavorite }),
   saveEditRecipe: (mediaId: number, stepsJson: string) =>
     invoke<void>('save_edit_recipe', { mediaId, stepsJson }),
   resetEditRecipe: (mediaId: number) => invoke<void>('reset_edit_recipe', { mediaId }),
   searchMedia: (query: string, limit = 40) =>
     invoke<BackendMediaItem[]>('search_media', { query, limit }),
-  getCacheSettings: () => invoke<CacheSettings>('get_cache_settings'),
+  getCacheSettings: (includeStats = true) =>
+    invoke<CacheSettings>('get_cache_settings', { includeStats }),
   setStorageDir: (path: string | null, migrateExisting = false) =>
     invoke<StorageOverview>('set_storage_dir', { path, migrateExisting }),
   onStorageMigrationProgress: (
@@ -508,6 +601,16 @@ export const backend = {
   copyImageToClipboard: (mediaId: number) =>
     invoke<void>('copy_image_to_clipboard', { mediaId }),
   startFileDrag: (mediaId: number) => invoke<void>('start_file_drag', { mediaId }),
+  startFilesDrag: (
+    mediaIds: number[],
+    anchorMediaId?: number,
+    accentHex?: string,
+  ) =>
+    invoke<{ draggedCount: number; skippedCount: number }>('start_files_drag', {
+      mediaIds,
+      anchorMediaId: anchorMediaId ?? null,
+      accentHex: accentHex ?? null,
+    }),
   getPlugins: () => invoke<PluginManifest[]>('get_plugins'),
   togglePlugin: (pluginId: string) => invoke<PluginManifest[]>('toggle_plugin', { pluginId }),
   setPluginExecutable: (pluginId: string, executablePath: string | null) =>
@@ -588,8 +691,51 @@ export const backend = {
     invoke<BackendPerson>('merge_persons', { sourceId, targetId }),
   toggleHidePerson: (personId: number, isHidden: boolean) =>
     invoke<void>('toggle_hide_person', { personId, isHidden }),
+  setPersonFavorite: (personId: number, isFavorite: boolean) =>
+    invoke<void>('set_person_favorite', { personId, isFavorite }),
   setPersonCoverFace: (personId: number, faceId: number) =>
     invoke<void>('set_person_cover_face', { personId, faceId }),
+  // Phase 4A: Custom Virtual Albums & Memories Engine
+  listAlbums: () => invoke<BackendAlbum[]>('list_albums'),
+  createAlbum: (name: string, initialMediaIds?: number[] | null) =>
+    invoke<BackendAlbum>('create_album', {
+      name,
+      initialMediaIds: initialMediaIds ?? null,
+    }),
+  renameAlbum: (albumId: number, name: string) =>
+    invoke<BackendAlbum>('rename_album', { albumId, name }),
+  deleteAlbum: (albumId: number) => invoke<void>('delete_album', { albumId }),
+  setAlbumCover: (albumId: number, mediaId: number | null) =>
+    invoke<BackendAlbum>('set_album_cover', { albumId, mediaId }),
+  addMediaToAlbum: (albumId: number, mediaIds: number[]) =>
+    invoke<number>('add_media_to_album', { albumId, mediaIds }),
+  removeMediaFromAlbum: (albumId: number, mediaIds: number[]) =>
+    invoke<number>('remove_media_from_album', { albumId, mediaIds }),
+  listAlbumMedia: (
+    albumId: number,
+    sort?: string | null,
+    limit?: number | null,
+    offset?: number | null,
+  ) =>
+    invoke<BackendMediaItem[]>('list_album_media', {
+      albumId,
+      sort: sort ?? null,
+      limit: limit ?? null,
+      offset: offset ?? null,
+    }),
+  listMediaAlbums: (mediaId: number) =>
+    invoke<number[]>('list_media_albums', { mediaId }),
+  getMemoriesOverview: (seedSalt?: number | null) =>
+    invoke<BackendMemoriesOverview>('get_memories_overview', {
+      seedSalt: seedSalt ?? null,
+    }),
+  getMemoryMediaItems: (mediaIds: number[]) =>
+    invoke<BackendMediaItem[]>('get_memory_media_items', { mediaIds }),
+  getMemoriesSettings: () => invoke<MemoriesSettings>('get_memories_settings'),
+  setMemoriesEnabled: (enabled: boolean) =>
+    invoke<MemoriesSettings>('set_memories_enabled', { enabled }),
+  markMemoriesSeen: (dateKey: string) =>
+    invoke<MemoriesSettings>('mark_memories_seen', { dateKey }),
   assignFaceToPerson: (params: {
     faceId: number
     targetPersonId?: number | null
@@ -621,17 +767,30 @@ export const backend = {
     invoke<number>('count_media_by_persons', { personIds, mode }),
   scanSingleMediaFace: (mediaId: number) =>
     invoke<BackendSingleMediaFaceScanResult>('scan_single_media_face', { mediaId }),
-  previewBatchExport: (mediaIds: number[], targetDir?: string | null) =>
+  previewBatchExport: (
+    mediaIds: number[],
+    targetDir?: string | null,
+    exportStructure?: ExportStructure,
+  ) =>
     invoke<BatchExportPreview>('preview_batch_export', {
       mediaIds,
       targetDir: targetDir ?? null,
+      exportStructure: exportStructure ?? null,
     }),
   startBatchExport: (params: {
     mediaIds: number[]
     targetDir: string
     applyCropRecipes: boolean
     conflictMode: 'skip' | 'rename'
-  }) => invoke<void>('start_batch_export', params),
+    exportStructure?: ExportStructure
+  }) =>
+    invoke<void>('start_batch_export', {
+      mediaIds: params.mediaIds,
+      targetDir: params.targetDir,
+      applyCropRecipes: params.applyCropRecipes,
+      conflictMode: params.conflictMode,
+      exportStructure: params.exportStructure ?? null,
+    }),
   cancelBatchExport: () => invoke<void>('cancel_batch_export'),
   openExportFolder: (path: string) => invoke<void>('open_export_folder', { path }),
   onBatchExportProgress: (handler: (payload: BatchExportProgress) => void): Promise<UnlistenFn> =>
